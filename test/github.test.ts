@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { ConfigError, loadConfig } from "../src/config";
 import { MINUTE, REPOS, harness, type Harness } from "./harness";
 
 let h: Harness;
@@ -99,7 +100,20 @@ test("an unreachable GitHub keeps the last repository list, and with none, refus
   expect(res).toMatchObject({ status: 503, body: { error: "Could not load repositories from GitHub" } });
 });
 
-test("a leftover GITHUB_REPOSITORIES setting is ignored with one warning", () => {
-  h = harness({ env: { GITHUB_REPOSITORIES: "example-org/api" } });
-  expect(h.logs.filter((l) => l.includes("GITHUB_REPOSITORIES is ignored"))).toHaveLength(1);
+test("a leftover GITHUB_REPOSITORIES setting stops startup instead of silently widening access", () => {
+  expect(() => loadConfig({ OPERATOR_TOKEN: "op-token-0123456789abcdef", FAKE_GITHUB: "1", GITHUB_REPOSITORIES: "example-org/api" })).toThrow(ConfigError);
+  expect(() => loadConfig({ OPERATOR_TOKEN: "op-token-0123456789abcdef", FAKE_GITHUB: "1", GITHUB_REPOSITORIES: "example-org/api" })).toThrow(
+    /GITHUB_REPOSITORIES is no longer supported/,
+  );
+});
+
+test("a rate limit hit while refreshing the repository list holds back dispatches", async () => {
+  h = harness();
+  const s = await h.createSchedule();
+  await h.call("POST", `/api/schedules/${s.id}/trigger`);
+  h.clock.advance(MINUTE + 1000); // the cached list expires; the dispatch token is still valid
+  h.fake.faults.token.push({ kind: "status", status: 429, headers: { "retry-after": "120" }, body: { message: "API rate limit exceeded" } });
+  const res = await h.call("POST", `/api/schedules/${s.id}/trigger`);
+  expect(res.body.occurrence.latestAttempt.dispatch.state).toBe("rate_limited");
+  expect(h.fake.dispatchRequests).toHaveLength(1);
 });

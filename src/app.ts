@@ -63,7 +63,6 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   const auth = new Auth(config.operatorToken, config.cookieSecure, now);
   const oidc = config.oidc && new Oidc(config.oidc, config.cookieSecure, now, log);
   if (config.oidc) log.addSecret(config.oidc.clientSecret);
-  for (const warning of config.warnings) log.warn(warning);
   const REPOSITORIES_UNAVAILABLE = "Could not load repositories from GitHub";
 
   /** Validate a schedule body against the repositories the GitHub App is installed on. */

@@ -13,8 +13,6 @@ export type Config = {
   tickSeconds: number;
   dispatchTimeoutMs: number;
   fakeGitHub: boolean;
-  /** Non-fatal configuration problems, logged at startup. */
-  warnings: string[];
   /** Pocket ID (or any OIDC provider) sign-in; null when OIDC_ISSUER_URL is unset. */
   oidc: OidcConfig | null;
   github: {
@@ -106,9 +104,11 @@ export function loadConfig(env: Env = process.env): Config {
   const operatorToken = secret(env, "OPERATOR_TOKEN") ?? "";
   if (operatorToken.length < 16) errors.push("OPERATOR_TOKEN (or OPERATOR_TOKEN_FILE) must be at least 16 characters");
 
-  const warnings: string[] = [];
+  // Fail closed: silently ignoring an old allowlist would widen what an upgraded deployment can dispatch to.
   if (env.GITHUB_REPOSITORIES !== undefined) {
-    warnings.push("GITHUB_REPOSITORIES is ignored: schedulable repositories are the ones the GitHub App is installed on");
+    errors.push(
+      "GITHUB_REPOSITORIES is no longer supported. Schedulable repositories are the ones the GitHub App is installed on; restrict them in the App's installation settings and remove this variable",
+    );
   }
 
   const appId = env.GITHUB_APP_ID?.trim() ?? "";
@@ -130,7 +130,6 @@ export function loadConfig(env: Env = process.env): Config {
     tickSeconds: positive(env, "TICK_SECONDS", 15, errors),
     dispatchTimeoutMs: positive(env, "DISPATCH_TIMEOUT_SECONDS", 15, errors) * 1000,
     fakeGitHub,
-    warnings,
     oidc: loadOidc(env, errors),
     github: {
       apiUrl: (env.GITHUB_API_URL ?? "https://api.github.com").replace(/\/$/, ""),

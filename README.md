@@ -101,6 +101,8 @@ The repositories you can schedule are the ones the GitHub App is installed on. T
 
 If you remove a repository from the installation, its schedules stay, but each dispatch is recorded as rejected with "GitHub App is not installed on owner/repo" and nothing is sent. If GitHub cannot be reached, the last loaded list keeps working; a freshly started service that has never loaded the list refuses new schedules with a 503 until it can.
 
+The old `GITHUB_REPOSITORIES` allowlist is no longer supported. If it is still set, the service refuses to start rather than silently allowing every installed repository; restrict repositories in the App's installation and remove the variable.
+
 ## Scheduling rules
 
 - Cron expressions use the standard five fields (minute precision) and are evaluated in the schedule's IANA time zone.

@@ -87,6 +87,8 @@ export class GitHubClient {
 
   /** `path` is relative to the API URL, or an absolute pagination URL on the same origin. */
   private async request(method: string, path: string, auth: string, body?: unknown): Promise<Response> {
+    // The one place every GitHub call passes: nothing is sent during a rate-limit backoff.
+    this.checkBlocked();
     return fetch(path.startsWith("http") ? path : `${this.opts.apiUrl}${path}`, {
       method,
       headers: {
@@ -172,7 +174,6 @@ export class GitHubClient {
 
   /** Every repository of every installation, keyed by lower-case full name. */
   private async loadInstalled(): Promise<Map<string, Installed>> {
-    this.checkBlocked();
     const repositories = new Map<string, Installed>();
     const installations = await this.paginate("/app/installations?per_page=100", this.appJwt(), (b) => b as { id: number; suspended_at?: string | null }[]);
     // A suspended installation refuses tokens; its repositories are not schedulable until it is unsuspended.
@@ -225,11 +226,12 @@ export class GitHubClient {
     let token: string;
     let repository: string;
     try {
-      this.checkBlocked();
       const target = await this.resolve(req.repository);
       if (!target) return { state: "rejected", error: `GitHub App is not installed on ${req.repository}` };
       repository = target.fullName;
       token = await this.installationToken(target);
+      // A refresh above may have hit a rate limit while falling back to the cached list.
+      this.checkBlocked();
     } catch (err) {
       // Nothing was sent to the dispatch endpoint.
       if (err instanceof GitHubError && err.retryAt !== undefined) {
@@ -282,7 +284,6 @@ export class GitHubClient {
   }
 
   private async get<T>(repository: string, path: string, what: string): Promise<T> {
-    this.checkBlocked();
     const target = await this.resolve(repository);
     if (!target) throw new GitHubError(`GitHub App is not installed on ${repository}`, null);
     const token = await this.installationToken(target);
