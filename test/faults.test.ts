@@ -1,0 +1,157 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import type { Fault } from "../src/fake-github";
+import { MINUTE, OPERATOR_TOKEN, harness, type Harness } from "./harness";
+
+let h: Harness;
+afterEach(() => h?.cleanup());
+
+/** Create a schedule and dispatch it once through a manual trigger. */
+async function dispatchOnce(fault?: Fault) {
+  const s = await h.createSchedule();
+  if (fault) h.fake.faults.dispatch.push(fault);
+  await h.call("POST", `/api/schedules/${s.id}/trigger`);
+  await h.tick();
+  return s;
+}
+
+describe("ambiguous dispatch outcomes", () => {
+  test.each([
+    { name: "5xx after GitHub created the run", fault: { kind: "create-then-status", status: 502 } as Fault, linked: true },
+    { name: "response lost after GitHub created the run", fault: { kind: "create-then-hang" } as Fault, linked: true },
+    { name: "timeout with no run created", fault: { kind: "hang" } as Fault, linked: false },
+  ])("$name: becomes unknown, reconciles only a unique run, never replays", async ({ fault, linked }) => {
+    h = harness();
+    const s = await dispatchOnce(fault);
+    for (let i = 0; i < 3; i++) {
+      h.clock.advance(2 * MINUTE);
+      await h.tick();
+    }
+    expect(h.fake.dispatchRequests).toHaveLength(1);
+    const [o] = await h.history(s.id);
+    if (linked) {
+      expect(o.latestAttempt).toMatchObject({ dispatch: { state: "accepted" }, run: { id: h.fake.runs[0]!.id }, needsReview: false });
+    } else {
+      expect(o.latestAttempt).toMatchObject({ dispatch: { state: "unknown" }, run: null, needsReview: true });
+    }
+  });
+
+  test("two candidate runs keep the attempt unknown until the operator resolves it", async () => {
+    h = harness();
+    const s = await h.createSchedule();
+    h.fake.faults.dispatch.push({ kind: "create-then-status", status: 500 });
+    await h.call("POST", `/api/schedules/${s.id}/trigger`);
+    // Someone dispatched the same workflow from GitHub at the same moment.
+    h.fake.runs.push({ ...h.fake.runs[0]!, id: 4242 });
+    await h.tick();
+    const [o] = await h.history(s.id);
+    expect(o.latestAttempt.dispatch.state).toBe("unknown");
+
+    const attempt = o.latestAttempt.id;
+    expect((await h.call("POST", `/api/attempts/${attempt}/resolve`, { outcome: "dispatched", runId: 777 })).status).toBe(400);
+    const resolved = await h.call("POST", `/api/attempts/${attempt}/resolve`, { outcome: "dispatched", runId: 4242 });
+    expect(resolved.body.occurrence.latestAttempt).toMatchObject({ dispatch: { state: "accepted" }, run: { id: 4242 } });
+    expect(h.fake.dispatchRequests).toHaveLength(1);
+  });
+});
+
+describe("definite outcomes", () => {
+  test.each([
+    { name: "429 with Retry-After", fault: { kind: "status", status: 429, headers: { "retry-after": "120" }, body: { message: "API rate limit exceeded" } } },
+    {
+      name: "403 with exhausted quota",
+      fault: { kind: "status", status: 403, headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(Date.parse("2026-11-02T12:02:00Z") / 1000) }, body: { message: "API rate limit exceeded" } },
+    },
+  ] as { name: string; fault: Fault }[])("rate limit ($name) is surfaced and retried after the reset", async ({ fault }) => {
+    h = harness({ start: "2026-11-02T12:00:00Z" });
+    const s = await dispatchOnce(fault);
+    let [o] = await h.history(s.id);
+    expect(o).toMatchObject({ status: "claimed", retryAt: "2026-11-02T12:02:00.000Z", summary: { label: "Rate limited" } });
+
+    h.clock.set("2026-11-02T12:01:00Z");
+    await h.tick();
+    expect(h.fake.dispatchRequests).toHaveLength(1);
+
+    h.clock.set("2026-11-02T12:02:00Z");
+    await h.tick();
+    [o] = await h.history(s.id);
+    expect(h.fake.dispatchRequests).toHaveLength(2);
+    expect(o.attempts.map((a: any) => a.dispatch.state)).toEqual(["rate_limited", "accepted"]);
+  });
+
+  test("a definite rejection is surfaced with GitHub's message and not retried", async () => {
+    h = harness();
+    const message = "Workflow does not have 'workflow_dispatch' trigger";
+    const s = await dispatchOnce({ kind: "status", status: 422, body: { message } });
+    h.clock.advance(5 * MINUTE);
+    await h.tick();
+    const [o] = await h.history(s.id);
+    expect(o.latestAttempt.dispatch).toMatchObject({ state: "rejected", httpStatus: 422, error: message });
+    expect(h.fake.dispatchRequests).toHaveLength(1);
+  });
+});
+
+describe("process crashes", () => {
+  /** Run the real service against the fake GitHub API, start a manual dispatch, and SIGKILL it at `crashWhen`. */
+  async function crashDuringDispatch(crashWhen: () => boolean) {
+    const proc = Bun.spawn(["bun", join(import.meta.dir, "..", "src", "main.ts")], {
+      env: { ...process.env, ...h.env, HOST: "127.0.0.1", PORT: "0", TICK_SECONDS: "3600", DISPATCH_TIMEOUT_SECONDS: "60" },
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const reader = proc.stdout.getReader();
+    let out = "";
+    let url: string | undefined;
+    while (!url) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error(`service exited: ${out}`);
+      out += new TextDecoder().decode(value);
+      url = out.match(/"url":"(http:\/\/127\.0\.0\.1:\d+)"/)?.[1];
+    }
+    const schedule = await (
+      await fetch(`${url}/api/schedules`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${OPERATOR_TOKEN}`, "content-type": "application/json" },
+        body: JSON.stringify({ name: "Nightly", repository: "example-org/api", workflow: "nightly.yml", ref: "main", cron: "0 3 * * *", timezone: "UTC" }),
+      })
+    ).json();
+    void fetch(`${url}/api/schedules/${schedule.schedule.id}/trigger`, { method: "POST", headers: { authorization: `Bearer ${OPERATOR_TOKEN}` } }).catch(() => {});
+    for (let i = 0; !crashWhen(); i++) {
+      if (i > 200) throw new Error("crash point never reached");
+      await Bun.sleep(25);
+    }
+    proc.kill("SIGKILL");
+    await proc.exited;
+    return schedule.schedule.id as number;
+  }
+
+  test("a crash after sending recovers the created run without replaying", async () => {
+    h = harness({ realTime: true });
+    h.app.close();
+    h.fake.faults.dispatch.push({ kind: "create-then-hang" });
+    const scheduleId = await crashDuringDispatch(() => h.fake.runs.length === 1);
+
+    h.restart();
+    await h.tick();
+    const [o] = await h.history(scheduleId);
+    expect(o.latestAttempt).toMatchObject({ dispatch: { state: "accepted" }, run: { id: h.fake.runs[0]!.id } });
+    expect(h.fake.dispatchRequests).toHaveLength(1);
+  });
+
+  test("a crash before sending leaves the attempt unknown for the operator without replaying", async () => {
+    h = harness({ realTime: true });
+    h.app.close();
+    h.fake.faults.token.push({ kind: "hang" });
+    const scheduleId = await crashDuringDispatch(() => h.fake.tokenRequests.length === 1);
+
+    h.restart();
+    await h.tick();
+    await h.tick();
+    const [o] = await h.history(scheduleId);
+    expect(o.latestAttempt).toMatchObject({ dispatch: { state: "unknown" }, needsReview: true });
+    expect(h.fake.dispatchRequests).toHaveLength(0);
+
+    const resolved = await h.call("POST", `/api/attempts/${o.latestAttempt.id}/resolve`, { outcome: "not_dispatched" });
+    expect(resolved.body.occurrence.latestAttempt.dispatch.state).toBe("abandoned");
+  });
+});

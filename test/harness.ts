@@ -1,0 +1,112 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createApp, type App } from "../src/app";
+import { loadConfig } from "../src/config";
+import { FakeGitHub } from "../src/fake-github";
+import { Logger } from "../src/log";
+
+export const OPERATOR_TOKEN = "op-token-0123456789abcdef";
+export const REPOS: [string, string] = ["example-org/api", "example-org/web"];
+export const MINUTE = 60_000;
+
+/** Deterministic clock shared by the app and the fake GitHub API. */
+export class Clock {
+  t: number;
+  constructor(iso: string) {
+    this.t = Date.parse(iso);
+  }
+  now = () => this.t;
+  set(iso: string) {
+    this.t = Date.parse(iso);
+  }
+  advance(ms: number) {
+    this.t += ms;
+  }
+}
+
+export type Harness = Awaited<ReturnType<typeof harness>>;
+
+/** A disposable database, a fake GitHub API, and a running app wired to both. */
+export function harness(opts: { start?: string; realTime?: boolean; repositories?: string[] } = {}) {
+  const clock = new Clock(opts.start ?? "2026-11-02T12:00:00Z");
+  const now = opts.realTime ? Date.now : clock.now;
+  const repositories = opts.repositories ?? REPOS;
+  const fake = FakeGitHub.start(REPOS, now);
+  const dir = mkdtempSync(join(tmpdir(), "ghs-test-"));
+  const logs: string[] = [];
+  const env = {
+    OPERATOR_TOKEN,
+    GITHUB_REPOSITORIES: repositories.join(","),
+    GITHUB_APP_ID: fake.appId,
+    GITHUB_APP_PRIVATE_KEY: fake.privateKeyPem,
+    GITHUB_API_URL: fake.url,
+    DATA_DIR: dir,
+    DISPATCH_TIMEOUT_SECONDS: "0.3",
+    COOKIE_SECURE: "false",
+  };
+  const apps: App[] = [];
+  const start = (overrides: Record<string, string> = {}) => {
+    const app = createApp({ config: loadConfig({ ...env, ...overrides }), now, log: new Logger((l) => logs.push(l), now) });
+    apps.push(app);
+    return app;
+  };
+  let app = start();
+
+  async function call(method: string, path: string, body?: unknown, headers: Record<string, string> = {}) {
+    const res = await app.fetch(
+      new Request(`http://scheduler.test${path}`, {
+        method,
+        headers: { authorization: `Bearer ${OPERATOR_TOKEN}`, "content-type": "application/json", ...headers },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      }),
+    );
+    const text = await res.text();
+    return { status: res.status, headers: res.headers, text, body: text && res.headers.get("content-type")?.includes("json") ? JSON.parse(text) : null };
+  }
+
+  return {
+    clock,
+    fake,
+    dir,
+    env,
+    logs,
+    get app() {
+      return app;
+    },
+    /** Open a second app on the same database, as a restarted or overlapping process would. */
+    start,
+    restart(overrides?: Record<string, string>) {
+      app = start(overrides);
+      return app;
+    },
+    call,
+    tick: () => app.tick(),
+    async createSchedule(fields: Record<string, unknown> = {}) {
+      const res = await call("POST", "/api/schedules", {
+        name: "Nightly",
+        repository: REPOS[0],
+        workflow: "nightly.yml",
+        ref: "main",
+        cron: "0 3 * * *",
+        timezone: "UTC",
+        inputs: {},
+        ...fields,
+      });
+      if (res.status !== 201) throw new Error(`create failed: ${res.text}`);
+      return res.body.schedule;
+    },
+    async history(scheduleId?: number) {
+      return (await call("GET", `/api/occurrences${scheduleId ? `?scheduleId=${scheduleId}` : ""}`)).body.occurrences as any[];
+    },
+    cleanup() {
+      for (const a of apps) {
+        try {
+          a.close();
+        } catch {}
+      }
+      fake.stop();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}

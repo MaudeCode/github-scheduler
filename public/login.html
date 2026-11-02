@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Sign in · GitHub Scheduler</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <main class="login">
+      <h1>GitHub Scheduler</h1>
+      <form method="post" action="/login">
+        <label for="token">Operator token</label>
+        <input id="token" name="token" type="password" autocomplete="current-password" required autofocus />
+        <!--error-->
+        <button type="submit">Sign in</button>
+      </form>
+    </main>
+  </body>
+</html>

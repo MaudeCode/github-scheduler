@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun test
+
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t github-scheduler:ci .
+      - name: Smoke test with a mounted data directory
+        run: |
+          mkdir -m 777 "$RUNNER_TEMP/data"
+          docker run -d --name scheduler -p 8080:8080 -v "$RUNNER_TEMP/data:/data" \
+            -e FAKE_GITHUB=1 -e OPERATOR_TOKEN=ci-operator-token-0123456789 -e COOKIE_SECURE=false github-scheduler:ci
+          for i in $(seq 30); do curl -fsS localhost:8080/readyz && break; sleep 1; done
+          curl -fsS -H "Authorization: Bearer ci-operator-token-0123456789" localhost:8080/api/schedules
+          test -s "$RUNNER_TEMP/data/scheduler.sqlite"
+      - if: failure()
+        run: docker logs scheduler
