@@ -209,16 +209,14 @@ export class Scheduler {
       return false;
     }
     const linked = this.store.linkedRunIds();
-    let candidates = runs.filter(
+    const ref = attempt.request.ref.replace(/^refs\/(heads|tags)\//, "");
+    const candidates = runs.filter(
       (r) =>
         !linked.has(r.id) &&
+        r.headBranch === ref &&
         r.createdAt >= attempt.createdAt - RECONCILE_SKEW_MS &&
         r.createdAt <= attempt.createdAt + RECONCILE_WINDOW_MS,
     );
-    if (candidates.length > 1) {
-      const branch = attempt.request.ref.replace(/^refs\/(heads|tags)\//, "");
-      candidates = candidates.filter((r) => r.headBranch === branch);
-    }
     const run = candidates.length === 1 ? candidates[0]! : undefined;
     const linkedRun = this.store.recordReconcile(attempt.id, now, run && { id: run.id, url: run.url, htmlUrl: run.htmlUrl });
     this.log.info("Reconciled dispatch attempt", { attemptId: attempt.id, candidates: candidates.length, runId: linkedRun ? run!.id : null });

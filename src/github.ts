@@ -228,6 +228,7 @@ export class GitHubClient {
     const token = await this.installationToken(canonical);
     const [owner, repo] = canonical.split("/") as [string, string];
     const res = await this.request("GET", `/repos/${encodePath(owner, repo)}${path}`, token);
+    if (res.status === 401) this.tokens.delete(canonical); // Revoked: mint a fresh token on the next call.
     if (!res.ok) throw await this.fail(res, what);
     return (await res.json()) as T;
   }

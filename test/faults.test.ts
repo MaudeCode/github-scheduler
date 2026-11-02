@@ -36,6 +36,16 @@ describe("ambiguous dispatch outcomes", () => {
     }
   });
 
+  test("a sole run on another ref is not linked", async () => {
+    h = harness();
+    await dispatchOnce({ kind: "hang" });
+    h.fake.runs.push({ id: 5150, repository: "example-org/api", workflow: "nightly.yml", ref: "feature/x", inputs: {}, status: "queued", conclusion: null, createdAt: h.clock.t });
+    h.clock.advance(2 * MINUTE);
+    await h.tick();
+    const [o] = await h.history();
+    expect(o.latestAttempt).toMatchObject({ dispatch: { state: "unknown" }, run: null });
+  });
+
   test("two candidate runs keep the attempt unknown until the operator resolves it", async () => {
     h = harness();
     const s = await h.createSchedule();

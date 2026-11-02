@@ -84,7 +84,7 @@ Every occurrence is identified by schedule, trigger kind, and UTC instant, enfor
 | `rejected` | GitHub refused the request (4xx), e.g. the workflow has no `workflow_dispatch` trigger. | Not retried. GitHub's message is shown. |
 | `rate_limited` | 429, or 403 with rate-limit headers. | Retried after `Retry-After` / `X-RateLimit-Reset`, if still within 30 minutes of the scheduled time; otherwise `missed`. |
 | `not_sent` | The request provably never reached the dispatch endpoint (token request failed, token revoked). | Retried like a rate limit. |
-| `unknown` | Timeout, disconnect, 5xx, or the service stopped mid-request. GitHub may or may not have created a run. | **Never replayed.** Reconciliation lists `workflow_dispatch` runs of that workflow created within a minute before to 10 minutes after the attempt. If exactly one run is not linked to another attempt, it is linked. Checks repeat each minute, up to 10 times. Otherwise it waits for the operator. |
+| `unknown` | Timeout, disconnect, 5xx, or the service stopped mid-request. GitHub may or may not have created a run. | **Never replayed.** Reconciliation lists `workflow_dispatch` runs of that workflow created within a minute before to 10 minutes after the attempt. If exactly one run on the dispatched ref is not linked to another attempt, it is linked. Checks repeat each minute, up to 10 times. Otherwise it waits for the operator. |
 | `abandoned` | An operator confirmed an unknown attempt created no run. | Use "Run now" to dispatch again deliberately. |
 
 Workflow status is separate from dispatch state. For accepted runs, the scheduler polls the run (at most 20 per tick, each at most once a minute, for 48 hours) and stores `status` and `conclusion`.

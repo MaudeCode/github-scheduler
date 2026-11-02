@@ -35,6 +35,20 @@ test("a revoked installation token is replaced and the dispatch retried", async 
   expect(h.fake.tokenRequests).toHaveLength(2);
 });
 
+test("a revoked token on a status read is replaced on the next check", async () => {
+  h = harness();
+  const s = await h.createSchedule();
+  await h.call("POST", `/api/schedules/${s.id}/trigger`);
+  h.fake.revokeTokens();
+  h.clock.advance(MINUTE + 1000);
+  await h.tick();
+  h.fake.completeRun(h.fake.runs[0]!.id);
+  h.clock.advance(MINUTE + 1000);
+  await h.tick();
+  const [o] = await h.history(s.id);
+  expect(o.latestAttempt.workflow).toMatchObject({ status: "completed", conclusion: "success" });
+});
+
 test("a repository removed from configuration is refused without contacting GitHub", async () => {
   h = harness();
   const s = await h.createSchedule({ repository: REPOS[1] });
