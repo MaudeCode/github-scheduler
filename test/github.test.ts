@@ -4,6 +4,9 @@ import { MINUTE, REPOS, harness, type Harness } from "./harness";
 let h: Harness;
 afterEach(() => h?.cleanup());
 
+const dispatchTokens = () => h.fake.tokenRequests.filter((t) => t.permissions?.actions === "write");
+const listingTokens = () => h.fake.tokenRequests.filter((t) => t.permissions?.actions !== "write");
+
 test("installation tokens are scoped to one repository with actions:write and refreshed before expiry", async () => {
   h = harness();
   const s = await h.createSchedule();
@@ -12,12 +15,15 @@ test("installation tokens are scoped to one repository with actions:write and re
   await trigger();
   h.clock.advance(30 * MINUTE);
   await trigger();
-  expect(h.fake.tokenRequests).toEqual([{ installation: 1000, repositories: ["api"], permissions: { actions: "write" } }]);
+  expect(dispatchTokens()).toEqual([{ installation: 1000, repositories: ["api"], permissions: { actions: "write" } }]);
 
   h.clock.advance(26 * MINUTE); // inside the 5-minute refresh margin of the 60-minute token
   await trigger();
-  expect(h.fake.tokenRequests).toHaveLength(2);
+  expect(dispatchTokens()).toHaveLength(2);
   expect(h.fake.dispatchRequests).toHaveLength(3);
+  // Listing installed repositories only ever asks for metadata.
+  expect(listingTokens().length).toBeGreaterThan(0);
+  for (const t of listingTokens()) expect(t).toEqual({ installation: 1000, permissions: { metadata: "read" } });
 });
 
 test("a revoked installation token is replaced and the dispatch retried", async () => {
@@ -32,29 +38,58 @@ test("a revoked installation token is replaced and the dispatch retried", async 
   await h.tick();
   const [o] = await h.history(s.id);
   expect(o.attempts.map((a: any) => a.dispatch.state)).toEqual(["not_sent", "accepted"]);
-  expect(h.fake.tokenRequests).toHaveLength(2);
+  expect(dispatchTokens()).toHaveLength(2);
 });
 
-test("a revoked token on a status read is replaced on the next check", async () => {
+test("schedulable repositories are the App's installations, across owners and pages", async () => {
+  h = harness({ repositories: [...REPOS, "other-org/tools"] });
+  h.fake.pageSize = 1;
+  const meta = (await h.call("GET", "/api/meta")).body;
+  expect(meta.repositories).toEqual(["example-org/api", "example-org/web", "other-org/tools"]);
+  expect(meta.repositoriesError).toBeUndefined();
+  expect(new Set(listingTokens().map((t) => t.installation))).toEqual(new Set([1000, 1001]));
+
+  const notInstalled = await h.call("POST", "/api/schedules", { name: "X", repository: "example-org/cli", workflow: "a.yml", ref: "main", cron: "0 3 * * *", timezone: "UTC" });
+  expect(notInstalled.status).toBe(400);
+  expect(Object.keys(notInstalled.body.fields)).toEqual(["repository"]);
+
+  // Installing the App on a repository makes it schedulable at once, without a restart.
+  h.fake.install("example-org/cli");
+  expect((await h.createSchedule({ repository: "EXAMPLE-ORG/CLI" })).repository).toBe("example-org/cli");
+});
+
+test("an uninstalled repository's dispatch is rejected without a token or retry", async () => {
   h = harness();
-  const s = await h.createSchedule();
-  await h.call("POST", `/api/schedules/${s.id}/trigger`);
-  h.fake.revokeTokens();
-  h.clock.advance(MINUTE + 1000);
+  const s = await h.createSchedule({ repository: REPOS[1], cron: "*/10 * * * *" });
+  h.fake.uninstall(REPOS[1]);
+  h.clock.advance(10 * MINUTE + 5000);
   await h.tick();
-  h.fake.completeRun(h.fake.runs[0]!.id);
-  h.clock.advance(MINUTE + 1000);
+  h.clock.advance(2 * MINUTE);
   await h.tick();
   const [o] = await h.history(s.id);
-  expect(o.latestAttempt.workflow).toMatchObject({ status: "completed", conclusion: "success" });
+  expect(o.attempts.map((a: any) => a.dispatch)).toEqual([
+    expect.objectContaining({ state: "rejected", error: `GitHub App is not installed on ${REPOS[1]}` }),
+  ]);
+  expect(dispatchTokens()).toHaveLength(0);
+  expect(h.fake.dispatchRequests).toHaveLength(0);
 });
 
-test("a repository removed from configuration is refused without contacting GitHub", async () => {
+test("an unreachable GitHub keeps the last repository list, and with none, refuses new schedules", async () => {
   h = harness();
-  const s = await h.createSchedule({ repository: REPOS[1] });
-  h.app.close();
-  h.restart({ GITHUB_REPOSITORIES: REPOS[0] });
-  const res = await h.call("POST", `/api/schedules/${s.id}/trigger`);
-  expect(res.body.occurrence.latestAttempt.dispatch).toMatchObject({ state: "rejected", error: `Repository ${REPOS[1]} is not in GITHUB_REPOSITORIES` });
-  expect(h.fake.tokenRequests).toHaveLength(0);
+  await h.createSchedule();
+  h.fake.stop();
+  h.clock.advance(2 * MINUTE); // past the cache lifetime: the refresh fails
+  expect((await h.call("GET", "/api/meta")).body.repositories).toEqual(REPOS);
+  expect((await h.call("POST", "/api/schedules", { name: "B", repository: REPOS[1], workflow: "b.yml", ref: "main", cron: "0 3 * * *", timezone: "UTC" })).status).toBe(201);
+
+  h.restart(); // a fresh process has never listed repositories
+  const meta = (await h.call("GET", "/api/meta")).body;
+  expect(meta).toMatchObject({ repositories: [], repositoriesError: "Could not load repositories from GitHub" });
+  const res = await h.call("POST", "/api/schedules", { name: "C", repository: REPOS[0], workflow: "c.yml", ref: "main", cron: "0 3 * * *", timezone: "UTC" });
+  expect(res).toMatchObject({ status: 503, body: { error: "Could not load repositories from GitHub" } });
+});
+
+test("a leftover GITHUB_REPOSITORIES setting is ignored with one warning", () => {
+  h = harness({ env: { GITHUB_REPOSITORIES: "example-org/api" } });
+  expect(h.logs.filter((l) => l.includes("GITHUB_REPOSITORIES is ignored"))).toHaveLength(1);
 });

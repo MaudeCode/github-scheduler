@@ -32,12 +32,11 @@ export function harness(opts: { start?: string; realTime?: boolean; repositories
   const clock = new Clock(opts.start ?? "2026-11-02T12:00:00Z");
   const now = opts.realTime ? Date.now : clock.now;
   const repositories = opts.repositories ?? REPOS;
-  const fake = FakeGitHub.start(REPOS, now);
+  const fake = FakeGitHub.start(repositories, now);
   const dir = mkdtempSync(join(tmpdir(), "ghs-test-"));
   const logs: string[] = [];
   const env = {
     OPERATOR_TOKEN,
-    GITHUB_REPOSITORIES: repositories.join(","),
     GITHUB_APP_ID: fake.appId,
     GITHUB_APP_PRIVATE_KEY: fake.privateKeyPem,
     GITHUB_API_URL: fake.url,

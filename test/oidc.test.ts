@@ -150,7 +150,7 @@ describe("OIDC sign-in", () => {
 });
 
 describe("OIDC configuration", () => {
-  const base = { OPERATOR_TOKEN, GITHUB_REPOSITORIES: "example-org/api", FAKE_GITHUB: "1" };
+  const base = { OPERATOR_TOKEN, FAKE_GITHUB: "1" };
   const oidc = {
     OIDC_ISSUER_URL: "https://sso.example.test",
     OIDC_CLIENT_ID: "client",

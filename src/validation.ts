@@ -15,7 +15,7 @@ function text(value: unknown): string {
 
 /**
  * The single validator for schedule writes (API and UI share it through the API).
- * `canonicalRepository` returns the configured spelling of an allowed repository, or null.
+ * `canonicalRepository` returns GitHub's spelling of a repository the App is installed on, or null.
  */
 export function validateSchedule(body: unknown, canonicalRepository: (r: string) => string | null): Validation {
   const input = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
@@ -25,7 +25,7 @@ export function validateSchedule(body: unknown, canonicalRepository: (r: string)
   if (!name || name.length > 100) errors.name = "Enter a name of 1–100 characters";
 
   const repository = canonicalRepository(text(input.repository));
-  if (!repository) errors.repository = "Choose one of the configured repositories";
+  if (!repository) errors.repository = "Choose a repository the GitHub App is installed on";
 
   const workflow = text(input.workflow);
   if (!WORKFLOW.test(workflow)) errors.workflow = "Enter a workflow ID or file name ending in .yml or .yaml";

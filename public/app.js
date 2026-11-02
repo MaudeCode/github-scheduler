@@ -236,6 +236,7 @@ async function save(/** @type {SubmitEvent} */ event) {
 async function init() {
   const meta = await api("GET", "/api/meta");
   $("signed-in-as").textContent = meta.session.label;
+  if (meta.repositoriesError) notify(meta.repositoriesError, true);
   /** @type {HTMLSelectElement} */ ($("f-repository")).replaceChildren(...meta.repositories.map((/** @type {string} */ r) => new Option(r, r)));
   $("timezones").replaceChildren(...meta.timeZones.map((/** @type {string} */ z) => new Option(z)));
   $("new-schedule").addEventListener("click", () => openEditor());

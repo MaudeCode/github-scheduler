@@ -5,6 +5,10 @@ import type { AttemptOutcome, DispatchRequest } from "./store";
 export const API_VERSION = "2026-03-10";
 const TOKEN_REFRESH_MARGIN_MS = 5 * 60_000;
 const DEFAULT_RETRY_MS = 60_000;
+const INSTALLED_TTL_MS = 60_000;
+
+/** A repository the App is installed on, as GitHub spells it, and its installation. */
+type Installed = { fullName: string; installation: number };
 
 export type WorkflowRun = {
   id: number;
@@ -31,7 +35,6 @@ export type GitHubOptions = {
   apiUrl: string;
   appId: string;
   privateKey: string;
-  repositories: string[];
   timeoutMs: number;
   now: () => number;
   log: Logger;
@@ -47,26 +50,29 @@ function encodePath(...parts: string[]): string {
   return parts.map(encodeURIComponent).join("/");
 }
 
+/** `rel="next"` from a GitHub Link header, accepted only on the API's own origin. */
+function nextPage(link: string | null, apiUrl: string): string | null {
+  const next = link?.match(/<([^>]+)>;\s*rel="next"/)?.[1];
+  if (!next) return null;
+  return new URL(next).origin === new URL(apiUrl).origin ? next : null;
+}
+
 /**
- * GitHub App client. Installation tokens are minted per repository, limited to that
- * repository and `actions: write`, cached until shortly before expiry, and never leave
- * this module except in the Authorization header.
+ * GitHub App client. The repositories it can reach are the ones the App is installed on,
+ * listed from GitHub. Dispatch tokens are minted per repository, limited to that repository
+ * and `actions: write`, cached until shortly before expiry, and never leave this module
+ * except in the Authorization header.
  */
 export class GitHubClient {
   private key: KeyObject;
-  private allowed: Map<string, string>;
   private tokens = new Map<string, Token>();
-  private installations = new Map<string, number>();
+  private installed?: { repositories: Map<string, Installed>; loadedAt: number };
+  private loading?: Promise<Map<string, Installed>>;
   /** While GitHub reports a rate limit, calls are refused locally until this instant. */
   private blockedUntil = 0;
 
   constructor(private opts: GitHubOptions) {
     this.key = createPrivateKey(opts.privateKey);
-    this.allowed = new Map(opts.repositories.map((r) => [r.toLowerCase(), r]));
-  }
-
-  isAllowed(repository: string): boolean {
-    return this.allowed.has(repository.toLowerCase());
   }
 
   private appJwt(): string {
@@ -79,8 +85,9 @@ export class GitHubClient {
     return jwt;
   }
 
+  /** `path` is relative to the API URL, or an absolute pagination URL on the same origin. */
   private async request(method: string, path: string, auth: string, body?: unknown): Promise<Response> {
-    return fetch(`${this.opts.apiUrl}${path}`, {
+    return fetch(path.startsWith("http") ? path : `${this.opts.apiUrl}${path}`, {
       method,
       headers: {
         Accept: "application/vnd.github+json",
@@ -129,35 +136,84 @@ export class GitHubClient {
     }
   }
 
-  private async installationToken(repository: string): Promise<string> {
-    const cached = this.tokens.get(repository);
-    if (cached && cached.expiresAt - TOKEN_REFRESH_MARGIN_MS > this.opts.now()) return cached.value;
-    const [owner, repo] = repository.split("/") as [string, string];
-    let installation = this.installations.get(repository);
-    if (installation === undefined) {
-      const res = await this.request("GET", `/repos/${encodePath(owner, repo)}/installation`, this.appJwt());
-      if (!res.ok) throw await this.fail(res, "Installation lookup failed");
-      installation = ((await res.json()) as { id: number }).id;
-      this.installations.set(repository, installation);
-    }
-    const res = await this.request("POST", `/app/installations/${installation}/access_tokens`, this.appJwt(), {
-      repositories: [repo],
-      permissions: { actions: "write" },
-    });
+  private async accessToken(installation: number, body: unknown): Promise<{ token: string; expires_at: string }> {
+    const res = await this.request("POST", `/app/installations/${installation}/access_tokens`, this.appJwt(), body);
     if (!res.ok) {
-      if (res.status === 404) this.installations.delete(repository); // App reinstalled: look the installation up again.
+      // A missing installation means the App was reinstalled or removed: list installations again.
+      if (res.status === 404 && this.installed) this.installed.loadedAt = 0;
       throw await this.fail(res, "Installation token request failed");
     }
-    const body = (await res.json()) as { token: string; expires_at: string };
-    this.opts.log.addSecret(body.token);
-    this.tokens.set(repository, { value: body.token, expiresAt: Date.parse(body.expires_at) });
+    const token = (await res.json()) as { token: string; expires_at: string };
+    this.opts.log.addSecret(token.token);
+    return token;
+  }
+
+  private async installationToken(target: Installed): Promise<string> {
+    const cached = this.tokens.get(target.fullName);
+    if (cached && cached.expiresAt - TOKEN_REFRESH_MARGIN_MS > this.opts.now()) return cached.value;
+    const body = await this.accessToken(target.installation, {
+      repositories: [target.fullName.split("/")[1]],
+      permissions: { actions: "write" },
+    });
+    this.tokens.set(target.fullName, { value: body.token, expiresAt: Date.parse(body.expires_at) });
     return body.token;
   }
 
-  private canonical(repository: string): string {
-    const r = this.allowed.get(repository.toLowerCase());
-    if (!r) throw new GitHubError(`Repository ${repository} is not in GITHUB_REPOSITORIES`, null);
-    return r;
+  private async paginate<T>(path: string, auth: string, pick: (body: unknown) => T[]): Promise<T[]> {
+    const items: T[] = [];
+    for (let url: string | null = path; url; ) {
+      const res = await this.request("GET", url, auth);
+      if (!res.ok) throw await this.fail(res, "Listing installed repositories failed");
+      items.push(...pick(await res.json()));
+      url = nextPage(res.headers.get("link"), this.opts.apiUrl);
+    }
+    return items;
+  }
+
+  /** Every repository of every installation, keyed by lower-case full name. */
+  private async loadInstalled(): Promise<Map<string, Installed>> {
+    this.checkBlocked();
+    const repositories = new Map<string, Installed>();
+    const installations = await this.paginate("/app/installations?per_page=100", this.appJwt(), (b) => b as { id: number }[]);
+    for (const { id } of installations) {
+      // Listing needs only metadata: this token cannot touch Actions.
+      const { token } = await this.accessToken(id, { permissions: { metadata: "read" } });
+      const repos = await this.paginate("/installation/repositories?per_page=100", token, (b) => (b as { repositories: { full_name: string }[] }).repositories);
+      for (const r of repos) repositories.set(r.full_name.toLowerCase(), { fullName: r.full_name, installation: id });
+    }
+    return repositories;
+  }
+
+  /**
+   * Installed repositories, cached for a minute. A failed refresh keeps the last good list;
+   * with no list ever loaded, the error propagates.
+   */
+  private async installedMap(refresh = false): Promise<Map<string, Installed>> {
+    if (this.installed && !refresh && this.opts.now() - this.installed.loadedAt < INSTALLED_TTL_MS) return this.installed.repositories;
+    try {
+      this.loading ??= this.loadInstalled().finally(() => (this.loading = undefined));
+      this.installed = { repositories: await this.loading, loadedAt: this.opts.now() };
+    } catch (err) {
+      if (!this.installed) throw err;
+      this.opts.log.warn("Refreshing installed repositories failed; using the last list", { error: err });
+    }
+    return this.installed.repositories;
+  }
+
+  /** The installed repository by name (case-insensitive), refreshing once on a miss. Null when not installed. */
+  private async resolve(repository: string): Promise<Installed | null> {
+    const key = repository.toLowerCase();
+    return (await this.installedMap()).get(key) ?? (await this.installedMap(true)).get(key) ?? null;
+  }
+
+  /** Repositories the App is installed on, as GitHub spells them. */
+  async installedRepositories(): Promise<string[]> {
+    return [...(await this.installedMap()).values()].map((r) => r.fullName).sort((a, b) => a.localeCompare(b));
+  }
+
+  /** GitHub's spelling of an installed repository, or null when the App is not installed on it. */
+  async canonicalRepository(repository: string): Promise<string | null> {
+    return (await this.resolve(repository))?.fullName ?? null;
   }
 
   /**
@@ -165,12 +221,14 @@ export class GitHubClient {
    * Anything after the request may have reached GitHub without a definite answer is `unknown`.
    */
   async dispatch(req: DispatchRequest): Promise<AttemptOutcome> {
-    const repository = this.allowed.get(req.repository.toLowerCase());
-    if (!repository) return { state: "rejected", error: `Repository ${req.repository} is not in GITHUB_REPOSITORIES` };
     let token: string;
+    let repository: string;
     try {
       this.checkBlocked();
-      token = await this.installationToken(repository);
+      const target = await this.resolve(req.repository);
+      if (!target) return { state: "rejected", error: `GitHub App is not installed on ${req.repository}` };
+      repository = target.fullName;
+      token = await this.installationToken(target);
     } catch (err) {
       // Nothing was sent to the dispatch endpoint.
       if (err instanceof GitHubError && err.retryAt !== undefined) {
@@ -223,12 +281,13 @@ export class GitHubClient {
   }
 
   private async get<T>(repository: string, path: string, what: string): Promise<T> {
-    const canonical = this.canonical(repository);
     this.checkBlocked();
-    const token = await this.installationToken(canonical);
-    const [owner, repo] = canonical.split("/") as [string, string];
+    const target = await this.resolve(repository);
+    if (!target) throw new GitHubError(`GitHub App is not installed on ${repository}`, null);
+    const token = await this.installationToken(target);
+    const [owner, repo] = target.fullName.split("/") as [string, string];
     const res = await this.request("GET", `/repos/${encodePath(owner, repo)}${path}`, token);
-    if (res.status === 401) this.tokens.delete(canonical); // Revoked: mint a fresh token on the next call.
+    if (res.status === 401) this.tokens.delete(target.fullName); // Revoked: mint a fresh token on the next call.
     if (!res.ok) throw await this.fail(res, what);
     return (await res.json()) as T;
   }

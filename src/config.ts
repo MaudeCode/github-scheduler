@@ -13,13 +13,14 @@ export type Config = {
   tickSeconds: number;
   dispatchTimeoutMs: number;
   fakeGitHub: boolean;
+  /** Non-fatal configuration problems, logged at startup. */
+  warnings: string[];
   /** Pocket ID (or any OIDC provider) sign-in; null when OIDC_ISSUER_URL is unset. */
   oidc: OidcConfig | null;
   github: {
     apiUrl: string;
     appId: string;
     privateKey: string;
-    repositories: string[];
   };
 };
 
@@ -80,8 +81,6 @@ function loadOidc(env: Env, errors: string[]): OidcConfig | null {
   };
 }
 
-export const REPOSITORY = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/;
-
 type Env = Record<string, string | undefined>;
 
 /** `NAME` or the contents of the file named by `NAME_FILE`. */
@@ -107,12 +106,10 @@ export function loadConfig(env: Env = process.env): Config {
   const operatorToken = secret(env, "OPERATOR_TOKEN") ?? "";
   if (operatorToken.length < 16) errors.push("OPERATOR_TOKEN (or OPERATOR_TOKEN_FILE) must be at least 16 characters");
 
-  const repositories = (env.GITHUB_REPOSITORIES ?? (fakeGitHub ? "example-org/api,example-org/web" : ""))
-    .split(",")
-    .map((r) => r.trim())
-    .filter(Boolean);
-  if (repositories.length === 0) errors.push("GITHUB_REPOSITORIES must list at least one owner/repo");
-  for (const r of repositories) if (!REPOSITORY.test(r)) errors.push(`GITHUB_REPOSITORIES entry "${r}" is not owner/repo`);
+  const warnings: string[] = [];
+  if (env.GITHUB_REPOSITORIES !== undefined) {
+    warnings.push("GITHUB_REPOSITORIES is ignored: schedulable repositories are the ones the GitHub App is installed on");
+  }
 
   const appId = env.GITHUB_APP_ID?.trim() ?? "";
   const privateKey = secret(env, "GITHUB_APP_PRIVATE_KEY") ?? "";
@@ -133,12 +130,12 @@ export function loadConfig(env: Env = process.env): Config {
     tickSeconds: positive(env, "TICK_SECONDS", 15, errors),
     dispatchTimeoutMs: positive(env, "DISPATCH_TIMEOUT_SECONDS", 15, errors) * 1000,
     fakeGitHub,
+    warnings,
     oidc: loadOidc(env, errors),
     github: {
       apiUrl: (env.GITHUB_API_URL ?? "https://api.github.com").replace(/\/$/, ""),
       appId,
       privateKey,
-      repositories,
     },
   };
   if (errors.length) throw new ConfigError(`Invalid configuration:\n- ${errors.join("\n- ")}`);
