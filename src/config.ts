@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 export type Config = {
+  /** Release version baked into the image; 0.0.0-dev outside a release build. */
+  version: string;
   host: string;
   port: number;
   dataDir: string;
@@ -62,6 +64,7 @@ export function loadConfig(env: Env = process.env): Config {
 
   const dataDir = env.DATA_DIR ?? "./data";
   const config: Config = {
+    version: env.GITHUB_SCHEDULER_VERSION || "0.0.0-dev",
     host: env.HOST ?? "0.0.0.0",
     port: env.PORT === "0" ? 0 : positive(env, "PORT", 8080, errors),
     dataDir,

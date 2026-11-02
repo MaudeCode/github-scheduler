@@ -194,7 +194,10 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       try {
         ready = store.ping();
       } catch {}
-      return json({ status: ready ? "ready" : "not_ready", lastTickAt: lastTickAt && new Date(lastTickAt).toISOString() }, ready ? 200 : 503);
+      return json(
+        { status: ready ? "ready" : "not_ready", version: config.version, lastTickAt: lastTickAt && new Date(lastTickAt).toISOString() },
+        ready ? 200 : 503,
+      );
     }
     if (method === "GET" && STATIC[path]) {
       return new Response(Bun.file(join(PUBLIC_DIR, path.slice(1))), { headers: { "Content-Type": STATIC[path]! } });

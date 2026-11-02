@@ -1,41 +1,80 @@
 name: CI
 
 on:
+  workflow_call:
   pull_request:
   push:
     branches: [main]
 
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
-
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
-    runs-on: ubuntu-latest
+    name: Typecheck and tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
-      - uses: oven-sh/setup-bun@v2
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
       - run: bun test
 
-  container:
-    runs-on: ubuntu-latest
+  docker:
+    name: Docker (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v7
-      - run: docker build -t github-scheduler:ci .
-      - name: Smoke test with a mounted data directory
+      - *checkout
+      - name: Build the native image
+        id: build
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
-          mkdir -m 777 "$RUNNER_TEMP/data"
-          docker run -d --name scheduler -p 8080:8080 -v "$RUNNER_TEMP/data:/data" \
-            -e FAKE_GITHUB=1 -e OPERATOR_TOKEN=ci-operator-token-0123456789 -e COOKIE_SECURE=false github-scheduler:ci
-          for i in $(seq 30); do curl -fsS localhost:8080/readyz && break; sleep 1; done
-          curl -fsS -H "Authorization: Bearer ci-operator-token-0123456789" localhost:8080/api/schedules
-          test -s "$RUNNER_TEMP/data/scheduler.sqlite"
-      - if: failure()
-        run: docker logs scheduler
+          version="$(scripts/release-version.sh)"
+          docker build --platform "linux/$ARCH" --tag github-scheduler:local \
+            --build-arg "VERSION=$version" --build-arg "REVISION=$GITHUB_SHA" .
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Smoke-test the image with a mounted data directory
+        run: scripts/container-smoke.sh github-scheduler:local "${{ steps.build.outputs.version }}"
+      - name: Save the tested release image
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: docker save github-scheduler:local | gzip -1 > "$RUNNER_TEMP/image.tar.gz"
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docker-release-${{ matrix.arch }}
+          path: ${{ runner.temp }}/image.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+
+  check:
+    name: Checks
+    if: always()
+    needs: [test, docker]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every job
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: echo "$RESULTS" | jq -e 'all(.[]; .result == "success")'
