@@ -13,7 +13,7 @@ bun install
 bun run demo          # fake GitHub API, operator token "demo-operator-token", data in ./data
 ```
 
-Open http://localhost:8080 and sign in with `demo-operator-token`. Demo mode (`FAKE_GITHUB=1`) starts an in-process fake of the GitHub endpoints with a generated App key, so nothing reaches GitHub. Fake runs move to `in_progress` after 5 seconds and complete after 60 seconds. They live in memory, so after a restart old runs read as not found.
+Open http://localhost:8080 and sign in with `demo-operator-token`. Demo mode (`FAKE_GITHUB=1`) starts an in-process fake of the GitHub endpoints with a generated App key, so nothing reaches GitHub. Its App is installed on two synthetic repositories, `example-org/api` and `example-org/web`. Fake runs move to `in_progress` after 5 seconds and complete after 60 seconds. They live in memory, so after a restart old runs read as not found.
 
 Against real GitHub:
 
@@ -21,7 +21,6 @@ Against real GitHub:
 OPERATOR_TOKEN_FILE=./secrets/operator-token \
 GITHUB_APP_ID=123456 \
 GITHUB_APP_PRIVATE_KEY_FILE=./secrets/app.pem \
-GITHUB_REPOSITORIES=example-org/api,example-org/web \
 COOKIE_SECURE=false \
 bun start
 ```
@@ -39,7 +38,6 @@ docker run -d --name github-scheduler -p 8080:8080 \
   -e OPERATOR_TOKEN_FILE=/run/secrets/operator-token \
   -e GITHUB_APP_ID=123456 \
   -e GITHUB_APP_PRIVATE_KEY_FILE=/run/secrets/app.pem \
-  -e GITHUB_REPOSITORIES=example-org/api,example-org/web \
   ghcr.io/maudecode/github-scheduler:X.Y.Z
 ```
 
@@ -65,7 +63,6 @@ Every secret can be given directly or as `<NAME>_FILE` pointing at a file.
 | `OPERATOR_TOKEN` / `_FILE` | required | Administrator credential for the UI and API, at least 16 characters. Generate one with `openssl rand -base64 32`. |
 | `GITHUB_APP_ID` | required | Numeric GitHub App ID. |
 | `GITHUB_APP_PRIVATE_KEY` / `_FILE` | required | The App's PEM private key. |
-| `GITHUB_REPOSITORIES` | required | Comma-separated `owner/repo` allowlist. Schedules and dispatches are limited to these. |
 | `GITHUB_API_URL` | `https://api.github.com` | API base, for GitHub Enterprise Server. |
 | `DATA_DIR` | `./data` (`/data` in the image) | Directory holding `scheduler.sqlite`. |
 | `PORT` / `HOST` | `8080` / `0.0.0.0` | Listen address. |
@@ -97,6 +94,14 @@ If the provider is unreachable, "Sign in with Pocket ID" shows an error while to
 3. Put the client ID and secret in `OIDC_CLIENT_ID` and `OIDC_CLIENT_SECRET` (or `OIDC_CLIENT_SECRET_FILE`).
 
 The service must reach the issuer over HTTPS from where it runs; inside a cluster that may need DNS and network-policy changes.
+
+## Repositories
+
+The repositories you can schedule are the ones the GitHub App is installed on. There is no separate allowlist. To add a repository, add it to the App's installation in GitHub ("Only select repositories"); the API accepts it immediately, and the schedule form lists it within a minute (reload the page). The service lists installations with metadata-only tokens, and dispatches with a token limited to the one repository and `actions: write`.
+
+If you remove a repository from the installation, its schedules stay, but each dispatch is recorded as rejected with "GitHub App is not installed on owner/repo" and nothing is sent. If GitHub cannot be reached, the last loaded list keeps working; a freshly started service that has never loaded the list refuses new schedules with a 503 until it can.
+
+The old `GITHUB_REPOSITORIES` allowlist is no longer supported. If it is still set, the service refuses to start rather than silently allowing every installed repository; restrict repositories in the App's installation and remove the variable.
 
 ## Scheduling rules
 
@@ -171,8 +176,8 @@ Copying the files directly is only safe while the service is stopped, and must i
 
 ## Live provisioning (not done by this repository)
 
-1. Create a GitHub App with repository permission **Actions: Read and write** (metadata read is implied). No webhooks or events are needed.
-2. Install it on each repository in `GITHUB_REPOSITORIES` only, and download a private key.
+1. Create a GitHub App with repository permission **Actions: Read and write** (Metadata read is implied). No webhooks or events are needed.
+2. Install it with **Only select repositories** and pick the repositories you want to schedule, then download a private key.
 3. Ensure each target workflow has an `on: workflow_dispatch` trigger with the inputs your schedules send.
 4. Store the operator token and App private key as secrets mounted as files. Deploy one replica with a persistent volume at `/data`, behind TLS.
 5. Create schedules, confirm a manual "Run now" reaches the workflow, and only then remove or disable the workflow's native `schedule:` trigger.

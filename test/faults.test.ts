@@ -102,8 +102,11 @@ describe("definite outcomes", () => {
 });
 
 describe("process crashes", () => {
-  /** Run the real service against the fake GitHub API, start a manual dispatch, and SIGKILL it at `crashWhen`. */
-  async function crashDuringDispatch(crashWhen: () => boolean) {
+  /**
+   * Run the real service against the fake GitHub API, start a manual dispatch, and SIGKILL it at
+   * `crashWhen`. `beforeTrigger` runs once the schedule exists, so injected faults hit the dispatch.
+   */
+  async function crashDuringDispatch(crashWhen: () => boolean, beforeTrigger: () => void = () => {}) {
     const proc = Bun.spawn(["bun", join(import.meta.dir, "..", "src", "main.ts")], {
       env: { ...process.env, ...h.env, HOST: "127.0.0.1", PORT: "0", TICK_SECONDS: "3600", DISPATCH_TIMEOUT_SECONDS: "60" },
       stdout: "pipe",
@@ -125,6 +128,7 @@ describe("process crashes", () => {
         body: JSON.stringify({ name: "Nightly", repository: "example-org/api", workflow: "nightly.yml", ref: "main", cron: "0 3 * * *", timezone: "UTC" }),
       })
     ).json();
+    beforeTrigger();
     void fetch(`${url}/api/schedules/${schedule.schedule.id}/trigger`, { method: "POST", headers: { authorization: `Bearer ${OPERATOR_TOKEN}` } }).catch(() => {});
     for (let i = 0; !crashWhen(); i++) {
       if (i > 200) throw new Error("crash point never reached");
@@ -151,8 +155,11 @@ describe("process crashes", () => {
   test("a crash before sending leaves the attempt unknown for the operator without replaying", async () => {
     h = harness({ realTime: true });
     h.app.close();
-    h.fake.faults.token.push({ kind: "hang" });
-    const scheduleId = await crashDuringDispatch(() => h.fake.tokenRequests.length === 1);
+    const dispatchTokens = () => h.fake.tokenRequests.filter((t) => t.permissions.actions === "write").length;
+    const scheduleId = await crashDuringDispatch(
+      () => dispatchTokens() === 1,
+      () => h.fake.faults.token.push({ kind: "hang" }),
+    );
 
     h.restart();
     await h.tick();

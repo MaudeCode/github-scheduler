@@ -63,7 +63,23 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   const auth = new Auth(config.operatorToken, config.cookieSecure, now);
   const oidc = config.oidc && new Oidc(config.oidc, config.cookieSecure, now, log);
   if (config.oidc) log.addSecret(config.oidc.clientSecret);
-  const canonicalRepository = (r: string) => config.github.repositories.find((c) => c.toLowerCase() === r.toLowerCase()) ?? null;
+  const REPOSITORIES_UNAVAILABLE = "Could not load repositories from GitHub";
+
+  /** Validate a schedule body against the repositories the GitHub App is installed on. */
+  async function validateBody(req: Request) {
+    const body = await readJson(req);
+    const name = (body as { repository?: unknown })?.repository;
+    let repository: string | null = null;
+    if (typeof name === "string" && name.trim()) {
+      try {
+        repository = await github.canonicalRepository(name.trim());
+      } catch (err) {
+        log.warn(REPOSITORIES_UNAVAILABLE, { error: err });
+        throw new HttpError(503, { error: REPOSITORIES_UNAVAILABLE });
+      }
+    }
+    return validateSchedule(body, () => repository);
+  }
   let lastTickAt: number | null = null;
 
   scheduler.recover();
@@ -101,8 +117,17 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     const [resource, rawId, action] = parts;
 
     if (resource === "meta" && parts.length === 1 && method === "GET") {
+      let repositories: string[] = [];
+      let repositoriesError: string | undefined;
+      try {
+        repositories = await github.installedRepositories();
+      } catch (err) {
+        log.warn(REPOSITORIES_UNAVAILABLE, { error: err });
+        repositoriesError = REPOSITORIES_UNAVAILABLE;
+      }
       return json({
-        repositories: config.github.repositories,
+        repositories,
+        repositoriesError,
         timeZones: ["UTC", ...Intl.supportedValuesOf("timeZone")],
         catchUpMinutes: CATCH_UP_MS / 60_000,
         session: sessionView(auth.identity(req) ?? { method: "token" }),
@@ -112,7 +137,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     if (resource === "schedules" && parts.length === 1) {
       if (method === "GET") return json({ schedules: store.listSchedules().map((s) => scheduleView(store, s)) });
       if (method === "POST") {
-        const v = validateSchedule(await readJson(req), canonicalRepository);
+        const v = await validateBody(req);
         if (!v.ok) return json({ error: "Invalid schedule", fields: v.errors }, 400);
         return json({ schedule: scheduleView(store, scheduleOr404(scheduler.create(v.value))) }, 201);
       }
@@ -127,7 +152,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       }
       if (method === "PUT") {
         scheduleOr404(scheduleId);
-        const v = validateSchedule(await readJson(req), canonicalRepository);
+        const v = await validateBody(req);
         if (!v.ok) return json({ error: "Invalid schedule", fields: v.errors }, 400);
         scheduler.update(scheduleId, v.value);
         return json({ schedule: scheduleView(store, scheduleOr404(scheduleId)) });

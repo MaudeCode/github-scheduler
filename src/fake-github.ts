@@ -18,7 +18,11 @@ export type FakeRun = {
   createdAt: number;
 };
 
-type IssuedToken = { repositories: string[]; permissions: Record<string, string>; expiresAt: number };
+/** `repositories` is absent for a token covering every repository of its installation. */
+type IssuedToken = { installation: number; repositories?: string[]; permissions: Record<string, string>; expiresAt: number };
+
+/** Synthetic repositories the demo mode's fake App is installed on. */
+export const DEMO_REPOSITORIES = ["example-org/api", "example-org/web"];
 
 /**
  * Local stand-in for the GitHub REST endpoints the scheduler uses: App installation tokens,
@@ -37,12 +41,17 @@ export class FakeGitHub {
   readonly runs: FakeRun[] = [];
   /** Every dispatch request received, including ones answered with a fault. */
   readonly dispatchRequests: Array<{ repository: string; workflow: string; ref: string; inputs: Record<string, unknown> }> = [];
-  readonly tokenRequests: Array<{ installation: number; repositories: string[]; permissions: Record<string, string> }> = [];
+  readonly tokenRequests: Array<{ installation: number; repositories?: string[]; permissions: Record<string, string> }> = [];
+  /** Repositories per page of /installation/repositories, at most the requested per_page. */
+  pageSize = 100;
+  private installationIds = new Map<string, number>();
+  private suspended = new Set<number>();
+  private installed: string[] = [];
   readonly faults: { dispatch: Fault[]; token: Fault[] } = { dispatch: [], token: [] };
   tokenTtlMs = 60 * 60_000;
 
   constructor(
-    readonly repositories: string[],
+    repositories: string[],
     readonly now: () => number = Date.now,
     /** Demo mode: runs report in_progress, then completed/success after this long. */
     private autoCompleteMs?: number,
@@ -50,6 +59,24 @@ export class FakeGitHub {
     const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
     this.privateKeyPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
     this.publicKey = publicKey;
+    for (const r of repositories) this.install(r);
+  }
+
+  /** Install the App on a repository; each owner gets one installation. */
+  install(repository: string): void {
+    const owner = repository.split("/")[0]!.toLowerCase();
+    if (!this.installationIds.has(owner)) this.installationIds.set(owner, 1000 + this.installationIds.size);
+    if (!this.installed.includes(repository)) this.installed.push(repository);
+  }
+
+  /** Suspend the installation of `owner`: GitHub refuses its tokens until unsuspended. */
+  suspend(owner: string): void {
+    const id = this.installationIds.get(owner.toLowerCase());
+    if (id !== undefined) this.suspended.add(id);
+  }
+
+  uninstall(repository: string): void {
+    this.installed = this.installed.filter((r) => r !== repository);
   }
 
   static start(repositories: string[], now?: () => number, autoCompleteMs?: number): FakeGitHub {
@@ -81,10 +108,8 @@ export class FakeGitHub {
     if (run) Object.assign(run, { status: "completed", conclusion });
   }
 
-  private installationFor(repository: string): number | null {
-    const owners = [...new Set(this.repositories.map((r) => r.split("/")[0]!.toLowerCase()))];
-    const known = this.repositories.some((r) => r.toLowerCase() === repository.toLowerCase());
-    return known ? 1000 + owners.indexOf(repository.split("/")[0]!.toLowerCase()) : null;
+  private reposOf(installation: number): string[] {
+    return this.installed.filter((r) => this.installationIds.get(r.split("/")[0]!.toLowerCase()) === installation);
   }
 
   private validJwt(req: Request): boolean {
@@ -133,22 +158,46 @@ export class FakeGitHub {
     const path = url.pathname;
     let m: RegExpMatchArray | null;
 
-    if ((m = path.match(/^\/repos\/([^/]+)\/([^/]+)\/installation$/)) && req.method === "GET") {
+    if (path === "/app/installations" && req.method === "GET") {
       if (!this.validJwt(req)) return Response.json({ message: "Bad credentials" }, { status: 401 });
-      const installation = this.installationFor(`${m[1]}/${m[2]}`);
-      return installation === null ? Response.json({ message: "Not Found" }, { status: 404 }) : Response.json({ id: installation });
+      return Response.json(
+        [...this.installationIds].map(([login, id]) => ({ id, account: { login }, suspended_at: this.suspended.has(id) ? new Date(this.now()).toISOString() : null })),
+      );
+    }
+
+    if (path === "/installation/repositories" && req.method === "GET") {
+      const token = this.token(req);
+      if (!token) return Response.json({ message: "Bad credentials" }, { status: 401 });
+      const all = this.reposOf(token.installation).filter((r) => !token.repositories || token.repositories.includes(r.split("/")[1]!));
+      const size = Math.min(Number(url.searchParams.get("per_page") ?? 30), this.pageSize);
+      const page = Number(url.searchParams.get("page") ?? 1);
+      const headers = new Headers();
+      if (page * size < all.length) {
+        const next = new URL(url);
+        next.searchParams.set("page", String(page + 1));
+        headers.set("link", `<${next.href}>; rel="next"`);
+      }
+      const repositories = all.slice((page - 1) * size, page * size).map((full_name) => ({ full_name }));
+      return Response.json({ total_count: all.length, repositories }, { headers });
     }
 
     if ((m = path.match(/^\/app\/installations\/(\d+)\/access_tokens$/)) && req.method === "POST") {
       if (!this.validJwt(req)) return Response.json({ message: "Bad credentials" }, { status: 401 });
-      const body = (await req.json()) as { repositories: string[]; permissions: Record<string, string> };
-      this.tokenRequests.push({ installation: Number(m[1]), ...body });
+      const installation = Number(m[1]);
+      const body = (await req.json()) as { repositories?: string[]; permissions: Record<string, string> };
+      this.tokenRequests.push({ installation, ...body });
       const fault = this.faults.token.shift();
       if (fault?.kind === "status") return this.respond(fault);
       if (fault) return this.hang();
+      if (![...this.installationIds.values()].includes(installation)) return Response.json({ message: "Not Found" }, { status: 404 });
+      if (this.suspended.has(installation)) return Response.json({ message: "This installation has been suspended" }, { status: 403 });
+      const names = this.reposOf(installation).map((r) => r.split("/")[1]!);
+      if (body.repositories?.some((r) => !names.includes(r))) {
+        return Response.json({ message: "There is at least one repository that does not exist or is not accessible to the parent installation." }, { status: 422 });
+      }
       const value = `ghs_fake_${randomBytes(18).toString("hex")}`;
       const expiresAt = this.now() + this.tokenTtlMs;
-      this.tokens.set(value, { ...body, expiresAt });
+      this.tokens.set(value, { installation, ...body, expiresAt });
       return Response.json({ token: value, expires_at: new Date(expiresAt).toISOString() }, { status: 201 });
     }
 
@@ -158,7 +207,8 @@ export class FakeGitHub {
     const repository = `${owner}/${repo}`;
     const token = this.token(req);
     if (!token) return Response.json({ message: "Bad credentials" }, { status: 401 });
-    if (!token.repositories.includes(repo)) return Response.json({ message: "Resource not accessible by integration" }, { status: 403 });
+    const reachable = this.reposOf(token.installation).includes(repository) && (!token.repositories || token.repositories.includes(repo));
+    if (!reachable) return Response.json({ message: "Resource not accessible by integration" }, { status: 403 });
 
     if ((m = rest.match(/^workflows\/([^/]+)\/dispatches$/)) && req.method === "POST") {
       if (token.permissions.actions !== "write") return Response.json({ message: "Resource not accessible by integration" }, { status: 403 });

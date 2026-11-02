@@ -1,6 +1,6 @@
 import { createApp } from "./app";
 import { ConfigError, loadConfig } from "./config";
-import { FakeGitHub } from "./fake-github";
+import { DEMO_REPOSITORIES, FakeGitHub } from "./fake-github";
 import { Logger } from "./log";
 
 const log = new Logger();
@@ -15,14 +15,14 @@ try {
 
 let fake: FakeGitHub | undefined;
 if (config.fakeGitHub) {
-  fake = FakeGitHub.start(config.github.repositories, Date.now, 60_000);
+  fake = FakeGitHub.start(DEMO_REPOSITORIES, Date.now, 60_000);
   config.github = { ...config.github, apiUrl: fake.url, appId: fake.appId, privateKey: fake.privateKeyPem };
   log.warn("FAKE_GITHUB=1: dispatching to an in-process fake GitHub API", { apiUrl: fake.url });
 }
 
 const app = createApp({ config, log });
 const server = Bun.serve({ hostname: config.host, port: config.port, fetch: app.fetch, maxRequestBodySize: 1 << 20 });
-log.info("Listening", { version: config.version, url: `http://${config.host}:${server.port}`, database: config.dbPath, repositories: config.github.repositories });
+log.info("Listening", { version: config.version, url: `http://${config.host}:${server.port}`, database: config.dbPath });
 
 void app.tick();
 const timer = setInterval(() => void app.tick(), config.tickSeconds * 1000);
