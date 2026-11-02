@@ -1,0 +1,138 @@
+import { randomBytes } from "node:crypto";
+import * as client from "openid-client";
+import { cookieHeader, readCookie, type Identity } from "./auth";
+import { isSecureOrLoopback, type OidcConfig } from "./config";
+import type { Logger } from "./log";
+
+const LOGIN_COOKIE = "gs_oidc";
+const LOGIN_TTL_MS = 10 * 60_000;
+// ponytail: pending sign-ins are capped in memory; abandoned ones expire after ten minutes.
+const MAX_PENDING = 1000;
+export const CALLBACK_PATH = "/auth/oidc/callback";
+
+type Pending = { state: string; nonce: string; verifier: string; createdAt: number };
+
+export type OidcResult =
+  | { ok: true; identity: Extract<Identity, { method: "oidc" }> }
+  | { ok: false; status: 401 | 403; message: string };
+
+/**
+ * OpenID Connect sign-in (authorization code with PKCE) through openid-client, which owns
+ * discovery and ID-token validation. Login state is server-side, single-use and short-lived.
+ */
+export class Oidc {
+  private configuration?: Promise<client.Configuration>;
+  private pending = new Map<string, Pending>();
+
+  constructor(
+    private settings: OidcConfig,
+    private cookieSecure: boolean,
+    private now: () => number,
+    private log: Logger,
+  ) {}
+
+  private get redirectUri(): string {
+    return this.settings.publicUrl + CALLBACK_PATH;
+  }
+
+  /** Discovery is fetched on first use and cached; a failure is retried on the next sign-in. */
+  private config(): Promise<client.Configuration> {
+    this.configuration ??= client
+      .discovery(
+        this.settings.issuer,
+        this.settings.clientId,
+        { redirect_uris: [this.redirectUri], response_types: ["code"] },
+        client.ClientSecretBasic(this.settings.clientSecret),
+        {
+          timeout: 10,
+          execute: [
+            // Verify ID-token signatures against the provider's JWKS, not only TLS to the token endpoint.
+            client.enableNonRepudiationChecks,
+            // Plain HTTP is accepted only for a loopback issuer (local runs and tests).
+            ...(this.settings.issuer.protocol === "http:" && isSecureOrLoopback(this.settings.issuer) ? [client.allowInsecureRequests] : []),
+          ],
+        },
+      )
+      .catch((err) => {
+        this.configuration = undefined;
+        throw err;
+      });
+    return this.configuration;
+  }
+
+  private loginCookie(value: string, maxAgeSeconds: number): string {
+    return cookieHeader(LOGIN_COOKIE, value, { maxAgeSeconds, secure: this.cookieSecure, sameSite: "Lax", path: "/auth/oidc" });
+  }
+
+  clearLoginCookie(): string {
+    return this.loginCookie("", 0);
+  }
+
+  /** Start a sign-in: returns the authorization URL and the cookie that ties the callback to it. */
+  async begin(): Promise<{ location: string; cookie: string }> {
+    const config = await this.config();
+    const now = this.now();
+    for (const [id, p] of this.pending) if (now - p.createdAt > LOGIN_TTL_MS) this.pending.delete(id);
+    if (this.pending.size >= MAX_PENDING) this.pending.delete(this.pending.keys().next().value!);
+
+    const pending: Pending = {
+      state: client.randomState(),
+      nonce: client.randomNonce(),
+      verifier: client.randomPKCECodeVerifier(),
+      createdAt: now,
+    };
+    const id = randomBytes(32).toString("base64url");
+    this.pending.set(id, pending);
+    const url = client.buildAuthorizationUrl(config, {
+      redirect_uri: this.redirectUri,
+      scope: "openid profile email groups",
+      state: pending.state,
+      nonce: pending.nonce,
+      code_challenge: await client.calculatePKCECodeChallenge(pending.verifier),
+      code_challenge_method: "S256",
+    });
+    return { location: url.href, cookie: this.loginCookie(id, LOGIN_TTL_MS / 1000) };
+  }
+
+  /** Finish a sign-in from the callback request. Every outcome consumes the login state. */
+  async complete(req: Request): Promise<OidcResult> {
+    const id = readCookie(req, LOGIN_COOKIE);
+    const pending = id ? this.pending.get(id) : undefined;
+    if (id) this.pending.delete(id);
+    const fail = (reason: string, status: 401 | 403 = 401, message = "Sign-in failed. Start again."): OidcResult => {
+      this.log.warn("Sign-in", { method: "oidc", outcome: "rejected", reason });
+      return { ok: false, status, message };
+    };
+    if (!pending) return fail("missing or used login state");
+    if (this.now() - pending.createdAt > LOGIN_TTL_MS) return fail("login state expired", 401, "Sign-in expired. Start again.");
+
+    let claims: client.IDToken | undefined;
+    try {
+      const config = await this.config();
+      // The callback reaches us through the proxy; validate it against the registered redirect URI.
+      const callback = new URL(this.redirectUri);
+      callback.search = new URL(req.url).search;
+      const tokens = await client.authorizationCodeGrant(config, callback, {
+        expectedState: pending.state,
+        expectedNonce: pending.nonce,
+        pkceCodeVerifier: pending.verifier,
+        idTokenExpected: true,
+      });
+      claims = tokens.claims();
+    } catch (err) {
+      // Error codes only: messages and causes can echo provider responses.
+      const code = (err as { code?: unknown }).code;
+      return fail(typeof code === "string" ? code : (err as Error).name || "error");
+    }
+    if (!claims) return fail("no ID token");
+
+    const groups = Array.isArray(claims.groups) ? claims.groups.filter((g): g is string => typeof g === "string") : [];
+    if (!groups.some((g) => this.settings.allowedGroups.includes(g))) {
+      this.log.warn("Sign-in", { method: "oidc", outcome: "not allowed", subject: claims.sub });
+      return { ok: false, status: 403, message: "Your account is not allowed to use GitHub Scheduler." };
+    }
+    const label = [claims.name, claims.preferred_username, claims.email].find((v): v is string => typeof v === "string" && v.length > 0);
+    this.log.info("Sign-in", { method: "oidc", outcome: "accepted", subject: claims.sub });
+    return { ok: true, identity: { method: "oidc", subject: claims.sub, name: label ?? claims.sub } };
+  }
+}

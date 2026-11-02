@@ -13,6 +13,8 @@ export type Config = {
   tickSeconds: number;
   dispatchTimeoutMs: number;
   fakeGitHub: boolean;
+  /** Pocket ID (or any OIDC provider) sign-in; null when OIDC_ISSUER_URL is unset. */
+  oidc: OidcConfig | null;
   github: {
     apiUrl: string;
     appId: string;
@@ -20,6 +22,63 @@ export type Config = {
     repositories: string[];
   };
 };
+
+export type OidcConfig = {
+  issuer: URL;
+  clientId: string;
+  clientSecret: string;
+  /** External base URL; the redirect URI is PUBLIC_URL + /auth/oidc/callback. */
+  publicUrl: string;
+  allowedGroups: string[];
+};
+
+const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/** HTTPS, or plain HTTP to a loopback host (local runs and tests). */
+export function isSecureOrLoopback(url: URL): boolean {
+  return url.protocol === "https:" || (url.protocol === "http:" && LOOPBACK.has(url.hostname));
+}
+
+function parseUrl(value: string | undefined): URL | null {
+  try {
+    return value ? new URL(value) : null;
+  } catch {
+    return null;
+  }
+}
+
+function loadOidc(env: Env, errors: string[]): OidcConfig | null {
+  const names = ["OIDC_ISSUER_URL", "OIDC_CLIENT_ID", "OIDC_CLIENT_SECRET", "PUBLIC_URL", "OIDC_ALLOWED_GROUPS"];
+  const clientSecret = secret(env, "OIDC_CLIENT_SECRET");
+  const values: Record<string, string | undefined> = {
+    OIDC_ISSUER_URL: env.OIDC_ISSUER_URL?.trim() || undefined,
+    OIDC_CLIENT_ID: env.OIDC_CLIENT_ID?.trim() || undefined,
+    OIDC_CLIENT_SECRET: clientSecret,
+    PUBLIC_URL: env.PUBLIC_URL?.trim() || undefined,
+    OIDC_ALLOWED_GROUPS: env.OIDC_ALLOWED_GROUPS?.trim() || undefined,
+  };
+  const oidcSet = names.filter((n) => n !== "PUBLIC_URL" && values[n] !== undefined);
+  if (oidcSet.length === 0) return null;
+  const missing = names.filter((n) => values[n] === undefined);
+  if (missing.length) {
+    errors.push(`OIDC sign-in is partially configured; also set ${missing.map((n) => (n === "OIDC_CLIENT_SECRET" ? "OIDC_CLIENT_SECRET (or OIDC_CLIENT_SECRET_FILE)" : n)).join(", ")}`);
+    return null;
+  }
+  const issuer = parseUrl(values.OIDC_ISSUER_URL);
+  if (!issuer || !isSecureOrLoopback(issuer)) errors.push("OIDC_ISSUER_URL must be an https URL");
+  const publicUrl = parseUrl(values.PUBLIC_URL);
+  if (!publicUrl || !isSecureOrLoopback(publicUrl)) errors.push("PUBLIC_URL must be an https URL");
+  const allowedGroups = values.OIDC_ALLOWED_GROUPS!.split(",").map((g) => g.trim()).filter(Boolean);
+  if (allowedGroups.length === 0) errors.push("OIDC_ALLOWED_GROUPS must list at least one group");
+  if (!issuer || !publicUrl) return null;
+  return {
+    issuer,
+    clientId: values.OIDC_CLIENT_ID!,
+    clientSecret: clientSecret!,
+    publicUrl: publicUrl.origin + publicUrl.pathname.replace(/\/$/, ""),
+    allowedGroups,
+  };
+}
 
 export const REPOSITORY = /^[A-Za-z0-9-]+\/[A-Za-z0-9._-]+$/;
 
@@ -74,6 +133,7 @@ export function loadConfig(env: Env = process.env): Config {
     tickSeconds: positive(env, "TICK_SECONDS", 15, errors),
     dispatchTimeoutMs: positive(env, "DISPATCH_TIMEOUT_SECONDS", 15, errors) * 1000,
     fakeGitHub,
+    oidc: loadOidc(env, errors),
     github: {
       apiUrl: (env.GITHUB_API_URL ?? "https://api.github.com").replace(/\/$/, ""),
       appId,

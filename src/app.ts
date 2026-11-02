@@ -1,8 +1,9 @@
 import { join } from "node:path";
-import { Auth } from "./auth";
+import { Auth, type Identity } from "./auth";
 import type { Config } from "./config";
 import { GitHubClient, GitHubError } from "./github";
 import { Logger } from "./log";
+import { CALLBACK_PATH, Oidc } from "./oidc";
 import { occurrenceViews, scheduleView } from "./projection";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
 import { Store } from "./store";
@@ -15,6 +16,13 @@ const SECURITY_HEADERS = {
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "no-referrer",
 };
+
+const SIGNED_IN_PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=/"><title>GitHub Scheduler</title></head><body><a href="/">Continue</a></body></html>`;
+const OIDC_SIGN_IN = `<a class="button" href="/auth/oidc/login">Sign in with Pocket ID</a><p class="divider">or</p>`;
+
+function sessionView(identity: Identity) {
+  return identity.method === "oidc" ? { method: "oidc", label: `Signed in as ${identity.name}` } : { method: "token", label: "Signed in with the operator token" };
+}
 
 export type AppOptions = { config: Config; now?: () => number; log?: Logger };
 export type App = ReturnType<typeof createApp>;
@@ -53,6 +61,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   const github = new GitHubClient({ ...config.github, timeoutMs: config.dispatchTimeoutMs, now, log });
   const scheduler = new Scheduler(store, github, now, log);
   const auth = new Auth(config.operatorToken, config.cookieSecure, now);
+  const oidc = config.oidc && new Oidc(config.oidc, config.cookieSecure, now, log);
+  if (config.oidc) log.addSecret(config.oidc.clientSecret);
   const canonicalRepository = (r: string) => config.github.repositories.find((c) => c.toLowerCase() === r.toLowerCase()) ?? null;
   let lastTickAt: number | null = null;
 
@@ -95,6 +105,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         repositories: config.github.repositories,
         timeZones: ["UTC", ...Intl.supportedValuesOf("timeZone")],
         catchUpMinutes: CATCH_UP_MS / 60_000,
+        session: sessionView(auth.identity(req) ?? { method: "token" }),
       });
     }
 
@@ -206,10 +217,35 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       const form = await req.formData().catch(() => null);
       const token = form?.get("token");
       if (typeof token === "string" && auth.checkToken(token)) {
-        return new Response(null, { status: 303, headers: { Location: "/", "Set-Cookie": auth.startSession() } });
+        log.info("Sign-in", { method: "token", outcome: "accepted" });
+        return new Response(null, { status: 303, headers: { Location: "/", "Set-Cookie": auth.startSession({ method: "token" }) } });
       }
-      log.warn("Rejected sign-in attempt");
+      log.warn("Sign-in", { method: "token", outcome: "rejected" });
       return page("login.html", 401, "Invalid token");
+    }
+    if (method === "GET" && path === "/auth/oidc/login" && oidc) {
+      try {
+        const { location, cookie } = await oidc.begin();
+        return new Response(null, { status: 302, headers: { Location: location, "Set-Cookie": cookie, "Cache-Control": "no-store" } });
+      } catch (err) {
+        const code = (err as { code?: unknown }).code;
+        log.warn("OIDC provider unavailable", { error: typeof code === "string" ? code : (err as Error).name });
+        return page("login.html", 502, "Pocket ID is unavailable. Sign in with the operator token.");
+      }
+    }
+    if (method === "GET" && path === CALLBACK_PATH && oidc) {
+      const result = await oidc.complete(req);
+      if (!result.ok) {
+        const res = await page("login.html", result.status, result.message);
+        res.headers.append("Set-Cookie", oidc.clearLoginCookie());
+        return res;
+      }
+      // A meta refresh is a same-site navigation, so the SameSite=Strict session cookie is sent with
+      // it; a redirect would still count as the provider's cross-site navigation.
+      const headers = new Headers({ "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+      headers.append("Set-Cookie", auth.startSession(result.identity));
+      headers.append("Set-Cookie", oidc.clearLoginCookie());
+      return new Response(SIGNED_IN_PAGE, { status: 200, headers });
     }
     if (method === "POST" && path === "/logout") {
       return new Response(null, { status: 303, headers: { Location: "/", "Set-Cookie": auth.endSession(req) } });
@@ -229,9 +265,11 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return json({ error: "Not found" }, 404);
   }
 
+  /** Serve a static page; `error` must be fixed server text, never request data. */
   async function page(file: string, status = 200, error?: string): Promise<Response> {
     let html = await Bun.file(join(PUBLIC_DIR, file)).text();
     if (error) html = html.replace("<!--error-->", `<p class="error" role="alert">${error}</p>`);
+    if (oidc) html = html.replace("<!--oidc-->", OIDC_SIGN_IN);
     return new Response(html, { status, headers: { "Content-Type": "text/html; charset=utf-8" } });
   }
 

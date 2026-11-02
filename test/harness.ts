@@ -28,7 +28,7 @@ export class Clock {
 export type Harness = Awaited<ReturnType<typeof harness>>;
 
 /** A disposable database, a fake GitHub API, and a running app wired to both. */
-export function harness(opts: { start?: string; realTime?: boolean; repositories?: string[] } = {}) {
+export function harness(opts: { start?: string; realTime?: boolean; repositories?: string[]; env?: Record<string, string> } = {}) {
   const clock = new Clock(opts.start ?? "2026-11-02T12:00:00Z");
   const now = opts.realTime ? Date.now : clock.now;
   const repositories = opts.repositories ?? REPOS;
@@ -44,6 +44,7 @@ export function harness(opts: { start?: string; realTime?: boolean; repositories
     DATA_DIR: dir,
     DISPATCH_TIMEOUT_SECONDS: "0.3",
     COOKIE_SECURE: "false",
+    ...opts.env,
   };
   const apps: App[] = [];
   const start = (overrides: Record<string, string> = {}) => {

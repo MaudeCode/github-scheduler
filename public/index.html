@@ -10,7 +10,10 @@
   <body>
     <header class="top">
       <h1>GitHub Scheduler</h1>
-      <form method="post" action="/logout"><button type="submit" class="quiet">Sign out</button></form>
+      <div class="session">
+        <span id="signed-in-as"></span>
+        <form method="post" action="/logout"><button type="submit" class="quiet">Sign out</button></form>
+      </div>
     </header>
     <main>
       <p id="status" role="status" aria-live="polite"></p>
