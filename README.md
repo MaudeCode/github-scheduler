@@ -73,8 +73,30 @@ Every secret can be given directly or as `<NAME>_FILE` pointing at a file.
 | `TICK_SECONDS` | `15` | Scheduler loop interval. Occurrences fire within one tick of their time. |
 | `DISPATCH_TIMEOUT_SECONDS` | `15` | Per-request GitHub timeout. A dispatch that times out becomes `unknown`. |
 | `FAKE_GITHUB` | unset | `1` uses the in-process fake GitHub API (demo and tests). |
+| `OIDC_ISSUER_URL` | unset | OIDC issuer, e.g. `https://sso.example.com`. Setting it enables "Sign in with Pocket ID"; the other `OIDC_*` variables and `PUBLIC_URL` then become required. |
+| `OIDC_CLIENT_ID` | — | Client ID registered with the provider. |
+| `OIDC_CLIENT_SECRET` / `_FILE` | — | Client secret (confidential client). |
+| `OIDC_ALLOWED_GROUPS` | — | Comma-separated groups. Only users whose `groups` claim contains one of them can sign in. |
+| `PUBLIC_URL` | — | External base URL, e.g. `https://scheduler.example.com`. The redirect URI is `PUBLIC_URL/auth/oidc/callback`. |
 
-Logs are JSON lines on stdout. Registered secrets (operator token, private key, App JWTs, installation tokens) and credential-named fields are redacted before writing.
+Logs are JSON lines on stdout. Registered secrets (operator token, private key, App JWTs, installation tokens, OIDC client secret) and credential-named fields are redacted before writing.
+
+## Signing in
+
+The UI offers up to two ways to sign in, and both create the same 12-hour session cookie (HttpOnly, SameSite=Strict, Secure unless `COOKIE_SECURE=false`). Sessions are in memory, so a restart signs everyone out.
+
+- **Operator token.** Always available. It is also the only API credential (`Authorization: Bearer`), and the break-glass sign-in when the identity provider is down.
+- **Pocket ID (OIDC).** Shown when `OIDC_ISSUER_URL` is set. The service uses the authorization code flow with PKCE (S256), state and nonce, and verifies the ID token's signature against the provider's JWKS, plus its issuer, audience and expiry. Login state is single-use and expires after 10 minutes. A user outside `OIDC_ALLOWED_GROUPS` is refused. Provider tokens are not stored and are not accepted by the API. Sign-out ends the local session only.
+
+If the provider is unreachable, "Sign in with Pocket ID" shows an error while token sign-in and `/readyz` keep working.
+
+### Pocket ID client
+
+1. Create an OIDC client with callback URL `https://scheduler.example.com/auth/oidc/callback` (your `PUBLIC_URL` plus `/auth/oidc/callback`). Leave it confidential and enable PKCE.
+2. Restrict it to the group you list in `OIDC_ALLOWED_GROUPS`. The service enforces that group itself as well.
+3. Put the client ID and secret in `OIDC_CLIENT_ID` and `OIDC_CLIENT_SECRET` (or `OIDC_CLIENT_SECRET_FILE`).
+
+The service must reach the issuer over HTTPS from where it runs; inside a cluster that may need DNS and network-policy changes.
 
 ## Scheduling rules
 

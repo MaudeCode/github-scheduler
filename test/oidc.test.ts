@@ -1,0 +1,193 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ConfigError, loadConfig } from "../src/config";
+import { FakeOidc, type FakeUser, type TokenFault } from "./fake-oidc";
+import { MINUTE, OPERATOR_TOKEN, harness, type Harness } from "./harness";
+
+let h: Harness;
+let idp: FakeOidc;
+afterEach(() => {
+  h?.cleanup();
+  idp?.stop();
+});
+
+const ADA: FakeUser = { sub: "user-ada", name: "Ada Lovelace", email: "ada@example.test", groups: ["scheduler-admins"] };
+
+async function setup() {
+  idp = await FakeOidc.start();
+  h = harness({
+    env: {
+      OIDC_ISSUER_URL: idp.issuer,
+      OIDC_CLIENT_ID: idp.clientId,
+      OIDC_CLIENT_SECRET: idp.clientSecret,
+      PUBLIC_URL: "http://localhost:8080",
+      OIDC_ALLOWED_GROUPS: "scheduler-admins, operators",
+    },
+  });
+}
+
+/** A request with no bearer token, as a browser sends it. */
+function browser(path: string, init: { cookie?: string; method?: string; body?: BodyInit } = {}) {
+  const headers: Record<string, string> = init.cookie ? { cookie: init.cookie } : {};
+  return h.app.fetch(new Request(`http://scheduler.test${path}`, { method: init.method ?? "GET", headers, body: init.body }));
+}
+
+function setCookie(res: Response, name: string): string | undefined {
+  return res.headers.getSetCookie().find((c) => c.startsWith(`${name}=`));
+}
+const cookieValue = (header: string | undefined) => header?.split(";")[0]!.split("=")[1] ?? "";
+
+/** Start a sign-in, let the provider approve it, and deliver the callback. */
+async function signIn(user: FakeUser, opts: { fault?: TokenFault; tamper?: (url: URL) => void; withoutCookie?: boolean; delayMs?: number } = {}) {
+  const start = await browser("/auth/oidc/login");
+  const loginCookie = setCookie(start, "gs_oidc");
+  const back = new URL(idp.approve(start.headers.get("location")!, user, opts.fault));
+  opts.tamper?.(back);
+  if (opts.delayMs) h.clock.advance(opts.delayMs);
+  const callbackPath = back.pathname + back.search;
+  const cookie = opts.withoutCookie ? undefined : `gs_oidc=${cookieValue(loginCookie)}`;
+  const callback = await browser(callbackPath, { cookie });
+  return { start, loginCookie, callback, callbackPath, cookie };
+}
+
+describe("OIDC sign-in", () => {
+  test("a member of an allowed group signs in through the provider and gets the same session as the token path", async () => {
+    await setup();
+    const loginPage = await (await browser("/")).text();
+    expect(loginPage).toContain('href="/auth/oidc/login"');
+    expect(loginPage).toContain('action="/login"');
+
+    const { start, loginCookie, callback } = await signIn(ADA);
+    expect(start.status).toBe(302);
+    const authorize = new URL(start.headers.get("location")!);
+    expect(authorize.searchParams.get("code_challenge_method")).toBe("S256");
+    expect(authorize.searchParams.get("redirect_uri")).toBe("http://localhost:8080/auth/oidc/callback");
+    expect(authorize.searchParams.get("scope")).toBe("openid profile email groups");
+    expect(loginCookie).toContain("HttpOnly; SameSite=Lax");
+
+    expect(callback.status).toBe(200);
+    expect(await callback.text()).toContain('<meta http-equiv="refresh" content="0;url=/">');
+    const session = setCookie(callback, "gs_session");
+    expect(session).toContain("HttpOnly; SameSite=Strict");
+    expect(setCookie(callback, "gs_oidc")).toContain("Max-Age=0");
+
+    const cookie = `gs_session=${cookieValue(session)}`;
+    expect(await (await browser("/", { cookie })).text()).toContain("/app.js");
+    const meta = await (await browser("/api/meta", { cookie })).json();
+    expect(meta.session).toEqual({ method: "oidc", label: "Signed in as Ada Lovelace" });
+
+    const tokenSignIn = await browser("/login", { method: "POST", body: new URLSearchParams({ token: OPERATOR_TOKEN }) });
+    expect(tokenSignIn.status).toBe(303);
+    const tokenCookie = `gs_session=${cookieValue(setCookie(tokenSignIn, "gs_session"))}`;
+    expect((await (await browser("/api/meta", { cookie: tokenCookie })).json()).session.method).toBe("token");
+  });
+
+  test.each([
+    { name: "a mismatched state", opts: { tamper: (u: URL) => u.searchParams.set("state", "forged") } },
+    { name: "missing login state", opts: { withoutCookie: true } },
+    { name: "login state older than ten minutes", opts: { delayMs: 10 * MINUTE + 1000 } },
+    { name: "a nonce mismatch", opts: { fault: { nonce: "other-nonce" } } },
+    { name: "an ID token signed by an unpublished key", opts: { fault: { foreignKey: true } } },
+    { name: "an ID token from another issuer", opts: { fault: { issuer: "http://issuer.example.test" } } },
+    { name: "an ID token for another client", opts: { fault: { audience: "another-client" } } },
+    { name: "an expired ID token", opts: { fault: { expired: true } } },
+  ])("rejects $name without a session", async ({ opts }) => {
+    await setup();
+    const { callback } = await signIn(ADA, opts);
+    expect(callback.status).toBe(401);
+    expect(setCookie(callback, "gs_session")).toBeUndefined();
+  });
+
+  test("login state is single-use, and a user outside the allowed groups is refused", async () => {
+    await setup();
+    // Two valid codes for one authorization request: only the first callback may use its login state.
+    const start = await browser("/auth/oidc/login");
+    const cookie = `gs_oidc=${cookieValue(setCookie(start, "gs_oidc"))}`;
+    const [first, second] = [0, 1].map(() => new URL(idp.approve(start.headers.get("location")!, ADA)));
+    const accepted = await browser(first!.pathname + first!.search, { cookie });
+    expect(setCookie(accepted, "gs_session")).toBeDefined();
+    const reused = await browser(second!.pathname + second!.search, { cookie });
+    expect(reused.status).toBe(401);
+    expect(setCookie(reused, "gs_session")).toBeUndefined();
+
+    const { callback } = await signIn({ ...ADA, sub: "user-eve", groups: ["viewers"] });
+    expect(callback.status).toBe(403);
+    expect(await callback.text()).toContain("not allowed");
+    expect(setCookie(callback, "gs_session")).toBeUndefined();
+  });
+
+  test("an unreachable provider leaves token sign-in and readiness working", async () => {
+    await setup();
+    idp.stop();
+    const start = await browser("/auth/oidc/login");
+    expect(start.status).toBe(502);
+    expect(await start.text()).toContain("Pocket ID is unavailable");
+    expect((await browser("/login", { method: "POST", body: new URLSearchParams({ token: OPERATOR_TOKEN }) })).status).toBe(303);
+    expect((await browser("/readyz")).status).toBe(200);
+  });
+
+  test("provider tokens are not API credentials, and no credential reaches logs, responses or assets", async () => {
+    await setup();
+    const { callback } = await signIn(ADA);
+    const cookie = `gs_session=${cookieValue(setCookie(callback, "gs_session"))}`;
+    await signIn(ADA, { fault: { nonce: "other-nonce" } });
+    const [idToken, accessToken] = idp.issued.slice(-2);
+    for (const token of [idToken, accessToken]) {
+      const res = await h.app.fetch(new Request("http://scheduler.test/api/schedules", { headers: { authorization: `Bearer ${token}` } }));
+      expect(res.status).toBe(401);
+    }
+
+    const bodies = [await callback.text(), callback.headers.getSetCookie().join("\n")];
+    for (const path of ["/", "/api/meta", "/api/schedules", "/app.js", "/style.css"]) bodies.push(await (await browser(path, { cookie })).text());
+    bodies.push(await (await browser("/")).text());
+    const exposed = [...bodies, ...h.logs].join("\n");
+    expect(idp.issued.length).toBeGreaterThan(5);
+    for (const credential of [idp.clientSecret, ...idp.issued]) expect(exposed).not.toContain(credential);
+    expect(h.logs.some((l) => l.includes('"msg":"Sign-in"') && l.includes('"subject":"user-ada"') && l.includes('"outcome":"accepted"'))).toBe(true);
+  });
+});
+
+describe("OIDC configuration", () => {
+  const base = { OPERATOR_TOKEN, GITHUB_REPOSITORIES: "example-org/api", FAKE_GITHUB: "1" };
+  const oidc = {
+    OIDC_ISSUER_URL: "https://sso.example.test",
+    OIDC_CLIENT_ID: "client",
+    OIDC_CLIENT_SECRET: "client-secret-value",
+    PUBLIC_URL: "https://scheduler.example.test",
+    OIDC_ALLOWED_GROUPS: "admins",
+  };
+  const error = (env: Record<string, string>) => {
+    try {
+      loadConfig({ ...base, ...env });
+    } catch (err) {
+      if (err instanceof ConfigError) return err.message;
+      throw err;
+    }
+    return null;
+  };
+
+  test("partial or groupless configuration fails startup naming what is missing, without secret values", () => {
+    const partial = error({ OIDC_ISSUER_URL: oidc.OIDC_ISSUER_URL, OIDC_CLIENT_SECRET: oidc.OIDC_CLIENT_SECRET });
+    expect(partial).toContain("OIDC_CLIENT_ID");
+    expect(partial).toContain("PUBLIC_URL");
+    expect(partial).toContain("OIDC_ALLOWED_GROUPS");
+    expect(partial).not.toContain(oidc.OIDC_CLIENT_SECRET);
+    expect(error({ ...oidc, OIDC_ALLOWED_GROUPS: " , " })).toContain("OIDC_ALLOWED_GROUPS must list at least one group");
+    expect(error({ ...oidc, OIDC_ISSUER_URL: "http://sso.example.test" })).toContain("OIDC_ISSUER_URL must be an https URL");
+    expect(loadConfig(base).oidc).toBeNull();
+  });
+
+  test("the client secret can come from a file", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ghs-oidc-"));
+    try {
+      writeFileSync(join(dir, "secret"), "from-file-secret\n");
+      const { OIDC_CLIENT_SECRET: _, ...rest } = oidc;
+      const config = loadConfig({ ...base, ...rest, OIDC_CLIENT_SECRET_FILE: join(dir, "secret") });
+      expect(config.oidc).toMatchObject({ clientSecret: "from-file-secret", allowedGroups: ["admins"], publicUrl: "https://scheduler.example.test" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

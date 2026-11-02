@@ -74,6 +74,12 @@ dialog::backdrop { background: rgb(0 0 0 / 0.4); }
 .actions { display: flex; gap: 8px; margin-top: 20px; }
 .login { max-width: 360px; margin: 12vh auto; padding: 0 16px; }
 .login form button { margin-top: 16px; }
+.login .button { display: block; text-align: center; text-decoration: none; padding: 8px 12px; border-radius: 6px; background: var(--accent); color: #fff; font-weight: 600; }
+.login .divider { color: var(--muted); text-align: center; margin: 16px 0 0; }
+.login h1 { margin-bottom: 20px; }
+.top { gap: 16px; }
+.session { display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: 0.9rem; text-align: right; }
+.session button { white-space: nowrap; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 @media (max-width: 700px) {
   main { padding: 0 16px 32px; }
