@@ -22,7 +22,7 @@ if (config.fakeGitHub) {
 
 const app = createApp({ config, log });
 const server = Bun.serve({ hostname: config.host, port: config.port, fetch: app.fetch, maxRequestBodySize: 1 << 20 });
-log.info("Listening", { url: `http://${config.host}:${server.port}`, database: config.dbPath, repositories: config.github.repositories });
+log.info("Listening", { version: config.version, url: `http://${config.host}:${server.port}`, database: config.dbPath, repositories: config.github.repositories });
 
 void app.tick();
 const timer = setInterval(() => void app.tick(), config.tickSeconds * 1000);

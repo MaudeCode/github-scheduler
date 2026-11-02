@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Runs IMAGE in fake-GitHub mode with a mounted data directory and checks readiness, the reported
+# version, an authenticated API call, a manual dispatch, and that the database lands on the mount.
+set -euo pipefail
+image="$1"
+version="$2"
+token=smoke-operator-token-0123456789
+data="$(mktemp -d)"
+chmod 777 "$data"
+name="github-scheduler-smoke-$$"
+cleanup() {
+  status=$?
+  if (( status != 0 )); then docker logs "$name" 2>&1 | tail -50 || true; fi
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  exit "$status"
+}
+trap cleanup EXIT
+docker run -d --name "$name" -p 127.0.0.1:18080:8080 -v "$data:/data" \
+  -e FAKE_GITHUB=1 -e OPERATOR_TOKEN="$token" -e COOKIE_SECURE=false "$image" >/dev/null
+for _ in $(seq 30); do curl -fsS http://127.0.0.1:18080/readyz >/dev/null 2>&1 && break; sleep 1; done
+ready="$(curl -fsS http://127.0.0.1:18080/readyz)"
+echo "$ready"
+[[ "$(jq -r .version <<<"$ready")" == "$version" ]] || { echo "Expected version $version" >&2; exit 1; }
+api=(curl -fsS -H "Authorization: Bearer $token" -H "Content-Type: application/json")
+"${api[@]}" -d '{"name":"Smoke","repository":"example-org/api","workflow":"nightly.yml","ref":"main","cron":"0 3 * * *","timezone":"UTC"}' \
+  http://127.0.0.1:18080/api/schedules >/dev/null
+state="$("${api[@]}" -X POST http://127.0.0.1:18080/api/schedules/1/trigger | jq -r .occurrence.latestAttempt.dispatch.state)"
+[[ "$state" == accepted ]] || { echo "Manual dispatch was $state" >&2; exit 1; }
+test -s "$data/scheduler.sqlite"
+echo "Smoke test passed for $image ($version)"

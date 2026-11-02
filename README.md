@@ -26,12 +26,13 @@ COOKIE_SECURE=false \
 bun start
 ```
 
-Checks: `bun test`, `bun run typecheck`. CI runs both, then builds the container and smoke-tests it with a mounted data directory.
+Checks: `bun test`, `bun run typecheck`. CI runs both, builds native amd64 and arm64 images, and runs `scripts/container-smoke.sh` against each with a mounted data directory. The `Checks` job requires all of them.
 
 ## Container
 
+Released images are `ghcr.io/maudecode/github-scheduler:X.Y.Z` (and `latest`) for linux/amd64 and linux/arm64. The package is private like this repository, so pulls need a token with `read:packages` (an image pull secret in Kubernetes). To build locally instead, run `docker build -t github-scheduler .`.
+
 ```sh
-docker build -t github-scheduler .
 docker run -d --name github-scheduler -p 8080:8080 \
   -v /srv/github-scheduler:/data \
   -v /srv/github-scheduler-secrets:/run/secrets:ro \
@@ -39,10 +40,21 @@ docker run -d --name github-scheduler -p 8080:8080 \
   -e GITHUB_APP_ID=123456 \
   -e GITHUB_APP_PRIVATE_KEY_FILE=/run/secrets/app.pem \
   -e GITHUB_REPOSITORIES=example-org/api,example-org/web \
-  github-scheduler
+  ghcr.io/maudecode/github-scheduler:X.Y.Z
 ```
 
-The image runs as the `bun` user (uid 1000); the mounted data directory must be writable by it. The database is `/data/scheduler.sqlite`.
+The image runs as the `bun` user (uid 1000); the mounted data directory must be writable by it. The database is `/data/scheduler.sqlite`. `/readyz` and the startup log report the image's version.
+
+## Releases
+
+1. Merge the intended changes to `main` through a PR with green `Checks`.
+2. Tag the `main` commit and push the tag: `git tag -a vX.Y.Z <commit> -m "GitHub Scheduler X.Y.Z"` then `git push origin vX.Y.Z`. Only repository admins can create `v*` tags, and a pushed release tag cannot be moved or deleted.
+3. The `Release` workflow rejects tags that are not `vX.Y.Z`, are `v0.0.0`, or point outside `main`. It reruns CI on the commit, then pushes the exact amd64 and arm64 images that CI smoke-tested as `X.Y.Z-amd64` and `X.Y.Z-arm64`. It joins them under `X.Y.Z` and moves `latest` to them. Last, it creates the GitHub release with generated notes and the image digest.
+4. Verify with `docker buildx imagetools inspect ghcr.io/maudecode/github-scheduler:X.Y.Z`.
+
+Reruns are safe: a publisher keeps an image already pushed from the same commit and fails rather than replace one built from another commit. Publishing never deploys; roll out by changing the image reference (preferably the digest from the release notes) where the service runs.
+
+Dependabot proposes weekly updates for Bun packages, the base image (pinned by digest in the `Dockerfile`), and the SHA-pinned GitHub Actions.
 
 ## Configuration
 
