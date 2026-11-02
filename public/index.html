@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>GitHub Scheduler</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <header class="top">
+      <h1>GitHub Scheduler</h1>
+      <form method="post" action="/logout"><button type="submit" class="quiet">Sign out</button></form>
+    </header>
+    <main>
+      <p id="status" role="status" aria-live="polite"></p>
+
+      <section aria-labelledby="schedules-heading">
+        <div class="section-head">
+          <h2 id="schedules-heading">Schedules</h2>
+          <button type="button" id="new-schedule">New schedule</button>
+        </div>
+        <div class="table-wrap">
+          <table id="schedules">
+            <thead>
+              <tr>
+                <th scope="col">Name</th>
+                <th scope="col">Repository</th>
+                <th scope="col">Workflow</th>
+                <th scope="col">Cron</th>
+                <th scope="col">Next run</th>
+                <th scope="col">State</th>
+                <th scope="col">Last dispatch</th>
+                <th scope="col"><span class="sr-only">Actions</span></th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <p id="schedules-empty" class="empty" hidden>No schedules yet</p>
+      </section>
+
+      <section aria-labelledby="history-heading">
+        <div class="section-head">
+          <h2 id="history-heading">History</h2>
+          <label class="inline">Schedule <select id="history-filter"><option value="">All</option></select></label>
+        </div>
+        <div class="table-wrap">
+          <table id="history">
+            <thead>
+              <tr>
+                <th scope="col">Scheduled for</th>
+                <th scope="col">Schedule</th>
+                <th scope="col">Trigger</th>
+                <th scope="col">Dispatch</th>
+                <th scope="col">Run</th>
+                <th scope="col">Workflow</th>
+                <th scope="col"><span class="sr-only">Actions</span></th>
+              </tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <p id="history-empty" class="empty" hidden>No dispatches yet</p>
+      </section>
+    </main>
+
+    <dialog id="editor" aria-labelledby="editor-heading">
+      <form id="schedule-form" novalidate>
+        <h2 id="editor-heading">New schedule</h2>
+        <label for="f-name">Name</label>
+        <input id="f-name" name="name" required maxlength="100" />
+        <p class="field-error" id="e-name"></p>
+
+        <label for="f-repository">Repository</label>
+        <select id="f-repository" name="repository" required></select>
+        <p class="field-error" id="e-repository"></p>
+
+        <label for="f-workflow">Workflow file or ID</label>
+        <input id="f-workflow" name="workflow" required placeholder="nightly.yml" />
+        <p class="field-error" id="e-workflow"></p>
+
+        <label for="f-ref">Ref</label>
+        <input id="f-ref" name="ref" required placeholder="main" />
+        <p class="field-error" id="e-ref"></p>
+
+        <label for="f-cron">Cron</label>
+        <input id="f-cron" name="cron" required placeholder="0 3 * * *" class="mono" />
+        <p class="field-error" id="e-cron"></p>
+
+        <label for="f-timezone">Time zone</label>
+        <input id="f-timezone" name="timezone" required list="timezones" placeholder="UTC" />
+        <datalist id="timezones"></datalist>
+        <p class="field-error" id="e-timezone"></p>
+
+        <label for="f-inputs">Inputs (JSON)</label>
+        <textarea id="f-inputs" name="inputs" rows="4" class="mono">{}</textarea>
+        <p class="field-error" id="e-inputs"></p>
+
+        <div class="actions">
+          <button type="submit">Save</button>
+          <button type="button" class="quiet" id="cancel-edit">Cancel</button>
+        </div>
+      </form>
+    </dialog>
+  </body>
+</html>

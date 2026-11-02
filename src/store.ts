@@ -1,0 +1,432 @@
+import { Database } from "bun:sqlite";
+import { mkdirSync } from "node:fs";
+import { dirname } from "node:path";
+
+export type ScheduleFields = {
+  name: string;
+  repository: string;
+  workflow: string;
+  ref: string;
+  inputs: Record<string, string | number | boolean>;
+  cron: string;
+  timezone: string;
+};
+
+export type ScheduleRow = ScheduleFields & {
+  id: number;
+  enabled: boolean;
+  cursorAt: number;
+  nextRunAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+};
+
+export type DispatchRequest = Pick<ScheduleFields, "repository" | "workflow" | "ref" | "inputs">;
+
+export type OccurrenceKind = "scheduled" | "manual";
+/** claimed: owned, awaiting an attempt; attempted: an attempt exists; skipped/missed: never dispatched. */
+export type OccurrenceStatus = "claimed" | "attempted" | "skipped" | "missed";
+export type AttemptState = "pending" | "accepted" | "rejected" | "rate_limited" | "not_sent" | "unknown" | "abandoned";
+
+export type OccurrenceRow = {
+  id: number;
+  scheduleId: number;
+  scheduleName: string;
+  kind: OccurrenceKind;
+  scheduledAt: number;
+  status: OccurrenceStatus;
+  retryAt: number | null;
+  createdAt: number;
+};
+
+export type AttemptRow = {
+  id: number;
+  occurrenceId: number;
+  state: AttemptState;
+  request: DispatchRequest;
+  createdAt: number;
+  finishedAt: number | null;
+  httpStatus: number | null;
+  error: string | null;
+  runId: number | null;
+  runUrl: string | null;
+  htmlUrl: string | null;
+  workflowStatus: string | null;
+  workflowConclusion: string | null;
+  workflowCheckedAt: number | null;
+  reconcileCount: number;
+  reconciledAt: number | null;
+};
+
+export type ClaimedAttempt = { attemptId: number; occurrenceId: number; request: DispatchRequest };
+
+export type AttemptOutcome = {
+  state: Exclude<AttemptState, "pending" | "abandoned">;
+  httpStatus?: number | null;
+  error?: string | null;
+  runId?: number | null;
+  runUrl?: string | null;
+  htmlUrl?: string | null;
+  /** For rate_limited / not_sent: when the occurrence may be attempted again. */
+  retryAt?: number;
+};
+
+const SCHEMA = `
+CREATE TABLE schedules (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  repository TEXT NOT NULL,
+  workflow TEXT NOT NULL,
+  ref TEXT NOT NULL,
+  inputs TEXT NOT NULL,
+  cron TEXT NOT NULL,
+  timezone TEXT NOT NULL,
+  enabled INTEGER NOT NULL,
+  cursor_at INTEGER NOT NULL,
+  next_run_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE occurrences (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  schedule_id INTEGER NOT NULL REFERENCES schedules(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('scheduled', 'manual')),
+  scheduled_at INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('claimed', 'attempted', 'skipped', 'missed')),
+  retry_at INTEGER,
+  created_at INTEGER NOT NULL,
+  UNIQUE (schedule_id, kind, scheduled_at)
+);
+CREATE INDEX occurrences_status ON occurrences (status);
+CREATE TABLE attempts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  occurrence_id INTEGER NOT NULL REFERENCES occurrences(id) ON DELETE CASCADE,
+  state TEXT NOT NULL CHECK (state IN ('pending', 'accepted', 'rejected', 'rate_limited', 'not_sent', 'unknown', 'abandoned')),
+  request TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  finished_at INTEGER,
+  http_status INTEGER,
+  error TEXT,
+  run_id INTEGER UNIQUE,
+  run_url TEXT,
+  html_url TEXT,
+  workflow_status TEXT,
+  workflow_conclusion TEXT,
+  workflow_checked_at INTEGER,
+  reconcile_count INTEGER NOT NULL DEFAULT 0,
+  reconciled_at INTEGER
+);
+CREATE INDEX attempts_occurrence ON attempts (occurrence_id);
+CREATE INDEX attempts_state ON attempts (state);
+`;
+
+const SCHEDULE_COLUMNS = `id, name, repository, workflow, ref, inputs, cron, timezone, enabled,
+  cursor_at AS cursorAt, next_run_at AS nextRunAt, created_at AS createdAt, updated_at AS updatedAt`;
+const OCCURRENCE_COLUMNS = `o.id, o.schedule_id AS scheduleId, s.name AS scheduleName, o.kind, o.scheduled_at AS scheduledAt,
+  o.status, o.retry_at AS retryAt, o.created_at AS createdAt`;
+const ATTEMPT_COLUMNS = `a.id, a.occurrence_id AS occurrenceId, a.state, a.request, a.created_at AS createdAt,
+  a.finished_at AS finishedAt, a.http_status AS httpStatus, a.error, a.run_id AS runId, a.run_url AS runUrl,
+  a.html_url AS htmlUrl, a.workflow_status AS workflowStatus, a.workflow_conclusion AS workflowConclusion,
+  a.workflow_checked_at AS workflowCheckedAt, a.reconcile_count AS reconcileCount, a.reconciled_at AS reconciledAt`;
+
+type Raw = Record<string, unknown>;
+
+function schedule(raw: Raw): ScheduleRow {
+  return { ...(raw as ScheduleRow), inputs: JSON.parse(raw.inputs as string), enabled: raw.enabled === 1 };
+}
+function attempt(raw: Raw): AttemptRow {
+  return { ...(raw as AttemptRow), request: JSON.parse(raw.request as string) };
+}
+
+/** SQLite persistence. Every state transition that guards against duplicate dispatch is a single guarded write. */
+export class Store {
+  readonly db: Database;
+
+  constructor(path: string) {
+    if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
+    this.db = new Database(path, { create: true, strict: true });
+    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
+    const { user_version } = this.db.query("PRAGMA user_version").get() as { user_version: number };
+    if (user_version === 0) {
+      this.db.transaction(() => {
+        this.db.exec(SCHEMA);
+        this.db.exec("PRAGMA user_version = 1");
+      }).immediate();
+    }
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  /** Run `fn` holding SQLite's write lock, so concurrent ticks and processes serialize. */
+  locked<T>(fn: () => T): T {
+    return this.db.transaction(fn).immediate();
+  }
+
+  ping(): boolean {
+    return this.db.query("SELECT 1 AS ok").get() !== null;
+  }
+
+  // Schedules
+
+  listSchedules(): ScheduleRow[] {
+    return this.db.query(`SELECT ${SCHEDULE_COLUMNS} FROM schedules ORDER BY name, id`).all().map((r) => schedule(r as Raw));
+  }
+
+  enabledScheduleIds(): number[] {
+    return (this.db.query("SELECT id FROM schedules WHERE enabled = 1").all() as { id: number }[]).map((r) => r.id);
+  }
+
+  getSchedule(id: number): ScheduleRow | null {
+    const raw = this.db.query(`SELECT ${SCHEDULE_COLUMNS} FROM schedules WHERE id = ?`).get(id);
+    return raw ? schedule(raw as Raw) : null;
+  }
+
+  insertSchedule(f: ScheduleFields, cursorAt: number, nextRunAt: number | null, now: number): number {
+    const row = this.db
+      .query(
+        `INSERT INTO schedules (name, repository, workflow, ref, inputs, cron, timezone, enabled, cursor_at, next_run_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?) RETURNING id`,
+      )
+      .get(f.name, f.repository, f.workflow, f.ref, JSON.stringify(f.inputs), f.cron, f.timezone, cursorAt, nextRunAt, now, now) as {
+      id: number;
+    };
+    return row.id;
+  }
+
+  updateSchedule(id: number, f: ScheduleFields, cursorAt: number, nextRunAt: number | null, now: number): void {
+    this.db
+      .query(
+        `UPDATE schedules SET name = ?, repository = ?, workflow = ?, ref = ?, inputs = ?, cron = ?, timezone = ?,
+           cursor_at = ?, next_run_at = ?, updated_at = ? WHERE id = ?`,
+      )
+      .run(f.name, f.repository, f.workflow, f.ref, JSON.stringify(f.inputs), f.cron, f.timezone, cursorAt, nextRunAt, now, id);
+  }
+
+  setEnabled(id: number, enabled: boolean, cursorAt: number, nextRunAt: number | null, now: number): void {
+    this.db
+      .query("UPDATE schedules SET enabled = ?, cursor_at = ?, next_run_at = ?, updated_at = ? WHERE id = ?")
+      .run(enabled ? 1 : 0, cursorAt, nextRunAt, now, id);
+  }
+
+  advanceCursor(id: number, cursorAt: number, nextRunAt: number | null): void {
+    this.db.query("UPDATE schedules SET cursor_at = ?, next_run_at = ? WHERE id = ?").run(cursorAt, nextRunAt, id);
+  }
+
+  deleteSchedule(id: number): boolean {
+    return this.db.query("DELETE FROM schedules WHERE id = ?").run(id).changes === 1;
+  }
+
+  // Occurrences
+
+  /** Insert an occurrence identified by (schedule, kind, instant). Returns null if it already exists. */
+  insertOccurrence(scheduleId: number, kind: OccurrenceKind, at: number, status: OccurrenceStatus, now: number): number | null {
+    const row = this.db
+      .query(
+        `INSERT INTO occurrences (schedule_id, kind, scheduled_at, status, created_at) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (schedule_id, kind, scheduled_at) DO NOTHING RETURNING id`,
+      )
+      .get(scheduleId, kind, at, status, now) as { id: number } | null;
+    return row?.id ?? null;
+  }
+
+  /**
+   * Atomically move a claimed occurrence to attempted and persist the outbound attempt intent,
+   * snapshotting the schedule's current request. Returns null when the occurrence is not claimable.
+   */
+  beginAttempt(occurrenceId: number, now: number): ClaimedAttempt | null {
+    return this.locked(() => {
+      const moved = this.db
+        .query(
+          `UPDATE occurrences SET status = 'attempted', retry_at = NULL
+           WHERE id = ? AND status = 'claimed' AND (retry_at IS NULL OR retry_at <= ?)`,
+        )
+        .run(occurrenceId, now);
+      if (moved.changes !== 1) return null;
+      const s = this.db
+        .query("SELECT s.repository, s.workflow, s.ref, s.inputs FROM occurrences o JOIN schedules s ON s.id = o.schedule_id WHERE o.id = ?")
+        .get(occurrenceId) as Raw;
+      const request: DispatchRequest = {
+        repository: s.repository as string,
+        workflow: s.workflow as string,
+        ref: s.ref as string,
+        inputs: JSON.parse(s.inputs as string),
+      };
+      const { id } = this.db
+        .query("INSERT INTO attempts (occurrence_id, state, request, created_at) VALUES (?, 'pending', ?, ?) RETURNING id")
+        .get(occurrenceId, JSON.stringify(request), now) as { id: number };
+      return { attemptId: id, occurrenceId, request };
+    });
+  }
+
+  /** Record the dispatch outcome. A retryable outcome hands the occurrence back for a later attempt. */
+  finishAttempt(attemptId: number, outcome: AttemptOutcome, now: number): void {
+    this.locked(() => {
+      this.db
+        .query(
+          `UPDATE attempts SET state = ?, http_status = ?, error = ?, run_id = ?, run_url = ?, html_url = ?, finished_at = ?
+           WHERE id = ? AND state = 'pending'`,
+        )
+        .run(
+          outcome.state,
+          outcome.httpStatus ?? null,
+          outcome.error ?? null,
+          outcome.runId ?? null,
+          outcome.runUrl ?? null,
+          outcome.htmlUrl ?? null,
+          now,
+          attemptId,
+        );
+      if (outcome.retryAt !== undefined) {
+        this.db
+          .query(
+            "UPDATE occurrences SET status = 'claimed', retry_at = ? WHERE id = (SELECT occurrence_id FROM attempts WHERE id = ?)",
+          )
+          .run(outcome.retryAt, attemptId);
+      }
+    });
+  }
+
+  /** After a restart nothing is in flight: a pending attempt may or may not have reached GitHub. */
+  markPendingUnknown(now: number): number {
+    return this.db
+      .query(
+        `UPDATE attempts SET state = 'unknown', finished_at = ?,
+           error = 'Service stopped before the dispatch outcome was recorded' WHERE state = 'pending'`,
+      )
+      .run(now).changes;
+  }
+
+  retryableOccurrences(now: number): OccurrenceRow[] {
+    return this.db
+      .query(
+        `SELECT ${OCCURRENCE_COLUMNS} FROM occurrences o JOIN schedules s ON s.id = o.schedule_id
+         WHERE o.status = 'claimed' AND (o.retry_at IS NULL OR o.retry_at <= ?) AND (o.kind = 'manual' OR s.enabled = 1)`,
+      )
+      .all(now) as OccurrenceRow[];
+  }
+
+  /** Scheduled occurrences still awaiting a retry are dropped when a paused schedule resumes. */
+  skipClaimedScheduled(scheduleId: number): void {
+    this.db
+      .query("UPDATE occurrences SET status = 'skipped', retry_at = NULL WHERE schedule_id = ? AND kind = 'scheduled' AND status = 'claimed'")
+      .run(scheduleId);
+  }
+
+  markMissed(occurrenceId: number): void {
+    this.db.query("UPDATE occurrences SET status = 'missed', retry_at = NULL WHERE id = ? AND status = 'claimed'").run(occurrenceId);
+  }
+
+  listOccurrences(opts: { scheduleId?: number; limit: number }): OccurrenceRow[] {
+    const where = opts.scheduleId === undefined ? "" : "WHERE o.schedule_id = ?";
+    const params = opts.scheduleId === undefined ? [opts.limit] : [opts.scheduleId, opts.limit];
+    return this.db
+      .query(
+        `SELECT ${OCCURRENCE_COLUMNS} FROM occurrences o JOIN schedules s ON s.id = o.schedule_id ${where}
+         ORDER BY o.scheduled_at DESC, o.id DESC LIMIT ?`,
+      )
+      .all(...params) as OccurrenceRow[];
+  }
+
+  getOccurrence(id: number): OccurrenceRow | null {
+    return (this.db
+      .query(`SELECT ${OCCURRENCE_COLUMNS} FROM occurrences o JOIN schedules s ON s.id = o.schedule_id WHERE o.id = ?`)
+      .get(id) ?? null) as OccurrenceRow | null;
+  }
+
+  // Attempts
+
+  attemptsFor(occurrenceIds: number[]): AttemptRow[] {
+    if (occurrenceIds.length === 0) return [];
+    return this.db
+      .query(`SELECT ${ATTEMPT_COLUMNS} FROM attempts a WHERE a.occurrence_id IN (${occurrenceIds.map(() => "?").join(",")}) ORDER BY a.id`)
+      .all(...occurrenceIds)
+      .map((r) => attempt(r as Raw));
+  }
+
+  getAttempt(id: number): AttemptRow | null {
+    const raw = this.db.query(`SELECT ${ATTEMPT_COLUMNS} FROM attempts a WHERE a.id = ?`).get(id);
+    return raw ? attempt(raw as Raw) : null;
+  }
+
+  /** Attempts whose GitHub run is not yet linked: unknown outcomes, and accepted dispatches without run details. */
+  unlinkedAttempts(now: number, minIntervalMs: number, maxChecks: number, limit: number): AttemptRow[] {
+    return this.db
+      .query(
+        `SELECT ${ATTEMPT_COLUMNS} FROM attempts a
+         WHERE a.run_id IS NULL AND a.state IN ('unknown', 'accepted')
+           AND a.reconcile_count < ? AND (a.reconciled_at IS NULL OR a.reconciled_at <= ?)
+         ORDER BY a.id LIMIT ?`,
+      )
+      .all(maxChecks, now - minIntervalMs, limit)
+      .map((r) => attempt(r as Raw));
+  }
+
+  linkedRunIds(): Set<number> {
+    return new Set((this.db.query("SELECT run_id FROM attempts WHERE run_id IS NOT NULL").all() as { run_id: number }[]).map((r) => r.run_id));
+  }
+
+  /** Record a reconciliation pass; with a run, the attempt becomes accepted and linked. */
+  recordReconcile(attemptId: number, now: number, run?: { id: number; url: string; htmlUrl: string }): boolean {
+    if (!run) {
+      this.db.query("UPDATE attempts SET reconcile_count = reconcile_count + 1, reconciled_at = ? WHERE id = ?").run(now, attemptId);
+      return false;
+    }
+    return (
+      this.db
+        .query(
+          `UPDATE attempts SET state = 'accepted', run_id = ?, run_url = ?, html_url = ?,
+             reconcile_count = reconcile_count + 1, reconciled_at = ?
+           WHERE id = ? AND run_id IS NULL AND state IN ('unknown', 'accepted')`,
+        )
+        .run(run.id, run.url, run.htmlUrl, now, attemptId).changes === 1
+    );
+  }
+
+  /** Operator resolution of an unknown attempt. */
+  resolveAttempt(attemptId: number, now: number, resolution: { runId: number; runUrl: string; htmlUrl: string } | null): boolean {
+    if (resolution === null) {
+      return (
+        this.db
+          .query(
+            `UPDATE attempts SET state = 'abandoned', finished_at = ?,
+               error = 'Operator confirmed the dispatch did not create a run' WHERE id = ? AND state = 'unknown'`,
+          )
+          .run(now, attemptId).changes === 1
+      );
+    }
+    return (
+      this.db
+        .query(
+          `UPDATE attempts SET state = 'accepted', run_id = ?, run_url = ?, html_url = ?, reconciled_at = ?
+           WHERE id = ? AND state = 'unknown'`,
+        )
+        .run(resolution.runId, resolution.runUrl, resolution.htmlUrl, now, attemptId).changes === 1
+    );
+  }
+
+  /** Runs whose workflow status is still open and recent enough to poll. */
+  runsToPoll(now: number, minIntervalMs: number, maxAgeMs: number, limit: number): AttemptRow[] {
+    return this.db
+      .query(
+        `SELECT ${ATTEMPT_COLUMNS} FROM attempts a
+         WHERE a.run_id IS NOT NULL AND (a.workflow_status IS NULL OR a.workflow_status != 'completed')
+           AND a.created_at >= ? AND (a.workflow_checked_at IS NULL OR a.workflow_checked_at <= ?)
+         ORDER BY a.workflow_checked_at IS NOT NULL, a.workflow_checked_at, a.id LIMIT ?`,
+      )
+      .all(now - maxAgeMs, now - minIntervalMs, limit)
+      .map((r) => attempt(r as Raw));
+  }
+
+  /** A null status records a failed check: the last known status stays, the check time advances. */
+  recordWorkflowStatus(attemptId: number, status: string | null, conclusion: string | null, now: number): void {
+    this.db
+      .query(
+        `UPDATE attempts SET workflow_status = COALESCE(?1, workflow_status),
+           workflow_conclusion = CASE WHEN ?1 IS NULL THEN workflow_conclusion ELSE ?2 END, workflow_checked_at = ?3
+         WHERE id = ?4`,
+      )
+      .run(status, conclusion, now, attemptId);
+  }
+}

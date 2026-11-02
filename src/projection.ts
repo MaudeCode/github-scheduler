@@ -1,0 +1,93 @@
+import { formatLocal } from "./cron";
+import type { AttemptRow, AttemptState, OccurrenceRow, ScheduleRow, Store } from "./store";
+
+/** Server-owned presentation state. The UI renders these fields and makes no status decisions. */
+export type Tone = "ok" | "pending" | "warn" | "error" | "neutral";
+
+const DISPATCH: Record<AttemptState, { label: string; tone: Tone }> = {
+  pending: { label: "Sending", tone: "pending" },
+  accepted: { label: "Accepted", tone: "ok" },
+  rejected: { label: "Rejected", tone: "error" },
+  rate_limited: { label: "Rate limited", tone: "warn" },
+  not_sent: { label: "Not sent", tone: "warn" },
+  unknown: { label: "Unknown, needs review", tone: "error" },
+  abandoned: { label: "Not dispatched", tone: "neutral" },
+};
+
+const iso = (t: number | null) => (t === null ? null : new Date(t).toISOString());
+
+function attemptView(a: AttemptRow) {
+  return {
+    id: a.id,
+    dispatch: { state: a.state, ...DISPATCH[a.state], httpStatus: a.httpStatus, error: a.error },
+    createdAt: iso(a.createdAt),
+    finishedAt: iso(a.finishedAt),
+    request: a.request,
+    run: a.runId === null ? null : { id: a.runId, url: a.htmlUrl, apiUrl: a.runUrl },
+    workflow: a.runId === null ? null : workflowView(a),
+    needsReview: a.state === "unknown",
+  };
+}
+
+function workflowView(a: AttemptRow) {
+  if (a.workflowStatus === null) return { status: null, conclusion: null, label: "Not checked yet", tone: "pending" as Tone, checkedAt: iso(a.workflowCheckedAt) };
+  const done = a.workflowStatus === "completed";
+  const tone: Tone = !done ? "pending" : a.workflowConclusion === "success" ? "ok" : a.workflowConclusion === "skipped" || a.workflowConclusion === "neutral" ? "neutral" : "error";
+  const label = done ? `Completed: ${a.workflowConclusion ?? "unknown"}` : a.workflowStatus.replace(/_/g, " ");
+  return { status: a.workflowStatus, conclusion: a.workflowConclusion, label, tone, checkedAt: iso(a.workflowCheckedAt) };
+}
+
+export type AttemptView = ReturnType<typeof attemptView>;
+
+function occurrenceView(o: OccurrenceRow, attempts: AttemptRow[]) {
+  const views = attempts.map(attemptView);
+  const latest = views.at(-1) ?? null;
+  const summary =
+    o.status === "skipped"
+      ? { label: "Skipped", tone: "neutral" as Tone }
+      : o.status === "missed"
+        ? { label: "Missed: could not dispatch within 30 minutes", tone: "error" as Tone }
+        : latest
+          ? { label: latest.dispatch.label, tone: latest.dispatch.tone }
+          : { label: "Queued", tone: "pending" as Tone };
+  return {
+    id: o.id,
+    scheduleId: o.scheduleId,
+    scheduleName: o.scheduleName,
+    trigger: o.kind,
+    scheduledAt: iso(o.scheduledAt),
+    status: o.status,
+    retryAt: iso(o.retryAt),
+    summary,
+    latestAttempt: latest,
+    attempts: views,
+  };
+}
+
+export type OccurrenceView = ReturnType<typeof occurrenceView>;
+
+export function occurrenceViews(store: Store, rows: OccurrenceRow[]): OccurrenceView[] {
+  const attempts = store.attemptsFor(rows.map((o) => o.id));
+  return rows.map((o) => occurrenceView(o, attempts.filter((a) => a.occurrenceId === o.id)));
+}
+
+export function scheduleView(store: Store, s: ScheduleRow) {
+  const [last] = occurrenceViews(store, store.listOccurrences({ scheduleId: s.id, limit: 1 }));
+  return {
+    id: s.id,
+    name: s.name,
+    repository: s.repository,
+    workflow: s.workflow,
+    ref: s.ref,
+    inputs: s.inputs,
+    cron: s.cron,
+    timezone: s.timezone,
+    enabled: s.enabled,
+    state: s.enabled ? { label: "Active", tone: "ok" as Tone } : { label: "Paused", tone: "neutral" as Tone },
+    nextRunAt: iso(s.nextRunAt),
+    nextRunLocal: s.nextRunAt === null ? null : formatLocal(s.nextRunAt, s.timezone),
+    lastOccurrence: last ?? null,
+    createdAt: iso(s.createdAt),
+    updatedAt: iso(s.updatedAt),
+  };
+}

@@ -1,0 +1,18 @@
+{
+  "name": "github-scheduler",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun src/main.ts",
+    "demo": "FAKE_GITHUB=1 OPERATOR_TOKEN=demo-operator-token COOKIE_SECURE=false DATA_DIR=./data bun src/main.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "croner": "10.0.1"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.4",
+    "typescript": "5.9.3"
+  }
+}
