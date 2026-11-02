@@ -58,6 +58,16 @@ test("schedulable repositories are the App's installations, across owners and pa
   expect((await h.createSchedule({ repository: "EXAMPLE-ORG/CLI" })).repository).toBe("example-org/cli");
 });
 
+test("a suspended installation is skipped without hiding healthy installations", async () => {
+  h = harness({ repositories: [...REPOS, "other-org/tools"] });
+  h.fake.suspend("other-org");
+  const meta = (await h.call("GET", "/api/meta")).body;
+  expect(meta).toMatchObject({ repositories: REPOS });
+  expect(meta.repositoriesError).toBeUndefined();
+  const s = await h.createSchedule({ repository: REPOS[0] });
+  expect((await h.call("POST", `/api/schedules/${s.id}/trigger`)).body.occurrence.latestAttempt.dispatch.state).toBe("accepted");
+});
+
 test("an uninstalled repository's dispatch is rejected without a token or retry", async () => {
   h = harness();
   const s = await h.createSchedule({ repository: REPOS[1], cron: "*/10 * * * *" });

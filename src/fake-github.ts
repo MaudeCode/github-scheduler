@@ -45,6 +45,7 @@ export class FakeGitHub {
   /** Repositories per page of /installation/repositories, at most the requested per_page. */
   pageSize = 100;
   private installationIds = new Map<string, number>();
+  private suspended = new Set<number>();
   private installed: string[] = [];
   readonly faults: { dispatch: Fault[]; token: Fault[] } = { dispatch: [], token: [] };
   tokenTtlMs = 60 * 60_000;
@@ -66,6 +67,12 @@ export class FakeGitHub {
     const owner = repository.split("/")[0]!.toLowerCase();
     if (!this.installationIds.has(owner)) this.installationIds.set(owner, 1000 + this.installationIds.size);
     if (!this.installed.includes(repository)) this.installed.push(repository);
+  }
+
+  /** Suspend the installation of `owner`: GitHub refuses its tokens until unsuspended. */
+  suspend(owner: string): void {
+    const id = this.installationIds.get(owner.toLowerCase());
+    if (id !== undefined) this.suspended.add(id);
   }
 
   uninstall(repository: string): void {
@@ -153,7 +160,9 @@ export class FakeGitHub {
 
     if (path === "/app/installations" && req.method === "GET") {
       if (!this.validJwt(req)) return Response.json({ message: "Bad credentials" }, { status: 401 });
-      return Response.json([...this.installationIds].map(([login, id]) => ({ id, account: { login } })));
+      return Response.json(
+        [...this.installationIds].map(([login, id]) => ({ id, account: { login }, suspended_at: this.suspended.has(id) ? new Date(this.now()).toISOString() : null })),
+      );
     }
 
     if (path === "/installation/repositories" && req.method === "GET") {
@@ -181,6 +190,7 @@ export class FakeGitHub {
       if (fault?.kind === "status") return this.respond(fault);
       if (fault) return this.hang();
       if (![...this.installationIds.values()].includes(installation)) return Response.json({ message: "Not Found" }, { status: 404 });
+      if (this.suspended.has(installation)) return Response.json({ message: "This installation has been suspended" }, { status: 403 });
       const names = this.reposOf(installation).map((r) => r.split("/")[1]!);
       if (body.repositories?.some((r) => !names.includes(r))) {
         return Response.json({ message: "There is at least one repository that does not exist or is not accessible to the parent installation." }, { status: 422 });

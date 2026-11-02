@@ -174,8 +174,9 @@ export class GitHubClient {
   private async loadInstalled(): Promise<Map<string, Installed>> {
     this.checkBlocked();
     const repositories = new Map<string, Installed>();
-    const installations = await this.paginate("/app/installations?per_page=100", this.appJwt(), (b) => b as { id: number }[]);
-    for (const { id } of installations) {
+    const installations = await this.paginate("/app/installations?per_page=100", this.appJwt(), (b) => b as { id: number; suspended_at?: string | null }[]);
+    // A suspended installation refuses tokens; its repositories are not schedulable until it is unsuspended.
+    for (const { id } of installations.filter((i) => !i.suspended_at)) {
       // Listing needs only metadata: this token cannot touch Actions.
       const { token } = await this.accessToken(id, { permissions: { metadata: "read" } });
       const repos = await this.paginate("/installation/repositories?per_page=100", token, (b) => (b as { repositories: { full_name: string }[] }).repositories);
