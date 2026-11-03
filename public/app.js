@@ -250,6 +250,100 @@ async function loadRepositoryOptions(workflow, ref) {
   }
 }
 
+const timezonePicker = new Combobox("timezone", () => previewCron());
+const BROWSER_ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone;
+let defaultZone = "UTC";
+
+/** @param {string[]} zones */
+function setTimeZones(zones) {
+  const browser = zones.includes(BROWSER_ZONE) ? BROWSER_ZONE : null;
+  defaultZone = browser ?? "UTC";
+  const first = browser ? [{ value: browser, label: browser, detail: "this browser" }] : [];
+  if (browser !== "UTC") first.push({ value: "UTC", label: "UTC", detail: "" });
+  const rest = zones.filter((z) => z !== browser && z !== "UTC").map((z) => ({ value: z, label: z, detail: "" }));
+  timezonePicker.setOptions([...first, ...rest], true);
+}
+
+// The Repeat builder writes one of these cron shapes; anything else is a custom expression.
+const CRON_SHAPES = /** @type {const} */ ({
+  hourly: /^(\d{1,2}) \* \* \* \*$/,
+  daily: /^(\d{1,2}) (\d{1,2}) \* \* \*$/,
+  weekly: /^(\d{1,2}) (\d{1,2}) \* \* ([0-6])$/,
+  monthly: /^(\d{1,2}) (\d{1,2}) (\d{1,2}) \* \*$/,
+});
+const field = (/** @type {string} */ id) => /** @type {HTMLInputElement} */ ($(id));
+
+/** Write the builder's expression into the cron field, and show only the controls the mode uses. */
+function syncCron() {
+  const mode = field("f-repeat").value;
+  for (const part of document.querySelectorAll(".cron-parts [data-modes]")) {
+    /** @type {HTMLElement} */ (part).hidden = !(/** @type {HTMLElement} */ (part).dataset.modes ?? "").split(" ").includes(mode);
+  }
+  const cron = field("f-cron");
+  cron.readOnly = mode !== "custom";
+  if (mode !== "custom") {
+    const [hour, minute] = (field("f-time").value || "03:00").split(":").map(Number);
+    const m = mode === "hourly" ? Math.min(Math.max(Number(field("f-minute").value) || 0, 0), 59) : minute;
+    cron.value = {
+      hourly: `${m} * * * *`,
+      daily: `${m} ${hour} * * *`,
+      weekly: `${m} ${hour} * * ${field("f-weekday").value}`,
+      monthly: `${m} ${hour} ${field("f-monthday").value} * *`,
+    }[/** @type {"hourly" | "daily" | "weekly" | "monthly"} */ (mode)];
+  }
+  previewCron();
+}
+
+/** Put an expression into the builder: its matching Repeat mode, or Custom. @param {string} expression */
+function showCron(expression) {
+  const pad = (/** @type {string} */ n) => n.padStart(2, "0");
+  let mode = "custom";
+  for (const [name, shape] of Object.entries(CRON_SHAPES)) {
+    const m = expression.trim().match(shape);
+    if (!m) continue;
+    const [minute = 0, hour = 0, day = 0] = m.slice(1).map(Number);
+    if (minute > 59 || (name !== "hourly" && hour > 23) || (name === "monthly" && (day < 1 || day > 28))) continue;
+    mode = name;
+    if (name === "hourly") field("f-minute").value = String(minute);
+    else field("f-time").value = `${pad(String(hour))}:${pad(String(minute))}`;
+    if (name === "weekly") field("f-weekday").value = String(day);
+    if (name === "monthly") field("f-monthday").value = String(day);
+    break;
+  }
+  field("f-repeat").value = mode;
+  field("f-cron").value = expression;
+  syncCron();
+}
+
+/** @type {ReturnType<typeof setTimeout> | undefined} */
+let previewTimer;
+let previewSeq = 0;
+/** Show the next runs for the current cron and time zone, after typing settles. */
+function previewCron() {
+  clearTimeout(previewTimer);
+  // Never show runs for an expression or zone that has since changed.
+  const seq = ++previewSeq;
+  $("cron-next").textContent = "";
+  previewTimer = setTimeout(async () => {
+    const cron = field("f-cron").value;
+    const timeZone = timezonePicker.value;
+    $("e-cron").textContent = $("e-timezone").textContent = "";
+    if (!cron.trim() || !timeZone) return ($("cron-next").textContent = "");
+    try {
+      const { next } = await api("GET", `/api/cron-preview?${new URLSearchParams({ cron, timezone: timeZone })}`);
+      if (seq !== previewSeq) return;
+      const format = new Intl.DateTimeFormat(undefined, { timeZone, weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+      $("cron-next").textContent = `Next: ${next.map((/** @type {string} */ t) => format.format(new Date(t))).join(" · ")}`;
+    } catch (err) {
+      if (seq !== previewSeq) return;
+      $("cron-next").textContent = "";
+      const fields = /** @type {any} */ (err).data?.fields ?? {};
+      $("e-cron").textContent = fields.cron ?? (fields.timezone ? "" : /** @type {Error} */ (err).message);
+      $("e-timezone").textContent = fields.timezone ?? "";
+    }
+  }, 250);
+}
+
 /** @param {{label: string, tone: string}} badge */
 const badge = (badge) => el("span", badge.label, `badge tone-${badge.tone}`);
 
@@ -406,6 +500,8 @@ function openEditor(s) {
       input.value = f === "inputs" ? JSON.stringify(s.inputs, null, 2) : s[f];
     }
   }
+  timezonePicker.value = s?.timezone ?? defaultZone;
+  showCron(s?.cron ?? "0 3 * * *");
   /** @type {HTMLDialogElement} */ ($("editor")).showModal();
   void loadRepositoryOptions(s?.workflow ?? "", s?.ref ?? "");
 }
@@ -414,6 +510,7 @@ async function save(/** @type {SubmitEvent} */ event) {
   event.preventDefault();
   workflowPicker.commit();
   refPicker.commit();
+  timezonePicker.commit();
   const form = /** @type {HTMLFormElement} */ (event.target);
   const data = Object.fromEntries(new FormData(form));
   for (const f of FIELDS) $(`e-${f}`).textContent = "";
@@ -442,7 +539,9 @@ async function init() {
   $("signed-in-as").textContent = meta.session.label;
   if (meta.repositoriesError) notify(meta.repositoriesError, true);
   /** @type {HTMLSelectElement} */ ($("f-repository")).replaceChildren(...meta.repositories.map((/** @type {string} */ r) => new Option(r, r)));
-  $("timezones").replaceChildren(...meta.timeZones.map((/** @type {string} */ z) => new Option(z)));
+  setTimeZones(meta.timeZones);
+  for (const id of ["f-repeat", "f-weekday", "f-monthday", "f-time", "f-minute"]) $(id).addEventListener("input", syncCron);
+  $("f-cron").addEventListener("input", previewCron);
   $("f-repository").addEventListener("change", () => void loadRepositoryOptions("", ""));
   $("new-schedule").addEventListener("click", () => openEditor());
   $("cancel-edit").addEventListener("click", () => /** @type {HTMLDialogElement} */ ($("editor")).close());
