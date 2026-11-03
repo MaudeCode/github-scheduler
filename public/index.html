@@ -81,12 +81,22 @@
         <select id="f-repository" name="repository" required></select>
         <p class="field-error" id="e-repository"></p>
 
-        <label for="f-workflow">Workflow file or ID</label>
-        <input id="f-workflow" name="workflow" required placeholder="nightly.yml" />
+        <label for="f-workflow">Workflow</label>
+        <div class="combobox">
+          <input id="f-workflow" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="l-workflow" autocomplete="off" spellcheck="false" />
+          <ul id="l-workflow" role="listbox" aria-label="Workflows" hidden></ul>
+        </div>
+        <input type="hidden" id="v-workflow" name="workflow" />
+        <p class="field-hint" id="h-workflow"></p>
         <p class="field-error" id="e-workflow"></p>
 
         <label for="f-ref">Ref</label>
-        <input id="f-ref" name="ref" required placeholder="main" />
+        <div class="combobox">
+          <input id="f-ref" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="l-ref" autocomplete="off" spellcheck="false" />
+          <ul id="l-ref" role="listbox" aria-label="Branches and tags" hidden></ul>
+        </div>
+        <input type="hidden" id="v-ref" name="ref" />
+        <p class="field-hint" id="h-ref"></p>
         <p class="field-error" id="e-ref"></p>
 
         <label for="f-cron">Cron</label>

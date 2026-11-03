@@ -69,6 +69,22 @@ input, select, textarea { font: inherit; width: 100%; padding: 6px 8px; margin-t
 label.inline select { width: auto; margin: 0; }
 .field-error { color: var(--error); font-size: 0.85rem; margin: 4px 0 0; min-height: 0; }
 .field-error:empty { display: none; }
+.field-hint { color: var(--muted); font-size: 0.85rem; margin: 4px 0 0; }
+.field-hint:empty { display: none; }
+.combobox { position: relative; }
+.combobox input { padding-right: 28px; }
+.combobox::after {
+  content: ""; position: absolute; right: 12px; top: calc(50% + 2px); width: 6px; height: 6px; pointer-events: none;
+  border-right: 1.5px solid var(--muted); border-bottom: 1.5px solid var(--muted); transform: translateY(-75%) rotate(45deg);
+}
+.combobox [role="listbox"] {
+  position: absolute; z-index: 1; left: 0; right: 0; max-height: 240px; overflow-y: auto; margin: 2px 0 0; padding: 4px 0;
+  list-style: none; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 6px 16px rgb(0 0 0 / 0.18);
+}
+.combobox li { display: flex; justify-content: space-between; gap: 12px; padding: 6px 8px; cursor: pointer; }
+.combobox li[aria-selected="true"] { background: color-mix(in srgb, var(--accent) 20%, transparent); }
+.combobox li.none { color: var(--muted); cursor: default; }
+.combobox .detail { color: var(--muted); font-size: 0.85rem; white-space: nowrap; }
 dialog { border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); width: min(560px, calc(100vw - 32px)); padding: 20px 24px; }
 dialog::backdrop { background: rgb(0 0 0 / 0.4); }
 .actions { display: flex; gap: 8px; margin-top: 20px; }
