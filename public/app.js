@@ -16,18 +16,28 @@ let editingId = null;
  * @param {unknown} [body]
  */
 async function api(method, path, body) {
-  const res = await fetch(path, {
-    method,
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  const unavailable = (/** @type {string} */ why) => new Error(`GitHub Scheduler is unavailable (${why}), probably restarting. Try again in a moment.`);
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch {
+    throw unavailable("no connection");
+  }
   if (res.status === 401) {
     location.reload();
     throw new Error("Signed out");
   }
-  const data = res.status === 204 ? {} : await res.json();
-  if (!res.ok) throw Object.assign(new Error(data.error ?? `HTTP ${res.status}`), { data });
-  return data;
+  if (!res.ok) {
+    // During a rollout the proxy answers with an empty or plain-text body, not the API's JSON.
+    const data = await res.json().catch(() => null);
+    if (!data && res.status >= 502) throw unavailable(`HTTP ${res.status}`);
+    throw Object.assign(new Error(data?.error ?? `HTTP ${res.status}`), { data });
+  }
+  return res.status === 204 ? {} : res.json();
 }
 
 /** @param {string} message @param {boolean} [error] */
@@ -543,6 +553,9 @@ async function save(/** @type {SubmitEvent} */ event) {
 async function init() {
   const meta = await api("GET", "/api/meta");
   $("signed-in-as").textContent = meta.session.label;
+  // Release builds link to their release notes; a dev build has none.
+  const release = /^\d+\.\d+\.\d+$/.test(meta.version) ? `https://github.com/MaudeCode/github-scheduler/releases/tag/v${meta.version}` : null;
+  $("version").replaceChildren(release ? Object.assign(document.createElement("a"), { href: release, textContent: `v${meta.version}` }) : `v${meta.version}`);
   if (meta.repositoriesError) notify(meta.repositoriesError, true);
   // No repository is preselected, so opening the editor asks GitHub for nothing until one is chosen.
   const choose = new Option("Choose a repository", "", true, true);
@@ -557,7 +570,20 @@ async function init() {
   $("schedule-form").addEventListener("submit", (e) => void save(/** @type {SubmitEvent} */ (e)));
   $("history-filter").addEventListener("change", () => void load().catch((err) => notify(err.message, true)));
   await load();
-  setInterval(() => void load().catch((err) => notify(err.message, true)), 10_000);
+  setInterval(() => void refresh(), 10_000);
+}
+
+let refreshError = "";
+/** Background refresh. Its error stays shown until a later refresh succeeds, then clears. */
+async function refresh() {
+  try {
+    await load();
+    if (refreshError && $("status").textContent === refreshError) notify("");
+    refreshError = "";
+  } catch (err) {
+    refreshError = /** @type {Error} */ (err).message;
+    notify(refreshError, true);
+  }
 }
 
 init().catch((err) => notify(err.message, true));

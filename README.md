@@ -80,7 +80,7 @@ Logs are JSON lines on stdout. Registered secrets (operator token, private key, 
 
 ## Signing in
 
-The UI offers up to two ways to sign in, and both create the same 12-hour session cookie (HttpOnly, SameSite=Strict, Secure unless `COOKIE_SECURE=false`). Sessions are in memory, so a restart signs everyone out.
+The UI offers up to two ways to sign in, and both create the same 12-hour session cookie (HttpOnly, SameSite=Strict, Secure unless `COOKIE_SECURE=false`). Sessions are stored in the database (only a hash of the cookie value), so restarts and image updates keep you signed in.
 
 - **Operator token.** Always available. It is also the only API credential (`Authorization: Bearer`), and the break-glass sign-in when the identity provider is down.
 - **Pocket ID (OIDC).** Shown when `OIDC_ISSUER_URL` is set. The service uses the authorization code flow with PKCE (S256), state and nonce, and verifies the ID token's signature against the provider's JWKS, plus its issuer, audience and expiry. Login state is single-use and expires after 10 minutes. A user outside `OIDC_ALLOWED_GROUPS` is refused. Provider tokens are not stored and are not accepted by the API. Sign-out ends the local session only.

@@ -66,7 +66,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   const store = new Store(config.dbPath);
   const github = new GitHubClient({ ...config.github, timeoutMs: config.dispatchTimeoutMs, now, log });
   const scheduler = new Scheduler(store, github, now, log);
-  const auth = new Auth(config.operatorToken, config.cookieSecure, now);
+  const auth = new Auth(config.operatorToken, config.cookieSecure, now, store);
   const oidc = config.oidc && new Oidc(config.oidc, config.cookieSecure, now, log);
   if (config.oidc) log.addSecret(config.oidc.clientSecret);
   const REPOSITORIES_UNAVAILABLE = "Could not load repositories from GitHub";
@@ -137,6 +137,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         timeZones: ["UTC", ...Intl.supportedValuesOf("timeZone")],
         catchUpMinutes: CATCH_UP_MS / 60_000,
         session: sessionView(auth.identity(req) ?? { method: "token" }),
+        version: config.version,
       });
     }
 

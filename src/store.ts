@@ -120,6 +120,13 @@ CREATE INDEX attempts_occurrence ON attempts (occurrence_id);
 CREATE INDEX attempts_state ON attempts (state);
 `;
 
+/** Schema changes in order; user_version counts how many have run. */
+const MIGRATIONS = [
+  SCHEMA,
+  // UI sessions survive restarts. Only a hash of the cookie value is stored.
+  `CREATE TABLE sessions (id_hash TEXT PRIMARY KEY, identity TEXT NOT NULL, expires_at INTEGER NOT NULL);`,
+];
+
 const SCHEDULE_COLUMNS = `id, name, repository, workflow, ref, inputs, cron, timezone, enabled,
   cursor_at AS cursorAt, next_run_at AS nextRunAt, created_at AS createdAt, updated_at AS updatedAt`;
 const OCCURRENCE_COLUMNS = `o.id, o.schedule_id AS scheduleId, s.name AS scheduleName, o.kind, o.scheduled_at AS scheduledAt,
@@ -146,13 +153,11 @@ export class Store {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.db = new Database(path, { create: true, strict: true });
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
-    const { user_version } = this.db.query("PRAGMA user_version").get() as { user_version: number };
-    if (user_version === 0) {
-      this.db.transaction(() => {
-        this.db.exec(SCHEMA);
-        this.db.exec("PRAGMA user_version = 1");
-      }).immediate();
-    }
+    this.locked(() => {
+      const { user_version } = this.db.query("PRAGMA user_version").get() as { user_version: number };
+      for (const migration of MIGRATIONS.slice(user_version)) this.db.exec(migration);
+      this.db.exec(`PRAGMA user_version = ${MIGRATIONS.length}`);
+    });
   }
 
   close(): void {
@@ -166,6 +171,24 @@ export class Store {
 
   ping(): boolean {
     return this.db.query("SELECT 1 AS ok").get() !== null;
+  }
+
+  // Sessions
+
+  /** Stores a session and drops expired ones. */
+  insertSession(idHash: string, identity: string, expiresAt: number, now: number): void {
+    this.db.query("DELETE FROM sessions WHERE expires_at <= ?").run(now);
+    this.db.query("INSERT INTO sessions (id_hash, identity, expires_at) VALUES (?, ?, ?)").run(idHash, identity, expiresAt);
+  }
+
+  /** The session's identity JSON, or null when it is unknown or expired. */
+  getSession(idHash: string, now: number): string | null {
+    const row = this.db.query("SELECT identity FROM sessions WHERE id_hash = ? AND expires_at > ?").get(idHash, now) as { identity: string } | null;
+    return row?.identity ?? null;
+  }
+
+  deleteSession(idHash: string): void {
+    this.db.query("DELETE FROM sessions WHERE id_hash = ?").run(idHash);
   }
 
   // Schedules

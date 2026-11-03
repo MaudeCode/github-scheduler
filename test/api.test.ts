@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Logger } from "../src/log";
-import { OPERATOR_TOKEN, REPOS, harness, type Harness } from "./harness";
+import { MINUTE, OPERATOR_TOKEN, REPOS, harness, type Harness } from "./harness";
 
 let h: Harness;
 afterEach(() => h?.cleanup());
@@ -11,6 +11,7 @@ describe("authentication", () => {
   test("API and UI require the operator credential; health endpoints do not", async () => {
     h = harness();
     expect((await h.call("GET", "/healthz", undefined, { authorization: "" })).status).toBe(200);
+    expect((await h.call("GET", "/api/meta")).body.version).toBe("0.0.0-dev");
     expect((await h.call("GET", "/readyz", undefined, { authorization: "" })).status).toBe(200);
     expect((await h.call("GET", "/api/schedules", undefined, { authorization: "" })).status).toBe(401);
     expect((await h.call("GET", "/api/schedules", undefined, { authorization: "Bearer wrong-token-0123456789" })).status).toBe(401);
@@ -34,9 +35,15 @@ describe("authentication", () => {
     expect((await h.call("GET", "/", undefined, session)).text).toContain("/app.js");
     expect((await h.call("POST", "/api/schedules", VALID, { ...session, "content-type": "text/plain" })).status).toBe(415);
     expect((await h.call("POST", "/api/schedules", VALID, session)).status).toBe(201);
+    h.restart(); // an image update keeps the session
+    expect((await h.call("GET", "/api/schedules", undefined, session)).status).toBe(200);
 
     await h.app.fetch(new Request("http://scheduler.test/logout", { method: "POST", headers: { cookie } }));
     expect((await h.call("GET", "/api/schedules", undefined, session)).status).toBe(401);
+
+    const fresh = { authorization: "", cookie: (await form(OPERATOR_TOKEN)).headers.get("set-cookie")!.split(";")[0]! };
+    h.clock.advance(12 * 60 * MINUTE);
+    expect((await h.call("GET", "/api/schedules", undefined, fresh)).status).toBe(401);
   });
 });
 
