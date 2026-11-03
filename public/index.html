@@ -74,7 +74,7 @@
       <form id="schedule-form" novalidate>
         <h2 id="editor-heading">New schedule</h2>
         <label for="f-name">Name</label>
-        <input id="f-name" name="name" required maxlength="100" />
+        <input id="f-name" name="name" required maxlength="100" autocomplete="off" data-1p-ignore />
         <p class="field-error" id="e-name"></p>
 
         <label for="f-repository">Repository</label>
@@ -83,7 +83,7 @@
 
         <label for="f-workflow">Workflow</label>
         <div class="combobox">
-          <input id="f-workflow" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="l-workflow" autocomplete="off" spellcheck="false" />
+          <input id="f-workflow" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="l-workflow" autocomplete="off" spellcheck="false" data-1p-ignore />
           <ul id="l-workflow" role="listbox" aria-label="Workflows" hidden></ul>
         </div>
         <input type="hidden" id="v-workflow" name="workflow" />
@@ -92,7 +92,7 @@
 
         <label for="f-ref">Ref</label>
         <div class="combobox">
-          <input id="f-ref" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="l-ref" autocomplete="off" spellcheck="false" />
+          <input id="f-ref" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="l-ref" autocomplete="off" spellcheck="false" data-1p-ignore />
           <ul id="l-ref" role="listbox" aria-label="Branches and tags" hidden></ul>
         </div>
         <input type="hidden" id="v-ref" name="ref" />
@@ -126,20 +126,20 @@
           </div>
         </div>
         <label for="f-cron">Cron expression</label>
-        <input id="f-cron" name="cron" required class="mono" spellcheck="false" autocomplete="off" />
+        <input id="f-cron" name="cron" required class="mono" spellcheck="false" autocomplete="off" data-1p-ignore />
         <p class="field-hint" id="cron-next" aria-live="polite"></p>
         <p class="field-error" id="e-cron"></p>
 
         <label for="f-timezone">Time zone</label>
         <div class="combobox">
-          <input id="f-timezone" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="l-timezone" autocomplete="off" spellcheck="false" />
+          <input id="f-timezone" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="l-timezone" autocomplete="off" spellcheck="false" data-1p-ignore />
           <ul id="l-timezone" role="listbox" aria-label="Time zones" hidden></ul>
         </div>
         <input type="hidden" id="v-timezone" name="timezone" />
         <p class="field-error" id="e-timezone"></p>
 
         <label for="f-inputs">Inputs (JSON)</label>
-        <textarea id="f-inputs" name="inputs" rows="4" class="mono">{}</textarea>
+        <textarea id="f-inputs" name="inputs" rows="4" class="mono" data-1p-ignore>{}</textarea>
         <p class="field-error" id="e-inputs"></p>
 
         <div class="actions">
