@@ -17,6 +17,10 @@ describe("authentication", () => {
     const ui = await h.call("GET", "/", undefined, { authorization: "" });
     expect(ui.text).toContain('action="/login"');
     expect(ui.text).not.toContain("/app.js");
+    expect(ui.text).toContain('href="/favicon.png"');
+    const icon = await h.app.fetch(new Request("http://scheduler.test/favicon.png"));
+    expect(icon.status).toBe(200);
+    expect(icon.headers.get("content-type")).toBe("image/png");
 
     const form = (token: string) =>
       h.app.fetch(new Request("http://scheduler.test/login", { method: "POST", body: new URLSearchParams({ token }) }));
