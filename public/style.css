@@ -72,6 +72,9 @@ label.inline select { width: auto; margin: 0; }
 .field-hint { color: var(--muted); font-size: 0.85rem; margin: 4px 0 0; }
 .field-hint:empty { display: none; }
 .combobox { position: relative; }
+.cron-parts { display: flex; flex-wrap: wrap; gap: 0 12px; }
+.cron-parts > div { flex: 1 1 140px; }
+input[readonly] { color: var(--muted); background: transparent; }
 .combobox input { padding-right: 28px; }
 .combobox::after {
   content: ""; position: absolute; right: 12px; top: calc(50% + 2px); width: 6px; height: 6px; pointer-events: none;

@@ -5,9 +5,10 @@ import { GitHubClient, GitHubError } from "./github";
 import { Logger } from "./log";
 import { CALLBACK_PATH, Oidc } from "./oidc";
 import { occurrenceViews, scheduleView } from "./projection";
+import { occurrences } from "./cron";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
 import { Store } from "./store";
-import { validateSchedule, workflowReference } from "./validation";
+import { validateSchedule, validateTiming, workflowReference } from "./validation";
 
 const PUBLIC_DIR = join(import.meta.dir, "..", "public");
 const STATIC: Record<string, string> = {
@@ -137,6 +138,17 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         catchUpMinutes: CATCH_UP_MS / 60_000,
         session: sessionView(auth.identity(req) ?? { method: "token" }),
       });
+    }
+
+    if (resource === "cron-preview" && parts.length === 1 && method === "GET") {
+      const { parsed, timezone, errors } = validateTiming(url.searchParams.get("cron"), url.searchParams.get("timezone"));
+      if (!parsed || Object.keys(errors).length) return json({ error: "Invalid schedule", fields: errors }, 400);
+      const next: string[] = [];
+      for (const t of occurrences(parsed, timezone, now(), Number.POSITIVE_INFINITY)) {
+        next.push(new Date(t).toISOString());
+        if (next.length === 3) break;
+      }
+      return json({ next });
     }
 
     if ((resource === "workflows" || resource === "refs") && parts.length === 1 && method === "GET") {

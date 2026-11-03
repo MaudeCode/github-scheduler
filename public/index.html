@@ -99,13 +99,43 @@
         <p class="field-hint" id="h-ref"></p>
         <p class="field-error" id="e-ref"></p>
 
-        <label for="f-cron">Cron</label>
-        <input id="f-cron" name="cron" required placeholder="0 3 * * *" class="mono" />
+        <label for="f-repeat">Repeat</label>
+        <select id="f-repeat">
+          <option value="hourly">Every hour</option>
+          <option value="daily">Every day</option>
+          <option value="weekly">Every week</option>
+          <option value="monthly">Every month</option>
+          <option value="custom">Custom cron expression</option>
+        </select>
+        <div class="cron-parts">
+          <div data-modes="weekly">
+            <label for="f-weekday">Day</label>
+            <select id="f-weekday"><option value="0">Sunday</option><option value="1">Monday</option><option value="2">Tuesday</option><option value="3">Wednesday</option><option value="4">Thursday</option><option value="5">Friday</option><option value="6">Saturday</option></select>
+          </div>
+          <div data-modes="monthly">
+            <label for="f-monthday">Day of month</label>
+            <select id="f-monthday"><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="7">7</option><option value="8">8</option><option value="9">9</option><option value="10">10</option><option value="11">11</option><option value="12">12</option><option value="13">13</option><option value="14">14</option><option value="15">15</option><option value="16">16</option><option value="17">17</option><option value="18">18</option><option value="19">19</option><option value="20">20</option><option value="21">21</option><option value="22">22</option><option value="23">23</option><option value="24">24</option><option value="25">25</option><option value="26">26</option><option value="27">27</option><option value="28">28</option></select>
+          </div>
+          <div data-modes="daily weekly monthly">
+            <label for="f-time">Time</label>
+            <input id="f-time" type="time" value="03:00" required />
+          </div>
+          <div data-modes="hourly">
+            <label for="f-minute">Minute past the hour</label>
+            <input id="f-minute" type="number" min="0" max="59" value="0" required />
+          </div>
+        </div>
+        <label for="f-cron">Cron expression</label>
+        <input id="f-cron" name="cron" required class="mono" spellcheck="false" autocomplete="off" />
+        <p class="field-hint" id="cron-next" aria-live="polite"></p>
         <p class="field-error" id="e-cron"></p>
 
         <label for="f-timezone">Time zone</label>
-        <input id="f-timezone" name="timezone" required list="timezones" placeholder="UTC" />
-        <datalist id="timezones"></datalist>
+        <div class="combobox">
+          <input id="f-timezone" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="l-timezone" autocomplete="off" spellcheck="false" />
+          <ul id="l-timezone" role="listbox" aria-label="Time zones" hidden></ul>
+        </div>
+        <input type="hidden" id="v-timezone" name="timezone" />
         <p class="field-error" id="e-timezone"></p>
 
         <label for="f-inputs">Inputs (JSON)</label>
