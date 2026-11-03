@@ -140,7 +140,7 @@ In the History table, an unknown attempt offers:
 
 ## API
 
-All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's session cookie with `Content-Type: application/json`). Responses are JSON. Validation errors return `400` with `{"error", "fields": {"<field>": "<message>"}}`.
+All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's session cookie with `Content-Type: application/json`). Responses are JSON, except `/api/events`. The UI page embeds its schedules and history, so it shows them without waiting for a request. Validation errors return `400` with `{"error", "fields": {"<field>": "<message>"}}`.
 
 | Method and path | Purpose |
 |---|---|
@@ -153,6 +153,7 @@ All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's ses
 | `POST /api/schedules/:id/trigger` | Dispatch now; returns the occurrence with its attempt. |
 | `DELETE /api/schedules/:id` | Delete the schedule and its history. |
 | `GET /api/occurrences?scheduleId=&limit=` | History, newest first (default 100, max 500). |
+| `GET /api/events` | Server-sent events: a `change` event after anything is written (an API write or a scheduler tick that changed state). The UI reloads its lists on each one. |
 | `POST /api/attempts/:id/reconcile` | Look for the run of an unknown or unlinked accepted attempt. |
 | `POST /api/attempts/:id/resolve` | Body `{"outcome":"not_dispatched"}` or `{"outcome":"dispatched","runId":123}`. |
 | `GET /healthz` | Liveness, no auth. |

@@ -30,6 +30,7 @@ const timer = setInterval(() => void app.tick(), config.tickSeconds * 1000);
 async function shutdown(signal: string) {
   log.info("Shutting down", { signal });
   clearInterval(timer);
+  app.endStreams();
   await server.stop();
   app.close();
   fake?.stop();

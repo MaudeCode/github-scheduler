@@ -70,6 +70,7 @@
       </section>
     </main>
     <footer class="foot" id="version"></footer>
+    <!--data-->
 
     <dialog id="editor" aria-labelledby="editor-heading">
       <form id="schedule-form" novalidate>
@@ -79,7 +80,7 @@
         <p class="field-error" id="e-name"></p>
 
         <label for="f-repository">Repository</label>
-        <select id="f-repository" name="repository" required></select>
+        <select id="f-repository" name="repository" required><option value="" disabled selected>Choose a repository</option></select>
         <p class="field-error" id="e-repository"></p>
 
         <label for="f-workflow">Workflow</label>

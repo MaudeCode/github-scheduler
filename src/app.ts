@@ -24,6 +24,10 @@ const SECURITY_HEADERS = {
 };
 
 const SIGNED_IN_PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=/"><title>GitHub Scheduler</title></head><body><a href="/">Continue</a></body></html>`;
+/** Comment lines on the event stream, so neither Bun's idle timeout nor a proxy closes a quiet stream. */
+const HEARTBEAT_MS = 5_000;
+const HISTORY_LIMIT = 100;
+const encoder = new TextEncoder();
 const OIDC_SIGN_IN = `<a class="button" href="/auth/oidc/login">Sign in with Pocket ID</a><p class="divider">or</p>`;
 
 function sessionView(identity: Identity) {
@@ -97,12 +101,65 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     } catch (err) {
       log.error("Scheduler tick failed", { error: err });
     }
+    publish();
   }
 
   function scheduleOr404(scheduleId: number) {
     const s = store.getSchedule(scheduleId);
     if (!s) throw new HttpError(404, { error: "Schedule not found" });
     return s;
+  }
+
+  const schedulesView = () => store.listSchedules().map((s) => scheduleView(store, s));
+  const historyView = (scheduleId?: number, limit = HISTORY_LIMIT) => occurrenceViews(store, store.listOccurrences({ scheduleId, limit }));
+
+  /** Everything the signed-in page shows, so the first paint needs no request. */
+  function firstView(req: Request) {
+    return { session: sessionView(auth.identity(req) ?? { method: "token" }), version: config.version, schedules: schedulesView(), occurrences: historyView() };
+  }
+
+  // Live updates: every open page holds an event stream and reloads its lists when the database changed.
+  const streams = new Set<{ change(): void; end(): void }>();
+  let revision = store.changes();
+  /** Tell open pages when anything was written since the last call. */
+  function publish(): void {
+    const changes = store.changes();
+    if (changes === revision) return;
+    revision = changes;
+    for (const s of streams) s.change();
+  }
+
+  function events(req: Request): Response {
+    let stream: { change(): void; end(): void };
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const send = (text: string) => {
+          try {
+            controller.enqueue(encoder.encode(text));
+          } catch {
+            stream.end();
+          }
+        };
+        const heartbeat = setInterval(() => send(": ping\n\n"), HEARTBEAT_MS);
+        stream = {
+          change: () => send(`event: change\ndata: ${revision}\n\n`),
+          end: () => {
+            clearInterval(heartbeat);
+            if (!streams.delete(stream)) return;
+            try {
+              controller.close();
+            } catch {
+              // Already closed by the client.
+            }
+          },
+        };
+        streams.add(stream);
+        req.signal.addEventListener("abort", () => stream.end());
+        send("retry: 3000\n\n");
+      },
+      cancel: () => stream.end(),
+    });
+    return new Response(body, { headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store" } });
   }
 
   function occurrenceResponse(occurrenceId: number, status = 200): Response {
@@ -141,6 +198,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       });
     }
 
+    if (resource === "events" && parts.length === 1 && method === "GET") return events(req);
+
     if (resource === "cron-preview" && parts.length === 1 && method === "GET") {
       const { parsed, timezone, errors } = validateTiming(url.searchParams.get("cron"), url.searchParams.get("timezone"));
       if (!parsed || Object.keys(errors).length) return json({ error: "Invalid schedule", fields: errors }, 400);
@@ -174,7 +233,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     }
 
     if (resource === "schedules" && parts.length === 1) {
-      if (method === "GET") return json({ schedules: store.listSchedules().map((s) => scheduleView(store, s)) });
+      if (method === "GET") return json({ schedules: schedulesView() });
       if (method === "POST") {
         const v = await validateBody(req);
         if (!v.ok) return json({ error: "Invalid schedule", fields: v.errors }, 400);
@@ -186,7 +245,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       const scheduleId = id(rawId);
       if (method === "GET") {
         const s = scheduleOr404(scheduleId);
-        const occurrences = occurrenceViews(store, store.listOccurrences({ scheduleId, limit: 50 }));
+        const occurrences = historyView(scheduleId, 50);
         return json({ schedule: scheduleView(store, s), occurrences });
       }
       if (method === "PUT") {
@@ -219,9 +278,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
 
     if (resource === "occurrences" && parts.length === 1 && method === "GET") {
       const scheduleParam = url.searchParams.get("scheduleId");
-      const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 100, 1), 500);
-      const rows = store.listOccurrences({ scheduleId: scheduleParam ? id(scheduleParam) : undefined, limit });
-      return json({ occurrences: occurrenceViews(store, rows) });
+      const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || HISTORY_LIMIT, 1), 500);
+      return json({ occurrences: historyView(scheduleParam ? id(scheduleParam) : undefined, limit) });
     }
 
     if (resource === "attempts" && parts.length === 3 && method === "POST") {
@@ -315,7 +373,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       return new Response(null, { status: 303, headers: { Location: "/", "Set-Cookie": auth.endSession(req) } });
     }
     if (method === "GET" && path === "/") {
-      return auth.authenticate(req) ? page("index.html") : page("login.html");
+      return auth.authenticate(req) ? page("index.html", 200, undefined, firstView(req)) : page("login.html");
     }
     if (path.startsWith("/api/")) {
       const via = auth.authenticate(req);
@@ -329,9 +387,11 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return json({ error: "Not found" }, 404);
   }
 
-  /** Serve a static page; `error` must be fixed server text, never request data. */
-  async function page(file: string, status = 200, error?: string): Promise<Response> {
+  /** Serve a static page; `error` must be fixed server text, never request data. `data` is embedded as inert JSON. */
+  async function page(file: string, status = 200, error?: string, data?: unknown): Promise<Response> {
     let html = await Bun.file(join(PUBLIC_DIR, file)).text();
+    // "<" is escaped so no stored text (a schedule name) can close the script element.
+    if (data) html = html.replace("<!--data-->", `<script id="first-view" type="application/json">${JSON.stringify(data).replace(/</g, "\\u003c")}</script>`);
     if (error) html = html.replace("<!--error-->", `<p class="error" role="alert">${error}</p>`);
     if (oidc) html = html.replace("<!--oidc-->", OIDC_SIGN_IN);
     return new Response(html, { status, headers: { "Content-Type": "text/html; charset=utf-8" } });
@@ -350,6 +410,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         res = json({ error: "Internal error" }, 500);
       }
     }
+    if (req.method !== "GET") publish();
     for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.headers.set(k, v);
     if (path !== "/healthz" && path !== "/readyz") {
       log.info("request", { method: req.method, path, status: res.status, ms: Math.round(performance.now() - started) });
@@ -357,5 +418,12 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return res;
   }
 
-  return { fetch, tick, store, close: () => store.close() };
+  return {
+    fetch,
+    tick,
+    store,
+    /** Ends open event streams, which would otherwise keep the server from stopping. */
+    endStreams: () => [...streams].forEach((s) => s.end()),
+    close: () => store.close(),
+  };
 }
