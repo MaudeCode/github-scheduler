@@ -97,7 +97,7 @@ The service must reach the issuer over HTTPS from where it runs; inside a cluste
 
 ## Repositories
 
-The repositories you can schedule are the ones the GitHub App is installed on. There is no separate allowlist. To add a repository, add it to the App's installation in GitHub ("Only select repositories"); the API accepts it immediately, and the schedule form lists it within a minute (reload the page). The service lists installations with metadata-only tokens, and dispatches with a token limited to the one repository and `actions: write`.
+The repositories you can schedule are the ones the GitHub App is installed on. There is no separate allowlist. To add a repository, add it to the App's installation in GitHub ("Only select repositories"); the API accepts it immediately, and the schedule form lists it within a minute (reload the page). The service lists installations with metadata-only tokens, and dispatches with a token limited to the one repository and `actions: write`. Listing workflow files, branches and tags uses a separate token limited to the one repository and `contents: read`, only when the App has that permission.
 
 If you remove a repository from the installation, its schedules stay, but each dispatch is recorded as rejected with "GitHub App is not installed on owner/repo" and nothing is sent. If GitHub cannot be reached, the last loaded list keeps working; a freshly started service that has never loaded the list refuses new schedules with a 503 until it can.
 
@@ -176,7 +176,7 @@ Copying the files directly is only safe while the service is stopped, and must i
 
 ## Live provisioning (not done by this repository)
 
-1. Create a GitHub App with repository permission **Actions: Read and write** (Metadata read is implied). No webhooks or events are needed.
+1. Create a GitHub App with repository permission **Actions: Read and write** (Metadata read is implied). Optionally add **Contents: Read-only**: the schedule form then lists only workflows with a `workflow_dispatch` trigger and offers branches and tags for the ref. Without it, the form lists every active workflow and the ref is typed. Dispatch never uses this permission. No webhooks or events are needed.
 2. Install it with **Only select repositories** and pick the repositories you want to schedule, then download a private key.
 3. Ensure each target workflow has an `on: workflow_dispatch` trigger with the inputs your schedules send.
 4. Store the operator token and App private key as secrets mounted as files. Deploy one replica with a persistent volume at `/data`, behind TLS.

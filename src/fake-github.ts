@@ -1,4 +1,4 @@
-import { generateKeyPairSync, randomBytes, verify, type KeyObject } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, verify, type KeyObject } from "node:crypto";
 
 /** Injected response for the next dispatch (or token) request. */
 export type Fault =
@@ -24,6 +24,17 @@ type IssuedToken = { installation: number; repositories?: string[]; permissions:
 /** Synthetic repositories the demo mode's fake App is installed on. */
 export const DEMO_REPOSITORIES = ["example-org/api", "example-org/web"];
 
+/** A workflow as the Actions API lists it. `content` is the file in `.github/workflows`; absent for dynamic workflows. */
+export type FakeWorkflow = { name: string; path: string; state?: string; content?: string };
+export type FakeRefs = { defaultBranch: string; branches: string[]; tags: string[] };
+
+const DEMO_WORKFLOWS: FakeWorkflow[] = [
+  { name: "Nightly", path: ".github/workflows/nightly.yml", content: "on:\n  workflow_dispatch:\n  schedule:\n    - cron: '0 3 * * *'\n" },
+  { name: "Release", path: ".github/workflows/release.yml", content: "on: [push, workflow_dispatch]\n" },
+  { name: "CI", path: ".github/workflows/ci.yml", content: "on: push\n" },
+];
+const DEMO_REFS: FakeRefs = { defaultBranch: "main", branches: ["main", "develop"], tags: ["v1.0.0", "v1.1.0"] };
+
 /**
  * Local stand-in for the GitHub REST endpoints the scheduler uses: App installation tokens,
  * workflow dispatch (2026-03-10 response shape), and workflow run reads. Used by tests and
@@ -47,6 +58,13 @@ export class FakeGitHub {
   private installationIds = new Map<string, number>();
   private suspended = new Set<number>();
   private installed: string[] = [];
+  private workflows = new Map<string, (FakeWorkflow & { id: number; state: string })[]>();
+  private refs = new Map<string, FakeRefs>();
+  private nextWorkflowId = 7_000_001;
+  /** Whether the installation was granted Contents: read; without it GitHub refuses contents tokens. */
+  contentsGranted = true;
+  /** Blob SHAs read through /git/blobs, in order. */
+  readonly blobRequests: string[] = [];
   readonly faults: { dispatch: Fault[]; token: Fault[] } = { dispatch: [], token: [] };
   tokenTtlMs = 60 * 60_000;
 
@@ -60,6 +78,23 @@ export class FakeGitHub {
     this.privateKeyPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
     this.publicKey = publicKey;
     for (const r of repositories) this.install(r);
+    if (autoCompleteMs !== undefined) {
+      for (const r of repositories) {
+        this.setWorkflows(r, DEMO_WORKFLOWS);
+        this.setRefs(r, DEMO_REFS);
+      }
+    }
+  }
+
+  setWorkflows(repository: string, workflows: FakeWorkflow[]): void {
+    this.workflows.set(
+      repository,
+      workflows.map((w) => ({ id: this.nextWorkflowId++, state: "active", ...w })),
+    );
+  }
+
+  setRefs(repository: string, refs: FakeRefs): void {
+    this.refs.set(repository, refs);
   }
 
   /** Install the App on a repository; each owner gets one installation. */
@@ -145,6 +180,19 @@ export class FakeGitHub {
     };
   }
 
+  /** One page of `all` per GitHub's page/per_page parameters, with a Link header to the next page. */
+  private page<T>(url: URL, all: T[], wrap: (items: T[]) => unknown): Response {
+    const size = Math.min(Number(url.searchParams.get("per_page") ?? 30), this.pageSize);
+    const page = Number(url.searchParams.get("page") ?? 1);
+    const headers = new Headers();
+    if (page * size < all.length) {
+      const next = new URL(url);
+      next.searchParams.set("page", String(page + 1));
+      headers.set("link", `<${next.href}>; rel="next"`);
+    }
+    return Response.json(wrap(all.slice((page - 1) * size, page * size)), { headers });
+  }
+
   private hang(): Promise<Response> {
     return new Promise((resolve) => this.hanging.push(() => resolve(new Response(null, { status: 504 }))));
   }
@@ -169,16 +217,7 @@ export class FakeGitHub {
       const token = this.token(req);
       if (!token) return Response.json({ message: "Bad credentials" }, { status: 401 });
       const all = this.reposOf(token.installation).filter((r) => !token.repositories || token.repositories.includes(r.split("/")[1]!));
-      const size = Math.min(Number(url.searchParams.get("per_page") ?? 30), this.pageSize);
-      const page = Number(url.searchParams.get("page") ?? 1);
-      const headers = new Headers();
-      if (page * size < all.length) {
-        const next = new URL(url);
-        next.searchParams.set("page", String(page + 1));
-        headers.set("link", `<${next.href}>; rel="next"`);
-      }
-      const repositories = all.slice((page - 1) * size, page * size).map((full_name) => ({ full_name }));
-      return Response.json({ total_count: all.length, repositories }, { headers });
+      return this.page(url, all, (page) => ({ total_count: all.length, repositories: page.map((full_name) => ({ full_name })) }));
     }
 
     if ((m = path.match(/^\/app\/installations\/(\d+)\/access_tokens$/)) && req.method === "POST") {
@@ -191,6 +230,9 @@ export class FakeGitHub {
       if (fault) return this.hang();
       if (![...this.installationIds.values()].includes(installation)) return Response.json({ message: "Not Found" }, { status: 404 });
       if (this.suspended.has(installation)) return Response.json({ message: "This installation has been suspended" }, { status: 403 });
+      if (body.permissions?.contents && !this.contentsGranted) {
+        return Response.json({ message: "The permissions requested are not granted to this installation." }, { status: 422 });
+      }
       const names = this.reposOf(installation).map((r) => r.split("/")[1]!);
       if (body.repositories?.some((r) => !names.includes(r))) {
         return Response.json({ message: "There is at least one repository that does not exist or is not accessible to the parent installation." }, { status: 422 });
@@ -201,16 +243,48 @@ export class FakeGitHub {
       return Response.json({ token: value, expires_at: new Date(expiresAt).toISOString() }, { status: 201 });
     }
 
-    m = path.match(/^\/repos\/([^/]+)\/([^/]+)\/actions\/(.+)$/);
+    m = path.match(/^\/repos\/([^/]+)\/([^/]+)(?:\/(.+))?$/);
     if (!m) return Response.json({ message: "Not Found" }, { status: 404 });
-    const [, owner, repo, rest] = m as unknown as [string, string, string, string];
+    const [, owner, repo, rest = ""] = m as unknown as [string, string, string, string?];
     const repository = `${owner}/${repo}`;
     const token = this.token(req);
     if (!token) return Response.json({ message: "Bad credentials" }, { status: 401 });
     const reachable = this.reposOf(token.installation).includes(repository) && (!token.repositories || token.repositories.includes(repo));
     if (!reachable) return Response.json({ message: "Resource not accessible by integration" }, { status: 403 });
+    const denied = () => Response.json({ message: "Resource not accessible by integration" }, { status: 403 });
+    const refs = this.refs.get(repository) ?? { defaultBranch: "main", branches: ["main"], tags: [] };
+    const workflows = this.workflows.get(repository) ?? [];
+    const blobSha = (content: string) => createHash("sha1").update(content).digest("hex");
 
-    if ((m = rest.match(/^workflows\/([^/]+)\/dispatches$/)) && req.method === "POST") {
+    if (rest === "" && req.method === "GET") return Response.json({ full_name: repository, default_branch: refs.defaultBranch });
+
+    if (rest === "actions/workflows" && req.method === "GET") {
+      if (!token.permissions.actions) return denied();
+      return this.page(url, workflows, (page) => ({ total_count: workflows.length, workflows: page.map(({ content: _, ...w }) => w) }));
+    }
+
+    if ((rest === "branches" || rest === "tags") && req.method === "GET") {
+      if (token.permissions.contents !== "read") return denied();
+      return this.page(url, refs[rest], (page) => page.map((name) => ({ name })));
+    }
+
+    if (rest === "contents/.github/workflows" && req.method === "GET") {
+      if (token.permissions.contents !== "read") return denied();
+      const files = workflows.filter((w) => w.content !== undefined && w.path.startsWith(".github/workflows/"));
+      return Response.json(files.map((w) => ({ type: "file", name: w.path.split("/").pop(), path: w.path, sha: blobSha(w.content!) })));
+    }
+
+    if ((m = rest.match(/^git\/blobs\/([0-9a-f]+)$/)) && req.method === "GET") {
+      if (token.permissions.contents !== "read") return denied();
+      this.blobRequests.push(m[1]!);
+      const file = workflows.find((w) => w.content !== undefined && blobSha(w.content) === m![1]);
+      if (!file) return Response.json({ message: "Not Found" }, { status: 404 });
+      return Response.json({ sha: m[1], encoding: "base64", content: Buffer.from(file.content!).toString("base64") });
+    }
+
+    if (!rest.startsWith("actions/")) return Response.json({ message: "Not Found" }, { status: 404 });
+
+    if ((m = rest.match(/^actions\/workflows\/([^/]+)\/dispatches$/)) && req.method === "POST") {
       if (token.permissions.actions !== "write") return Response.json({ message: "Resource not accessible by integration" }, { status: 403 });
       const body = (await req.json()) as { ref: string; inputs?: Record<string, unknown> };
       const workflow = decodeURIComponent(m[1]!);
@@ -226,14 +300,14 @@ export class FakeGitHub {
       return Response.json({ workflow_run_id: run.id, run_url: view.url, html_url: view.html_url });
     }
 
-    if ((m = rest.match(/^workflows\/([^/]+)\/runs$/)) && req.method === "GET") {
+    if ((m = rest.match(/^actions\/workflows\/([^/]+)\/runs$/)) && req.method === "GET") {
       const workflow = decodeURIComponent(m[1]!);
       const since = Date.parse((url.searchParams.get("created") ?? ">=1970-01-01T00:00:00Z").replace(/^>=/, ""));
       const runs = this.runs.filter((r) => r.repository === repository && r.workflow === workflow && r.createdAt >= since);
       return Response.json({ total_count: runs.length, workflow_runs: runs.map((r) => this.view(r)) });
     }
 
-    if ((m = rest.match(/^runs\/(\d+)$/)) && req.method === "GET") {
+    if ((m = rest.match(/^actions\/runs\/(\d+)$/)) && req.method === "GET") {
       const run = this.runs.find((r) => r.repository === repository && r.id === Number(m![1]));
       return run ? Response.json(this.view(run)) : Response.json({ message: "Not Found" }, { status: 404 });
     }

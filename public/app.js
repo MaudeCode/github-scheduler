@@ -49,6 +49,207 @@ function el(tag, text, className) {
   return node;
 }
 
+/** @typedef {{ value: string, label: string, detail?: string }} ComboOption */
+
+/**
+ * Searchable dropdown following the WAI-ARIA 1.2 combobox pattern. The visible input `f-<field>`
+ * filters the listbox `l-<field>`; the hidden input `v-<field>` holds the submitted value.
+ * Strict mode accepts only listed values; otherwise typed text is the value.
+ */
+class Combobox {
+  /** @param {string} field @param {(value: string) => void} [onChange] */
+  constructor(field, onChange) {
+    this.field = field;
+    this.input = /** @type {HTMLInputElement} */ ($(`f-${field}`));
+    this.hidden = /** @type {HTMLInputElement} */ ($(`v-${field}`));
+    this.list = $(`l-${field}`);
+    this.onChange = onChange;
+    /** @type {ComboOption[]} */
+    this.options = [];
+    /** @type {ComboOption[]} */
+    this.shown = [];
+    this.strict = true;
+    this.active = -1;
+    this.input.addEventListener("focus", () => this.open(""));
+    this.input.addEventListener("click", () => this.open(""));
+    this.input.addEventListener("input", () => {
+      if (!this.strict) this.hidden.value = this.input.value;
+      this.open(this.input.value);
+    });
+    this.input.addEventListener("keydown", (e) => this.key(e));
+    this.input.addEventListener("blur", () => this.commit());
+    // mousedown keeps focus in the input, so blur does not commit before the click selects.
+    this.list.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      const li = /** @type {HTMLElement} */ (e.target).closest("li[data-index]");
+      if (li) this.choose(this.shown[Number(/** @type {HTMLElement} */ (li).dataset.index)]);
+    });
+  }
+
+  get value() {
+    return this.hidden.value;
+  }
+
+  set value(value) {
+    this.hidden.value = value;
+    this.input.value = this.options.find((o) => o.value === value)?.label ?? value;
+  }
+
+  /** @param {ComboOption[]} options @param {boolean} strict */
+  setOptions(options, strict) {
+    this.options = options;
+    this.strict = strict;
+    this.input.disabled = false;
+    this.input.placeholder = strict ? "Search" : "";
+  }
+
+  /** @param {string} text */
+  setLoading(text) {
+    this.close();
+    this.options = [];
+    this.hidden.value = "";
+    this.input.value = "";
+    this.input.placeholder = text;
+    this.input.disabled = true;
+  }
+
+  /** @param {string} query */
+  open(query) {
+    const q = query.trim().toLowerCase();
+    // A query equal to the current label shows everything, so reopening is not pre-filtered.
+    const current = this.options.find((o) => o.value === this.hidden.value)?.label.toLowerCase();
+    this.shown = !q || q === current ? this.options : this.options.filter((o) => `${o.label} ${o.value}`.toLowerCase().includes(q));
+    if (!this.options.length) return this.close();
+    this.active = Math.max(0, this.shown.findIndex((o) => o.value === this.hidden.value));
+    this.render();
+    this.list.hidden = false;
+    this.input.setAttribute("aria-expanded", "true");
+  }
+
+  close() {
+    this.list.hidden = true;
+    this.input.setAttribute("aria-expanded", "false");
+    this.input.removeAttribute("aria-activedescendant");
+  }
+
+  render() {
+    if (!this.shown.length) {
+      this.list.replaceChildren(el("li", "No matches", "none"));
+      this.input.removeAttribute("aria-activedescendant");
+      return;
+    }
+    this.list.replaceChildren(
+      ...this.shown.map((o, i) => {
+        const li = el("li");
+        li.id = `l-${this.field}-${i}`;
+        li.setAttribute("role", "option");
+        li.dataset.index = String(i);
+        li.setAttribute("aria-selected", String(i === this.active));
+        li.append(el("span", o.label));
+        if (o.detail) li.append(el("span", o.detail, "detail"));
+        return li;
+      }),
+    );
+    const active = this.list.children[this.active];
+    if (active) {
+      this.input.setAttribute("aria-activedescendant", active.id);
+      active.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  /** @param {KeyboardEvent} e */
+  key(e) {
+    const isOpen = !this.list.hidden;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      if (!isOpen) return this.open("");
+      const step = e.key === "ArrowDown" ? 1 : -1;
+      this.active = Math.min(Math.max(this.active + step, 0), this.shown.length - 1);
+      this.render();
+    } else if (e.key === "Enter" && isOpen) {
+      e.preventDefault();
+      if (this.shown[this.active]) this.choose(this.shown[this.active]);
+    } else if (e.key === "Escape" && isOpen) {
+      // Close the list without closing the dialog around it.
+      e.preventDefault();
+      e.stopPropagation();
+      this.commit();
+    }
+  }
+
+  /** @param {ComboOption | undefined} option */
+  choose(option) {
+    if (!option) return;
+    const changed = option.value !== this.hidden.value;
+    this.value = option.value;
+    this.close();
+    if (changed) this.onChange?.(option.value);
+  }
+
+  /** Leave the field showing a valid choice: an exact typed match is taken, anything else reverts. */
+  commit() {
+    this.close();
+    if (!this.strict) return;
+    const typed = this.input.value.trim().toLowerCase();
+    const exact = this.options.find((o) => o.label.toLowerCase() === typed || o.value.toLowerCase() === typed);
+    if (exact && exact.value !== this.hidden.value) this.choose(exact);
+    else this.value = this.hidden.value;
+  }
+}
+
+/** Options with `current` kept selectable, marked as no longer listed. @param {ComboOption[]} options @param {string} current */
+function keepCurrent(options, current) {
+  return current && !options.some((o) => o.value === current) ? [{ value: current, label: current, detail: "not found" }, ...options] : options;
+}
+
+const workflowPicker = new Combobox("workflow");
+const refPicker = new Combobox("ref");
+let repositoryLoad = 0;
+
+/** Fill the workflow and ref pickers for the selected repository, keeping the given values. @param {string} workflow @param {string} ref */
+async function loadRepositoryOptions(workflow, ref) {
+  const load = ++repositoryLoad;
+  const query = `?repository=${encodeURIComponent(/** @type {HTMLSelectElement} */ ($("f-repository")).value)}`;
+  for (const f of ["workflow", "ref"]) $(`e-${f}`).textContent = $(`h-${f}`).textContent = "";
+  workflowPicker.setLoading("Loading workflows…");
+  refPicker.setLoading("Loading branches and tags…");
+  const [workflows, refs] = await Promise.allSettled([api("GET", `/api/workflows${query}`), api("GET", `/api/refs${query}`)]);
+  if (load !== repositoryLoad) return; // The repository changed while loading.
+
+  if (workflows.status === "fulfilled") {
+    const { workflows: list, filtered } = workflows.value;
+    // A stored schedule may name its workflow by file or by ID; keep whichever it uses.
+    const stored = list.find((/** @type {any} */ w) => w.file === workflow || String(w.id) === workflow);
+    const options = list.map((/** @type {any} */ w) => ({ value: w === stored ? workflow : w.value, label: `${w.name} (${w.file})` }));
+    workflowPicker.setOptions(keepCurrent(options, workflow), true);
+    workflowPicker.value = workflow;
+    if (!filtered) $("h-workflow").textContent = "Includes workflows without a workflow_dispatch trigger. Grant the GitHub App Contents: read to list only those it can run.";
+    if (!list.length) $("e-workflow").textContent = filtered ? "No workflows with a workflow_dispatch trigger" : "No active workflows";
+  } else {
+    workflowPicker.setOptions(keepCurrent([], workflow), false);
+    workflowPicker.value = workflow;
+    $("e-workflow").textContent = workflows.reason.message;
+  }
+
+  if (refs.status === "fulfilled") {
+    const { defaultBranch, branches, tags, available, truncated } = refs.value;
+    const options = [
+      ...branches.map((/** @type {string} */ b) => ({ value: b, label: b, detail: b === defaultBranch ? "default branch" : "" })),
+      ...tags.map((/** @type {string} */ t) => ({ value: t, label: t, detail: "tag" })),
+    ];
+    const selected = ref || defaultBranch;
+    // A truncated or unavailable list cannot be the whole truth, so typed refs stay allowed.
+    refPicker.setOptions(available && !truncated ? keepCurrent(options, selected) : options, available && !truncated);
+    refPicker.value = selected;
+    if (!available) $("h-ref").textContent = "Grant the GitHub App Contents: read to choose from branches and tags.";
+    else if (truncated) $("h-ref").textContent = "Showing the first 1,000 branches and tags; others can be typed.";
+  } else {
+    refPicker.setOptions([], false);
+    refPicker.value = ref;
+    $("e-ref").textContent = refs.reason.message;
+  }
+}
+
 /** @param {{label: string, tone: string}} badge */
 const badge = (badge) => el("span", badge.label, `badge tone-${badge.tone}`);
 
@@ -206,10 +407,13 @@ function openEditor(s) {
     }
   }
   /** @type {HTMLDialogElement} */ ($("editor")).showModal();
+  void loadRepositoryOptions(s?.workflow ?? "", s?.ref ?? "");
 }
 
 async function save(/** @type {SubmitEvent} */ event) {
   event.preventDefault();
+  workflowPicker.commit();
+  refPicker.commit();
   const form = /** @type {HTMLFormElement} */ (event.target);
   const data = Object.fromEntries(new FormData(form));
   for (const f of FIELDS) $(`e-${f}`).textContent = "";
@@ -239,6 +443,7 @@ async function init() {
   if (meta.repositoriesError) notify(meta.repositoriesError, true);
   /** @type {HTMLSelectElement} */ ($("f-repository")).replaceChildren(...meta.repositories.map((/** @type {string} */ r) => new Option(r, r)));
   $("timezones").replaceChildren(...meta.timeZones.map((/** @type {string} */ z) => new Option(z)));
+  $("f-repository").addEventListener("change", () => void loadRepositoryOptions("", ""));
   $("new-schedule").addEventListener("click", () => openEditor());
   $("cancel-edit").addEventListener("click", () => /** @type {HTMLDialogElement} */ ($("editor")).close());
   $("schedule-form").addEventListener("submit", (e) => void save(/** @type {SubmitEvent} */ (e)));

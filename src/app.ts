@@ -7,7 +7,7 @@ import { CALLBACK_PATH, Oidc } from "./oidc";
 import { occurrenceViews, scheduleView } from "./projection";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
 import { Store } from "./store";
-import { validateSchedule } from "./validation";
+import { validateSchedule, workflowReference } from "./validation";
 
 const PUBLIC_DIR = join(import.meta.dir, "..", "public");
 const STATIC: Record<string, string> = {
@@ -137,6 +137,27 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         catchUpMinutes: CATCH_UP_MS / 60_000,
         session: sessionView(auth.identity(req) ?? { method: "token" }),
       });
+    }
+
+    if ((resource === "workflows" || resource === "refs") && parts.length === 1 && method === "GET") {
+      const repository = url.searchParams.get("repository")?.trim() ?? "";
+      let installed: string | null;
+      try {
+        installed = repository ? await github.canonicalRepository(repository) : null;
+      } catch (err) {
+        log.warn(REPOSITORIES_UNAVAILABLE, { error: err });
+        throw new HttpError(503, { error: REPOSITORIES_UNAVAILABLE });
+      }
+      if (!installed) throw new HttpError(404, { error: `GitHub App is not installed on ${repository || "that repository"}` });
+      try {
+        if (resource === "refs") return json(await github.listRefs(installed));
+        const { workflows, filtered } = await github.listWorkflows(installed);
+        return json({ workflows: workflows.map((w) => ({ ...w, value: workflowReference(w.file, w.id) })), filtered });
+      } catch (err) {
+        const what = resource === "workflows" ? "workflows" : "branches and tags";
+        log.warn(`Listing ${what} failed`, { repository: installed, error: err });
+        throw new HttpError(502, { error: `Could not load ${what} from GitHub: ${(err as Error).message}` });
+      }
     }
 
     if (resource === "schedules" && parts.length === 1) {

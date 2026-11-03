@@ -6,9 +6,20 @@ export const API_VERSION = "2026-03-10";
 const TOKEN_REFRESH_MARGIN_MS = 5 * 60_000;
 const DEFAULT_RETRY_MS = 60_000;
 const INSTALLED_TTL_MS = 60_000;
+/** Branch and tag lists stop after this many pages of 100. */
+const REF_PAGE_LIMIT = 10;
+
+type Permissions = Record<string, "read" | "write">;
+const DISPATCH: Permissions = { actions: "write" };
+/** Reads workflow files, branches and tags. Optional: without it those lists fall back. */
+const CONTENTS: Permissions = { contents: "read" };
 
 /** A repository the App is installed on, as GitHub spells it, and its installation. */
 type Installed = { fullName: string; installation: number };
+
+export type Workflow = { id: number; name: string; file: string; dispatchable: boolean | null };
+export type WorkflowList = { workflows: Workflow[]; filtered: boolean };
+export type RefList = { defaultBranch: string; branches: string[]; tags: string[]; available: boolean; truncated: boolean };
 
 export type WorkflowRun = {
   id: number;
@@ -66,6 +77,8 @@ function nextPage(link: string | null, apiUrl: string): string | null {
 export class GitHubClient {
   private key: KeyObject;
   private tokens = new Map<string, Token>();
+  /** Whether a workflow file has a workflow_dispatch trigger, by blob SHA. Content-addressed, so never stale. */
+  private dispatchableBlobs = new Map<string, boolean>();
   private installed?: { repositories: Map<string, Installed>; loadedAt: number };
   private loading?: Promise<Map<string, Installed>>;
   /** While GitHub reports a rate limit, calls are refused locally until this instant. */
@@ -89,7 +102,7 @@ export class GitHubClient {
   private async request(method: string, path: string, auth: string, body?: unknown): Promise<Response> {
     // The one place every GitHub call passes: nothing is sent during a rate-limit backoff.
     this.checkBlocked();
-    return fetch(path.startsWith("http") ? path : `${this.opts.apiUrl}${path}`, {
+    const res = await fetch(path.startsWith("http") ? path : `${this.opts.apiUrl}${path}`, {
       method,
       headers: {
         Accept: "application/vnd.github+json",
@@ -102,6 +115,9 @@ export class GitHubClient {
       signal: AbortSignal.timeout(this.opts.timeoutMs),
       redirect: "manual",
     });
+    // Installation tokens rejected before expiry were revoked together (key rotation, reinstall): mint fresh ones next time.
+    if (res.status === 401) this.tokens.clear();
+    return res;
   }
 
   /** Rate-limit instant for a response, or null when it is not a rate limit. Also blocks further calls. */
@@ -150,37 +166,43 @@ export class GitHubClient {
     return token;
   }
 
-  private async installationToken(target: Installed): Promise<string> {
-    const cached = this.tokens.get(target.fullName);
+  private tokenKey(fullName: string, permissions: Permissions): string {
+    return `${fullName} ${JSON.stringify(permissions)}`;
+  }
+
+  /** A token for one repository with exactly `permissions`, cached per repository and permission set. */
+  private async installationToken(target: Installed, permissions: Permissions = DISPATCH): Promise<string> {
+    const key = this.tokenKey(target.fullName, permissions);
+    const cached = this.tokens.get(key);
     if (cached && cached.expiresAt - TOKEN_REFRESH_MARGIN_MS > this.opts.now()) return cached.value;
-    const body = await this.accessToken(target.installation, {
-      repositories: [target.fullName.split("/")[1]],
-      permissions: { actions: "write" },
-    });
-    this.tokens.set(target.fullName, { value: body.token, expiresAt: Date.parse(body.expires_at) });
+    const body = await this.accessToken(target.installation, { repositories: [target.fullName.split("/")[1]], permissions });
+    this.tokens.set(key, { value: body.token, expiresAt: Date.parse(body.expires_at) });
     return body.token;
   }
 
-  private async paginate<T>(path: string, auth: string, pick: (body: unknown) => T[]): Promise<T[]> {
+  /** Follows Link pagination, stopping after `maxPages`; `truncated` reports a stop with pages left. */
+  private async paginate<T>(path: string, auth: string, pick: (body: unknown) => T[], what: string, maxPages = Infinity) {
     const items: T[] = [];
-    for (let url: string | null = path; url; ) {
+    let url: string | null = path;
+    for (let pages = 0; url && pages < maxPages; pages++) {
       const res = await this.request("GET", url, auth);
-      if (!res.ok) throw await this.fail(res, "Listing installed repositories failed");
+      if (!res.ok) throw await this.fail(res, what);
       items.push(...pick(await res.json()));
       url = nextPage(res.headers.get("link"), this.opts.apiUrl);
     }
-    return items;
+    return { items, truncated: url !== null };
   }
 
   /** Every repository of every installation, keyed by lower-case full name. */
   private async loadInstalled(): Promise<Map<string, Installed>> {
     const repositories = new Map<string, Installed>();
-    const installations = await this.paginate("/app/installations?per_page=100", this.appJwt(), (b) => b as { id: number; suspended_at?: string | null }[]);
+    const what = "Listing installed repositories failed";
+    const { items: installations } = await this.paginate("/app/installations?per_page=100", this.appJwt(), (b) => b as { id: number; suspended_at?: string | null }[], what);
     // A suspended installation refuses tokens; its repositories are not schedulable until it is unsuspended.
     for (const { id } of installations.filter((i) => !i.suspended_at)) {
       // Listing needs only metadata: this token cannot touch Actions.
       const { token } = await this.accessToken(id, { permissions: { metadata: "read" } });
-      const repos = await this.paginate("/installation/repositories?per_page=100", token, (b) => (b as { repositories: { full_name: string }[] }).repositories);
+      const { items: repos } = await this.paginate("/installation/repositories?per_page=100", token, (b) => (b as { repositories: { full_name: string }[] }).repositories, what);
       for (const r of repos) repositories.set(r.full_name.toLowerCase(), { fullName: r.full_name, installation: id });
     }
     return repositories;
@@ -273,8 +295,7 @@ export class GitHubClient {
       return { state: "rate_limited", httpStatus: res.status, error: `Rate limited by GitHub: ${message}`, retryAt };
     }
     if (res.status === 401) {
-      // Rejected before processing: drop the cached token and try again with a fresh one.
-      this.tokens.delete(repository);
+      // Rejected before processing; request() dropped the cached token, so the retry mints a fresh one.
       return { state: "not_sent", httpStatus: 401, error: `GitHub rejected the token: ${message}`, retryAt: this.opts.now() + DEFAULT_RETRY_MS };
     }
     if (res.status >= 400 && res.status < 500) {
@@ -283,15 +304,97 @@ export class GitHubClient {
     return { state: "unknown", httpStatus: res.status, error: `GitHub returned HTTP ${res.status}; it may have created a run` };
   }
 
-  private async get<T>(repository: string, path: string, what: string): Promise<T> {
+  private async installedOrThrow(repository: string): Promise<Installed> {
     const target = await this.resolve(repository);
     if (!target) throw new GitHubError(`GitHub App is not installed on ${repository}`, null);
-    const token = await this.installationToken(target);
-    const [owner, repo] = target.fullName.split("/") as [string, string];
-    const res = await this.request("GET", `/repos/${encodePath(owner, repo)}${path}`, token);
-    if (res.status === 401) this.tokens.delete(target.fullName); // Revoked: mint a fresh token on the next call.
+    return target;
+  }
+
+  private async get<T>(repository: string | Installed, path: string, what: string, permissions = DISPATCH): Promise<T> {
+    const target = typeof repository === "string" ? await this.installedOrThrow(repository) : repository;
+    const token = await this.installationToken(target, permissions);
+    const res = await this.request("GET", `${repoPath(target)}${path}`, token);
     if (!res.ok) throw await this.fail(res, what);
     return (await res.json()) as T;
+  }
+
+  /**
+   * Runs a read that needs Contents: read. Null when the installation was not granted it:
+   * GitHub refuses the token (422) or the read (403 that is not a rate limit).
+   */
+  private async withContents<T>(read: () => Promise<T>): Promise<T | null> {
+    try {
+      return await read();
+    } catch (err) {
+      if (err instanceof GitHubError && err.retryAt === undefined && (err.status === 422 || err.status === 403)) return null;
+      throw err;
+    }
+  }
+
+  /** Active workflows; with Contents: read, only those with a workflow_dispatch trigger. */
+  async listWorkflows(repository: string): Promise<WorkflowList> {
+    const target = await this.installedOrThrow(repository);
+    const token = await this.installationToken(target);
+    const { items } = await this.paginate(
+      `${repoPath(target)}/actions/workflows?per_page=100`,
+      token,
+      (b) => (b as { workflows: { id: number; name: string; path: string; state: string }[] }).workflows,
+      "Listing workflows failed",
+    );
+    const active = items.filter((w) => w.state === "active");
+    const verdicts = await this.withContents(() => this.dispatchableFiles(target, active.map((w) => w.path)));
+    const workflows = active.map((w) => ({
+      id: w.id,
+      name: w.name,
+      file: w.path.split("/").pop()!,
+      dispatchable: verdicts ? (verdicts.get(w.path) ?? false) : null,
+    }));
+    return verdicts ? { workflows: workflows.filter((w) => w.dispatchable), filtered: true } : { workflows, filtered: false };
+  }
+
+  /** Dispatchability of the given workflow paths. A path missing from .github/workflows (a dynamic workflow) is not dispatchable. */
+  private async dispatchableFiles(target: Installed, paths: string[]): Promise<Map<string, boolean>> {
+    let files: { path: string; sha: string; type: string }[];
+    try {
+      files = await this.get(target, "/contents/.github/workflows", "Listing workflow files failed", CONTENTS);
+    } catch (err) {
+      if (err instanceof GitHubError && err.status === 404) return new Map(); // No workflow directory.
+      throw err;
+    }
+    const wanted = files.filter((f) => f.type === "file" && paths.includes(f.path));
+    const verdicts = await Promise.all(
+      wanted.map(async (f) => {
+        let verdict = this.dispatchableBlobs.get(f.sha);
+        if (verdict === undefined) {
+          const blob = await this.get<{ content: string }>(target, `/git/blobs/${f.sha}`, "Reading workflow file failed", CONTENTS);
+          verdict = hasDispatchTrigger(Buffer.from(blob.content, "base64").toString("utf8"));
+          this.dispatchableBlobs.set(f.sha, verdict);
+        }
+        return [f.path, verdict] as const;
+      }),
+    );
+    return new Map(verdicts);
+  }
+
+  /** The default branch first, then the other branches, then tags. Without Contents: read, only the default branch. */
+  async listRefs(repository: string): Promise<RefList> {
+    const target = await this.installedOrThrow(repository);
+    const { default_branch: defaultBranch } = await this.get<{ default_branch: string }>(target, "", "Reading repository failed");
+    const names = (b: unknown) => (b as { name: string }[]).map((r) => r.name);
+    const listed = await this.withContents(async () => {
+      const token = await this.installationToken(target, CONTENTS);
+      const list = (kind: string) => this.paginate(`${repoPath(target)}/${kind}?per_page=100`, token, names, `Listing ${kind} failed`, REF_PAGE_LIMIT);
+      return Promise.all([list("branches"), list("tags")]);
+    });
+    if (!listed) return { defaultBranch, branches: [defaultBranch], tags: [], available: false, truncated: false };
+    const [branches, tags] = listed;
+    return {
+      defaultBranch,
+      branches: [defaultBranch, ...branches.items.filter((b) => b !== defaultBranch)],
+      tags: tags.items,
+      available: true,
+      truncated: branches.truncated || tags.truncated,
+    };
   }
 
   /** workflow_dispatch runs of `workflow` created at or after `since`. */
@@ -312,6 +415,23 @@ export class GitHubClient {
   async getRun(repository: string, runId: number): Promise<WorkflowRun> {
     return toRun(await this.get<RawRun>(repository, `/actions/runs/${runId}`, "Reading workflow run failed"));
   }
+}
+
+function repoPath(target: Installed): string {
+  return `/repos/${encodePath(...(target.fullName.split("/") as [string, string]))}`;
+}
+
+/** Whether a workflow file's `on:` includes workflow_dispatch (string, list or map form). Unparseable files are not dispatchable. */
+function hasDispatchTrigger(yaml: string): boolean {
+  let on: unknown;
+  try {
+    on = (Bun.YAML.parse(yaml) as { on?: unknown } | null)?.on;
+  } catch {
+    return false;
+  }
+  if (typeof on === "string") return on === "workflow_dispatch";
+  if (Array.isArray(on)) return on.includes("workflow_dispatch");
+  return typeof on === "object" && on !== null && "workflow_dispatch" in on;
 }
 
 type RawRun = {
