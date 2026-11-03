@@ -10,7 +10,12 @@ import { Store } from "./store";
 import { validateSchedule } from "./validation";
 
 const PUBLIC_DIR = join(import.meta.dir, "..", "public");
-const STATIC: Record<string, string> = { "/app.js": "text/javascript", "/style.css": "text/css" };
+const STATIC: Record<string, string> = {
+  "/app.js": "text/javascript",
+  "/style.css": "text/css",
+  "/favicon.png": "image/png",
+  "/apple-touch-icon.png": "image/png",
+};
 const SECURITY_HEADERS = {
   "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'",
   "X-Content-Type-Options": "nosniff",
