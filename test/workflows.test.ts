@@ -82,3 +82,24 @@ test("the listing routes require the operator credential, reject uninstalled rep
   expect(failed.body.error).toContain("HTTP 500");
   for (const secret of [OPERATOR_TOKEN, ...h.fake.issuedTokens]) expect(failed.text).not.toContain(secret);
 });
+
+test("a workflow whose file name cannot be scheduled is offered by ID, and any valid git ref name can be saved", async () => {
+  h = harness();
+  h.fake.setWorkflows(REPOS[0], [file("Nightly", "workflow_dispatch"), { ...file("Odd", "workflow_dispatch"), path: ".github/workflows/my workflow.yml" }]);
+  const { workflows } = (await h.call("GET", `/api/workflows?repository=${REPOS[0]}`)).body;
+  const [nightly, odd] = workflows;
+  expect(nightly.value).toBe("nightly.yml");
+  expect(odd.value).toBe(String(odd.id));
+  for (const [workflow, ref] of [[odd.value, "v1.0.0+build"], [nightly.value, "feature/über"]]) {
+    expect((await h.call("POST", "/api/schedules", { name: "Odd", repository: REPOS[0], workflow, ref, cron: "0 3 * * *", timezone: "UTC", inputs: {} })).status).toBe(201);
+  }
+});
+
+test("a revoked token is dropped after a 401 on a paginated read, so the next listing recovers", async () => {
+  h = harness();
+  h.fake.setWorkflows(REPOS[0], [file("Nightly", "workflow_dispatch")]);
+  expect((await h.call("GET", `/api/workflows?repository=${REPOS[0]}`)).status).toBe(200);
+  h.fake.revokeTokens();
+  expect((await h.call("GET", `/api/workflows?repository=${REPOS[0]}`)).status).toBe(502);
+  expect((await h.call("GET", `/api/workflows?repository=${REPOS[0]}`)).status).toBe(200);
+});

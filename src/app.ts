@@ -7,7 +7,7 @@ import { CALLBACK_PATH, Oidc } from "./oidc";
 import { occurrenceViews, scheduleView } from "./projection";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
 import { Store } from "./store";
-import { validateSchedule } from "./validation";
+import { validateSchedule, workflowReference } from "./validation";
 
 const PUBLIC_DIR = join(import.meta.dir, "..", "public");
 const STATIC: Record<string, string> = {
@@ -150,7 +150,9 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       }
       if (!installed) throw new HttpError(404, { error: `GitHub App is not installed on ${repository || "that repository"}` });
       try {
-        return json(resource === "workflows" ? await github.listWorkflows(installed) : await github.listRefs(installed));
+        if (resource === "refs") return json(await github.listRefs(installed));
+        const { workflows, filtered } = await github.listWorkflows(installed);
+        return json({ workflows: workflows.map((w) => ({ ...w, value: workflowReference(w.file, w.id) })), filtered });
       } catch (err) {
         const what = resource === "workflows" ? "workflows" : "branches and tags";
         log.warn(`Listing ${what} failed`, { repository: installed, error: err });

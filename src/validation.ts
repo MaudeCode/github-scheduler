@@ -5,7 +5,13 @@ export type FieldErrors = Partial<Record<keyof ScheduleFields, string>>;
 export type Validation = { ok: true; value: ScheduleFields } | { ok: false; errors: FieldErrors };
 
 const WORKFLOW = /^(\d+|[A-Za-z0-9._-]+\.ya?ml)$/;
-const REF = /^(?!\/|-)(?!.*(\.\.|\/\/|@\{|\.lock$|\/$|\.$))[A-Za-z0-9._\/-]{1,255}$/;
+/** Git's ref-name rules (git check-ref-format), minus a leading "-" or "/". Non-ASCII names are allowed. */
+const REF = /^(?![\/-])(?!.*(?:\.\.|\/\/|@\{|\.lock$|\/$|\.$|(?:^|\/)\.))[^\x00-\x20\x7f~^:?*[\\]{1,255}$/;
+
+/** The value a schedule should store for a workflow: its file name when that validates, otherwise its numeric ID. */
+export function workflowReference(file: string, id: number): string {
+  return WORKFLOW.test(file) ? file : String(id);
+}
 const INPUT_KEY = /^[A-Za-z_][A-Za-z0-9_-]{0,99}$/;
 const MAX_INPUTS = 25; // GitHub's documented limit for workflow_dispatch inputs.
 

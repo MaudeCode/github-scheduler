@@ -218,10 +218,11 @@ async function loadRepositoryOptions(workflow, ref) {
 
   if (workflows.status === "fulfilled") {
     const { workflows: list, filtered } = workflows.value;
-    // A schedule may name the workflow by ID; select it by file.
-    const selected = list.find((/** @type {any} */ w) => w.file === workflow || String(w.id) === workflow)?.file ?? workflow;
-    workflowPicker.setOptions(keepCurrent(list.map((/** @type {any} */ w) => ({ value: w.file, label: `${w.name} (${w.file})` })), selected), true);
-    workflowPicker.value = selected;
+    // A stored schedule may name its workflow by file or by ID; keep whichever it uses.
+    const stored = list.find((/** @type {any} */ w) => w.file === workflow || String(w.id) === workflow);
+    const options = list.map((/** @type {any} */ w) => ({ value: w === stored ? workflow : w.value, label: `${w.name} (${w.file})` }));
+    workflowPicker.setOptions(keepCurrent(options, workflow), true);
+    workflowPicker.value = workflow;
     if (!filtered) $("h-workflow").textContent = "Includes workflows without a workflow_dispatch trigger. Grant the GitHub App Contents: read to list only those it can run.";
     if (!list.length) $("e-workflow").textContent = filtered ? "No workflows with a workflow_dispatch trigger" : "No active workflows";
   } else {

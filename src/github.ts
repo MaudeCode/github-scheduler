@@ -102,7 +102,7 @@ export class GitHubClient {
   private async request(method: string, path: string, auth: string, body?: unknown): Promise<Response> {
     // The one place every GitHub call passes: nothing is sent during a rate-limit backoff.
     this.checkBlocked();
-    return fetch(path.startsWith("http") ? path : `${this.opts.apiUrl}${path}`, {
+    const res = await fetch(path.startsWith("http") ? path : `${this.opts.apiUrl}${path}`, {
       method,
       headers: {
         Accept: "application/vnd.github+json",
@@ -115,6 +115,9 @@ export class GitHubClient {
       signal: AbortSignal.timeout(this.opts.timeoutMs),
       redirect: "manual",
     });
+    // Installation tokens rejected before expiry were revoked together (key rotation, reinstall): mint fresh ones next time.
+    if (res.status === 401) this.tokens.clear();
+    return res;
   }
 
   /** Rate-limit instant for a response, or null when it is not a rate limit. Also blocks further calls. */
@@ -292,8 +295,7 @@ export class GitHubClient {
       return { state: "rate_limited", httpStatus: res.status, error: `Rate limited by GitHub: ${message}`, retryAt };
     }
     if (res.status === 401) {
-      // Rejected before processing: drop the cached token and try again with a fresh one.
-      this.tokens.delete(this.tokenKey(repository, DISPATCH));
+      // Rejected before processing; request() dropped the cached token, so the retry mints a fresh one.
       return { state: "not_sent", httpStatus: 401, error: `GitHub rejected the token: ${message}`, retryAt: this.opts.now() + DEFAULT_RETRY_MS };
     }
     if (res.status >= 400 && res.status < 500) {
@@ -312,7 +314,6 @@ export class GitHubClient {
     const target = typeof repository === "string" ? await this.installedOrThrow(repository) : repository;
     const token = await this.installationToken(target, permissions);
     const res = await this.request("GET", `${repoPath(target)}${path}`, token);
-    if (res.status === 401) this.tokens.delete(this.tokenKey(target.fullName, permissions)); // Revoked: mint a fresh token on the next call.
     if (!res.ok) throw await this.fail(res, what);
     return (await res.json()) as T;
   }
