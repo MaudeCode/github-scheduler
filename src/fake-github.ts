@@ -63,8 +63,12 @@ export class FakeGitHub {
   private nextWorkflowId = 7_000_001;
   /** Whether the installation was granted Contents: read; without it GitHub refuses contents tokens. */
   contentsGranted = true;
+  /** Every request received, as "METHOD /path", in order. */
+  readonly requests: string[] = [];
   /** Blob SHAs read through /git/blobs, in order. */
-  readonly blobRequests: string[] = [];
+  get blobRequests(): string[] {
+    return this.requests.flatMap((r) => r.match(/\/git\/blobs\/([0-9a-f]+)$/)?.slice(1) ?? []);
+  }
   readonly faults: { dispatch: Fault[]; token: Fault[] } = { dispatch: [], token: [] };
   tokenTtlMs = 60 * 60_000;
 
@@ -204,6 +208,7 @@ export class FakeGitHub {
   private async handle(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const path = url.pathname;
+    this.requests.push(`${req.method} ${path}`);
     let m: RegExpMatchArray | null;
 
     if (path === "/app/installations" && req.method === "GET") {
@@ -276,7 +281,6 @@ export class FakeGitHub {
 
     if ((m = rest.match(/^git\/blobs\/([0-9a-f]+)$/)) && req.method === "GET") {
       if (token.permissions.contents !== "read") return denied();
-      this.blobRequests.push(m[1]!);
       const file = workflows.find((w) => w.content !== undefined && blobSha(w.content) === m![1]);
       if (!file) return Response.json({ message: "Not Found" }, { status: 404 });
       return Response.json({ sha: m[1], encoding: "base64", content: Buffer.from(file.content!).toString("base64") });

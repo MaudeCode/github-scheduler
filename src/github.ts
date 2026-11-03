@@ -6,6 +6,8 @@ export const API_VERSION = "2026-03-10";
 const TOKEN_REFRESH_MARGIN_MS = 5 * 60_000;
 const DEFAULT_RETRY_MS = 60_000;
 const INSTALLED_TTL_MS = 60_000;
+/** How long a repository's workflow and ref lists are reused before GitHub is asked again. */
+const LISTING_TTL_MS = 60_000;
 /** Branch and tag lists stop after this many pages of 100. */
 const REF_PAGE_LIMIT = 10;
 
@@ -81,6 +83,8 @@ export class GitHubClient {
   private dispatchableBlobs = new Map<string, boolean>();
   private installed?: { repositories: Map<string, Installed>; loadedAt: number };
   private loading?: Promise<Map<string, Installed>>;
+  /** Workflow and ref lists per repository, shared by concurrent callers. Failed loads are dropped. */
+  private listings = new Map<string, { value: Promise<unknown>; loadedAt: number }>();
   /** While GitHub reports a rate limit, calls are refused locally until this instant. */
   private blockedUntil = 0;
 
@@ -331,8 +335,23 @@ export class GitHubClient {
     }
   }
 
+  // ponytail: plain TTL; conditional requests (ETag, 304s are free) if listings ever need to be fresher.
+  private listing<T>(kind: string, repository: string, load: () => Promise<T>): Promise<T> {
+    const key = `${kind}:${repository.toLowerCase()}`;
+    const hit = this.listings.get(key);
+    if (hit && this.opts.now() - hit.loadedAt < LISTING_TTL_MS) return hit.value as Promise<T>;
+    const value = load();
+    this.listings.set(key, { value, loadedAt: this.opts.now() });
+    value.catch(() => this.listings.get(key)?.value === value && this.listings.delete(key));
+    return value;
+  }
+
   /** Active workflows; with Contents: read, only those with a workflow_dispatch trigger. */
-  async listWorkflows(repository: string): Promise<WorkflowList> {
+  listWorkflows(repository: string): Promise<WorkflowList> {
+    return this.listing("workflows", repository, () => this.loadWorkflows(repository));
+  }
+
+  private async loadWorkflows(repository: string): Promise<WorkflowList> {
     const target = await this.installedOrThrow(repository);
     const token = await this.installationToken(target);
     const { items } = await this.paginate(
@@ -377,7 +396,11 @@ export class GitHubClient {
   }
 
   /** The default branch first, then the other branches, then tags. Without Contents: read, only the default branch. */
-  async listRefs(repository: string): Promise<RefList> {
+  listRefs(repository: string): Promise<RefList> {
+    return this.listing("refs", repository, () => this.loadRefs(repository));
+  }
+
+  private async loadRefs(repository: string): Promise<RefList> {
     const target = await this.installedOrThrow(repository);
     const { default_branch: defaultBranch } = await this.get<{ default_branch: string }>(target, "", "Reading repository failed");
     const names = (b: unknown) => (b as { name: string }[]).map((r) => r.name);

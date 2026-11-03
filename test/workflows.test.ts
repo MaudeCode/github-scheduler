@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import type { FakeWorkflow } from "../src/fake-github";
-import { OPERATOR_TOKEN, REPOS, harness, type Harness } from "./harness";
+import { MINUTE, OPERATOR_TOKEN, REPOS, harness, type Harness } from "./harness";
 
 let h: Harness;
 afterEach(() => h?.cleanup());
@@ -16,7 +16,7 @@ const WORKFLOWS: FakeWorkflow[] = [
 ];
 const listed = (body: { workflows: { name: string }[] }) => body.workflows.map((w) => w.name);
 
-test("only active workflows with a workflow_dispatch trigger are listed, and unchanged files are read once", async () => {
+test("only active workflows with a workflow_dispatch trigger are listed, lists are reused for a minute, and unchanged files are read once", async () => {
   h = harness();
   h.fake.setWorkflows(REPOS[0], WORKFLOWS);
 
@@ -28,11 +28,14 @@ test("only active workflows with a workflow_dispatch trigger are listed, and unc
   // Only the four active files in .github/workflows are read; the disabled one is skipped.
   expect(h.fake.blobRequests).toHaveLength(4);
 
-  const second = await h.call("GET", `/api/workflows?repository=${REPOS[0]}`);
-  expect(listed(second.body)).toEqual(["Map", "List", "Scalar"]);
-  expect(h.fake.blobRequests).toHaveLength(4);
+  // Within a minute the list is served without asking GitHub, for workflows and refs alike.
+  expect((await h.call("GET", `/api/refs?repository=${REPOS[0]}`)).status).toBe(200);
+  const requests = h.fake.requests.length;
+  for (const route of ["workflows", "refs"]) expect((await h.call("GET", `/api/${route}?repository=${REPOS[0].toUpperCase()}`)).status).toBe(200);
+  expect(h.fake.requests).toHaveLength(requests);
 
-  // An edited file has a new blob SHA and is read again; the others are not.
+  // After that it is listed again; an edited file has a new blob SHA and is read again, the others are not.
+  h.clock.advance(MINUTE);
   h.fake.setWorkflows(REPOS[0], [file("Push", "[push, workflow_dispatch]"), ...WORKFLOWS.filter((w) => w.name !== "Push")]);
   expect(listed((await h.call("GET", `/api/workflows?repository=${REPOS[0]}`)).body)).toContain("Push");
   expect(h.fake.blobRequests).toHaveLength(5);
@@ -63,6 +66,7 @@ test("refs list the default branch first, then branches and tags, and report tru
   const refs = await h.call("GET", `/api/refs?repository=${REPOS[0]}`);
   expect(refs.body).toEqual({ defaultBranch: "main", branches: ["main", "develop", "release"], tags: ["v1.0.0", "v2.0.0"], available: true, truncated: false });
 
+  h.clock.advance(MINUTE);
   h.fake.pageSize = 1;
   h.fake.setRefs(REPOS[0], { defaultBranch: "b0", branches: Array.from({ length: 12 }, (_, i) => `b${i}`), tags: [] });
   const capped = await h.call("GET", `/api/refs?repository=${REPOS[0]}`);
@@ -100,6 +104,7 @@ test("a revoked token is dropped after a 401 on a paginated read, so the next li
   h.fake.setWorkflows(REPOS[0], [file("Nightly", "workflow_dispatch")]);
   expect((await h.call("GET", `/api/workflows?repository=${REPOS[0]}`)).status).toBe(200);
   h.fake.revokeTokens();
+  h.clock.advance(MINUTE);
   expect((await h.call("GET", `/api/workflows?repository=${REPOS[0]}`)).status).toBe(502);
   expect((await h.call("GET", `/api/workflows?repository=${REPOS[0]}`)).status).toBe(200);
 });
