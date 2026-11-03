@@ -169,6 +169,11 @@ export class Store {
     return this.db.transaction(fn).immediate();
   }
 
+  /** Rows written through this connection since it opened; it grows whenever anything changes. */
+  changes(): number {
+    return (this.db.query("SELECT total_changes() AS n").get() as { n: number }).n;
+  }
+
   ping(): boolean {
     return this.db.query("SELECT 1 AS ok").get() !== null;
   }

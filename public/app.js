@@ -421,11 +421,11 @@ function renderSchedules() {
       button("Run now", async () => {
         const { occurrence } = await api("POST", `/api/schedules/${s.id}/trigger`);
         notify(`${s.name}: ${occurrence.summary.label}`, occurrence.summary.tone === "error");
-        await load();
+        await refresh();
       }),
       button(s.enabled ? "Pause" : "Resume", async () => {
         await api("POST", `/api/schedules/${s.id}/${s.enabled ? "pause" : "resume"}`);
-        await load();
+        await refresh();
       }),
       button("Edit", async () => openEditor(s)),
       button(
@@ -434,7 +434,7 @@ function renderSchedules() {
           if (!confirm(`Delete “${s.name}” and its history?`)) return;
           await api("DELETE", `/api/schedules/${s.id}`);
           notify(`Deleted ${s.name}`);
-          await load();
+          await refresh();
         },
         "danger",
       ),
@@ -470,7 +470,7 @@ function renderHistory(occurrences) {
         button("Check GitHub", async () => {
           const { occurrence } = await api("POST", `/api/attempts/${a.id}/reconcile`);
           notify(occurrence.latestAttempt.run ? `Linked run #${occurrence.latestAttempt.run.id}` : "No unique matching run found", !occurrence.latestAttempt.run);
-          await load();
+          await refresh();
         }),
       );
     }
@@ -480,12 +480,12 @@ function renderHistory(occurrences) {
           const value = prompt("GitHub run ID created by this dispatch");
           if (!value) return;
           await api("POST", `/api/attempts/${a.id}/resolve`, { outcome: "dispatched", runId: Number(value) });
-          await load();
+          await refresh();
         }),
         button("Mark not dispatched", async () => {
           if (!confirm("Confirm GitHub has no run for this dispatch. It will not be retried automatically.")) return;
           await api("POST", `/api/attempts/${a.id}/resolve`, { outcome: "not_dispatched" });
-          await load();
+          await refresh();
         }),
       );
     }
@@ -542,7 +542,7 @@ async function save(/** @type {SubmitEvent} */ event) {
     const { schedule } = editingId === null ? await api("POST", "/api/schedules", body) : await api("PUT", `/api/schedules/${editingId}`, body);
     /** @type {HTMLDialogElement} */ ($("editor")).close();
     notify(`Saved ${schedule.name}`);
-    await load();
+    await refresh();
   } catch (err) {
     const fields = /** @type {any} */ (err).data?.fields;
     if (fields) for (const [f, message] of Object.entries(fields)) $(`e-${f}`).textContent = String(message);
@@ -550,40 +550,75 @@ async function save(/** @type {SubmitEvent} */ event) {
   }
 }
 
-async function init() {
-  const meta = await api("GET", "/api/meta");
-  $("signed-in-as").textContent = meta.session.label;
+/** The page arrives with its data embedded, so the first paint already shows schedules and history. */
+function init() {
+  const first = JSON.parse(/** @type {HTMLElement} */ ($("first-view")).textContent ?? "{}");
+  $("signed-in-as").textContent = first.session.label;
   // Release builds link to their release notes; a dev build has none.
-  const release = /^\d+\.\d+\.\d+$/.test(meta.version) ? `https://github.com/MaudeCode/github-scheduler/releases/tag/v${meta.version}` : null;
-  $("version").replaceChildren(release ? Object.assign(document.createElement("a"), { href: release, textContent: `v${meta.version}` }) : `v${meta.version}`);
-  if (meta.repositoriesError) notify(meta.repositoriesError, true);
-  // No repository is preselected, so opening the editor asks GitHub for nothing until one is chosen.
-  const choose = new Option("Choose a repository", "", true, true);
-  choose.disabled = true;
-  /** @type {HTMLSelectElement} */ ($("f-repository")).replaceChildren(choose, ...meta.repositories.map((/** @type {string} */ r) => new Option(r, r)));
-  setTimeZones(meta.timeZones);
+  const release = /^\d+\.\d+\.\d+$/.test(first.version) ? `https://github.com/MaudeCode/github-scheduler/releases/tag/v${first.version}` : null;
+  $("version").replaceChildren(release ? Object.assign(document.createElement("a"), { href: release, textContent: `v${first.version}` }) : `v${first.version}`);
+  schedules = first.schedules;
+  renderSchedules();
+  renderHistory(first.occurrences);
   for (const id of ["f-repeat", "f-weekday", "f-monthday", "f-time", "f-minute"]) $(id).addEventListener("input", syncCron);
   $("f-cron").addEventListener("input", previewCron);
   $("f-repository").addEventListener("change", () => void loadRepositoryOptions("", ""));
   $("new-schedule").addEventListener("click", () => openEditor());
   $("cancel-edit").addEventListener("click", () => /** @type {HTMLDialogElement} */ ($("editor")).close());
   $("schedule-form").addEventListener("submit", (e) => void save(/** @type {SubmitEvent} */ (e)));
-  $("history-filter").addEventListener("change", () => void load().catch((err) => notify(err.message, true)));
-  await load();
-  setInterval(() => void refresh(), 10_000);
+  $("history-filter").addEventListener("change", () => void refresh());
+  listen();
+  void loadEditorOptions().catch((err) => notify(err.message, true));
 }
 
+/** Repositories and time zones for the editor; the repository list comes from GitHub, so it loads after the first paint. */
+async function loadEditorOptions() {
+  const meta = await api("GET", "/api/meta");
+  if (meta.repositoriesError) notify(meta.repositoriesError, true);
+  // After the "Choose a repository" placeholder: nothing is preselected, so GitHub is asked for nothing until one is chosen.
+  $("f-repository").append(...meta.repositories.map((/** @type {string} */ r) => new Option(r, r)));
+  setTimeZones(meta.timeZones);
+}
+
+/** Reload the lists whenever the server reports a change, and after every (re)connect to catch up on missed ones. */
+function listen() {
+  const events = new EventSource("/api/events");
+  events.addEventListener("open", () => void refresh());
+  events.addEventListener("change", () => void refresh());
+  events.addEventListener("error", () => {
+    // The browser retries a dropped stream by itself. It gives up on an error response
+    // (signed out, or the proxy's 503 during a rollout): refresh() shows why, then listen again.
+    if (events.readyState !== EventSource.CLOSED) return;
+    void refresh();
+    setTimeout(listen, 5_000);
+  });
+}
+
+let refreshing = /** @type {Promise<void> | null} */ (null);
+let refreshAgain = false;
 let refreshError = "";
-/** Background refresh. Its error stays shown until a later refresh succeeds, then clears. */
+/** Reload the lists; calls during a reload run once after it. An error stays shown until a later reload succeeds. */
 async function refresh() {
-  try {
-    await load();
-    if (refreshError && $("status").textContent === refreshError) notify("");
-    refreshError = "";
-  } catch (err) {
-    refreshError = /** @type {Error} */ (err).message;
-    notify(refreshError, true);
+  if (refreshing) {
+    refreshAgain = true;
+    return;
+  }
+  refreshing = load().then(
+    () => {
+      if (refreshError && $("status").textContent === refreshError) notify("");
+      refreshError = "";
+    },
+    (err) => {
+      refreshError = err.message;
+      notify(refreshError, true);
+    },
+  );
+  await refreshing;
+  refreshing = null;
+  if (refreshAgain) {
+    refreshAgain = false;
+    void refresh();
   }
 }
 
-init().catch((err) => notify(err.message, true));
+init();
