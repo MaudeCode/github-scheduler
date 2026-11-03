@@ -103,8 +103,8 @@ class Combobox {
     this.input.placeholder = strict ? "Search" : "";
   }
 
-  /** @param {string} text */
-  setLoading(text) {
+  /** Empty and disabled, with `text` as the placeholder. @param {string} text */
+  disable(text) {
     this.close();
     this.options = [];
     this.hidden.value = "";
@@ -209,10 +209,16 @@ let repositoryLoad = 0;
 /** Fill the workflow and ref pickers for the selected repository, keeping the given values. @param {string} workflow @param {string} ref */
 async function loadRepositoryOptions(workflow, ref) {
   const load = ++repositoryLoad;
-  const query = `?repository=${encodeURIComponent(/** @type {HTMLSelectElement} */ ($("f-repository")).value)}`;
+  const repository = /** @type {HTMLSelectElement} */ ($("f-repository")).value;
   for (const f of ["workflow", "ref"]) $(`e-${f}`).textContent = $(`h-${f}`).textContent = "";
-  workflowPicker.setLoading("Loading workflows…");
-  refPicker.setLoading("Loading branches and tags…");
+  if (!repository) {
+    workflowPicker.disable("Choose a repository first");
+    refPicker.disable("Choose a repository first");
+    return;
+  }
+  const query = `?repository=${encodeURIComponent(repository)}`;
+  workflowPicker.disable("Loading workflows…");
+  refPicker.disable("Loading branches and tags…");
   const [workflows, refs] = await Promise.allSettled([api("GET", `/api/workflows${query}`), api("GET", `/api/refs${query}`)]);
   if (load !== repositoryLoad) return; // The repository changed while loading.
 
@@ -538,7 +544,10 @@ async function init() {
   const meta = await api("GET", "/api/meta");
   $("signed-in-as").textContent = meta.session.label;
   if (meta.repositoriesError) notify(meta.repositoriesError, true);
-  /** @type {HTMLSelectElement} */ ($("f-repository")).replaceChildren(...meta.repositories.map((/** @type {string} */ r) => new Option(r, r)));
+  // No repository is preselected, so opening the editor asks GitHub for nothing until one is chosen.
+  const choose = new Option("Choose a repository", "", true, true);
+  choose.disabled = true;
+  /** @type {HTMLSelectElement} */ ($("f-repository")).replaceChildren(choose, ...meta.repositories.map((/** @type {string} */ r) => new Option(r, r)));
   setTimeZones(meta.timeZones);
   for (const id of ["f-repeat", "f-weekday", "f-monthday", "f-time", "f-minute"]) $(id).addEventListener("input", syncCron);
   $("f-cron").addEventListener("input", previewCron);
