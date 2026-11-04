@@ -179,7 +179,7 @@ curl -H "Authorization: Bearer $OPERATOR_TOKEN" -H "Content-Type: application/js
 
 ## API tokens
 
-The operator can issue any number of API tokens, so an agent gets its own credential with only the access it needs. The Tokens page (`/tokens`) creates, edits, regenerates and revokes them; the API below does the same. Use one as `Authorization: Bearer gsch_...`. A token works on `/api` only: it can't open a UI session or load a page, and it can't manage tokens. `/api/tokens` always returns `403` to an API token, since one that could manage tokens could grant itself anything.
+The operator can issue any number of API tokens, so an agent gets its own credential with only the access it needs. The Tokens page (`/tokens`) creates, edits, regenerates and revokes them; the API below does the same. Use one as `Authorization: Bearer gsch_...`. A token works on `/api` and [`/mcp`](#mcp) only: it can't open a UI session or load a page, and it can't manage tokens. `/api/tokens` always returns `403` to an API token, since one that could manage tokens could grant itself anything.
 
 ```sh
 curl -H "Authorization: Bearer $OPERATOR_TOKEN" -H "Content-Type: application/json" \
@@ -220,6 +220,46 @@ Lowering a limit doesn't change existing schedules, which keep running. It appli
 **Retrying a create.** A name is unique among the schedules one token created, so a token can safely repeat `POST /api/schedules`. If it already has a schedule with that name and all the other fields match after validation, the response is that schedule with `200`, and nothing is created or counted against `maxSchedules`. If any field differs, the response is `409` with `{"error", "scheduleId"}` and the schedule stays as it was. Renaming a schedule with `PUT` to a name its creating token already used returns `409` with a `name` field error, for the operator too. A deleted schedule frees its name. Other tokens and the operator can use the same name, and the operator can repeat a name. On upgrade, a token's repeated names get ` (<id>)` appended, until the name is free, on all but the oldest. Those schedules keep running.
 
 **Revoking.** `DELETE /api/tokens/:id` stops the secret at once and frees the name. Schedules don't depend on any token, so narrowing or revoking one leaves its schedules running. They keep showing its name, with `revoked: true` in `createdByToken`, and the operator can still manage them.
+
+## MCP
+
+`POST /mcp` serves the API as typed tools to MCP clients, on protocol `2026-07-28` and on earlier revisions that use the `initialize` handshake. The endpoint keeps no sessions, so clients don't need to reconnect after a restart.
+
+```json
+{
+  "mcpServers": {
+    "github-scheduler": {
+      "type": "http",
+      "url": "https://scheduler.example.com/mcp",
+      "headers": { "Authorization": "Bearer <your API token>" }
+    }
+  }
+}
+```
+
+**Access.** Send an [API token](#api-tokens) or the operator token as a bearer token. No credential, a bad one, or only a session cookie gets `401`. Any request with an `Origin` header gets `403`, because browsers have no reason to reach this endpoint. `GET` and `DELETE` get `405`.
+
+**Tools.** Each tool makes the API call shown with the caller's own token, so its [permissions, repositories and limits](#api-tokens) apply as they do on `/api`, and a change to the token applies from its next call. Every token sees all the tools. A refused call returns `isError: true` with the API's JSON body as text, so the agent sees field errors and the name of any missing permission.
+
+| Tool | API call |
+|---|---|
+| `list_repositories` | `GET /api/meta`, returning `repositories` and `repositoriesError` only |
+| `list_workflows(repository)` | `GET /api/workflows` |
+| `list_refs(repository)` | `GET /api/refs` |
+| `preview_cron(cron, timezone)` | `GET /api/cron-preview` |
+| `list_schedules` | `GET /api/schedules` |
+| `get_schedule(id)` | `GET /api/schedules/:id` |
+| `create_schedule(name, repository, workflow, ref, cron, timezone, inputs?)` | `POST /api/schedules` |
+| `update_schedule(id, name, repository, workflow, ref, cron, timezone, inputs?)` | `PUT /api/schedules/:id` |
+| `pause_schedule(id)` | `POST /api/schedules/:id/pause` |
+| `resume_schedule(id)` | `POST /api/schedules/:id/resume` |
+| `trigger_schedule(id)` | `POST /api/schedules/:id/trigger` |
+| `delete_schedule(id)` | `DELETE /api/schedules/:id` |
+| `list_occurrences(scheduleId?, limit?)` | `GET /api/occurrences` |
+| `reconcile_attempt(id)` | `POST /api/attempts/:id/reconcile` |
+| `resolve_attempt(id, outcome, runId?)` | `POST /api/attempts/:id/resolve` |
+
+`/api/events` and `/api/tokens` have no tools. There are no MCP resources, prompts or subscriptions, and no MCP OAuth.
 
 ## Persistence and backup
 

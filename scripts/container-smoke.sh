@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs IMAGE in fake-GitHub mode with a mounted data directory and checks readiness, the reported
-# version, an authenticated API call, a manual dispatch, and that the database lands on the mount.
+# version, an authenticated API call, a manual dispatch, the MCP endpoint, and that the database
+# lands on the mount.
 set -euo pipefail
 image="$1"
 version="$2"
@@ -26,5 +27,8 @@ api=(curl -fsS -H "Authorization: Bearer $token" -H "Content-Type: application/j
   http://127.0.0.1:18080/api/schedules >/dev/null
 state="$("${api[@]}" -X POST http://127.0.0.1:18080/api/schedules/1/trigger | jq -r .occurrence.latestAttempt.dispatch.state)"
 [[ "$state" == accepted ]] || { echo "Manual dispatch was $state" >&2; exit 1; }
+tools="$("${api[@]}" -H "Accept: application/json, text/event-stream" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+  http://127.0.0.1:18080/mcp | sed -n 's/^data: //p' | jq '.result.tools | length')"
+[[ "$tools" == 15 ]] || { echo "MCP listed $tools tools" >&2; exit 1; }
 test -s "$data/scheduler.sqlite"
 echo "Smoke test passed for $image ($version)"
