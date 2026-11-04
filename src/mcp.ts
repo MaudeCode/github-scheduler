@@ -55,7 +55,7 @@ const TOOLS: Record<string, Tool> = {
   get_schedule: { route: "GET /api/schedules/:id", description: "One schedule and its last 50 occurrences.", ...byId, readOnly: true },
   create_schedule: {
     route: "POST /api/schedules",
-    description: "Create a schedule. Safe to retry: this token's name finds a schedule from an earlier try, and different fields under that name are refused.",
+    description: "Create a schedule. With an API token this is safe to retry: the token's name finds a schedule from an earlier try, and different fields under that name are refused. The operator token creates another schedule on every call, so check list_schedules before retrying with it.",
     properties: SCHEDULE,
     required: SCHEDULE_REQUIRED,
   },
