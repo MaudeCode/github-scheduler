@@ -143,8 +143,27 @@ CREATE INDEX attempts_occurrence ON attempts (occurrence_id);
 CREATE INDEX attempts_state ON attempts (state);
 `;
 
-/** Schema changes in order; user_version counts how many have run. */
-const MIGRATIONS = [
+/** Lets the unique name index apply: a token's oldest schedule keeps a repeated name, and the others append their ID until the name is free. */
+function renameRepeatedTokenNames(db: Database): void {
+  const rows = db.query("SELECT id, name, created_by_token_id AS tokenId FROM schedules WHERE created_by_token_id IS NOT NULL ORDER BY id").all() as { id: number; name: string; tokenId: number }[];
+  const key = (tokenId: number, name: string) => JSON.stringify([tokenId, name]);
+  const taken = new Set(rows.map((r) => key(r.tokenId, r.name)));
+  const kept = new Set<string>();
+  for (const { id, name, tokenId } of rows) {
+    if (!kept.has(key(tokenId, name))) {
+      kept.add(key(tokenId, name));
+      continue;
+    }
+    let free = name;
+    do free = `${free} (${id})`;
+    while (taken.has(key(tokenId, free)));
+    taken.add(key(tokenId, free));
+    db.query("UPDATE schedules SET name = ? WHERE id = ?").run(free, id);
+  }
+}
+
+/** Schema changes in order, as SQL or a function; user_version counts how many have run. */
+const MIGRATIONS: (string | ((db: Database) => void))[] = [
   SCHEMA,
   // UI sessions survive restarts. Only a hash of the cookie value is stored.
   `CREATE TABLE sessions (id_hash TEXT PRIMARY KEY, identity TEXT NOT NULL, expires_at INTEGER NOT NULL);`,
@@ -161,13 +180,10 @@ const MIGRATIONS = [
    );
    CREATE UNIQUE INDEX api_tokens_active_name ON api_tokens (name) WHERE revoked_at IS NULL;
    ALTER TABLE schedules ADD COLUMN created_by_token_id INTEGER REFERENCES api_tokens(id);`,
-  // Per-token limits, and one name per creating token so a retried create can find its schedule.
-  // A token's repeated names from before this are renamed, oldest kept, so the index can apply; the operator's may repeat.
-  `ALTER TABLE api_tokens ADD COLUMN limits TEXT NOT NULL DEFAULT '{}';
-   UPDATE schedules SET name = name || ' (' || id || ')'
-     WHERE created_by_token_id IS NOT NULL
-       AND id NOT IN (SELECT MIN(id) FROM schedules WHERE created_by_token_id IS NOT NULL GROUP BY created_by_token_id, name);
-   CREATE UNIQUE INDEX schedules_token_name ON schedules (created_by_token_id, name) WHERE created_by_token_id IS NOT NULL;`,
+  `ALTER TABLE api_tokens ADD COLUMN limits TEXT NOT NULL DEFAULT '{}';`,
+  renameRepeatedTokenNames,
+  // One name per creating token, so a retried create can find its schedule. The operator's names may repeat.
+  `CREATE UNIQUE INDEX schedules_token_name ON schedules (created_by_token_id, name) WHERE created_by_token_id IS NOT NULL;`,
 ];
 
 const SCHEDULE_SELECT = `SELECT s.id, s.name, s.repository, s.workflow, s.ref, s.inputs, s.cron, s.timezone, s.enabled,
@@ -214,7 +230,7 @@ export class Store {
     this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
     this.locked(() => {
       const { user_version } = this.db.query("PRAGMA user_version").get() as { user_version: number };
-      for (const migration of MIGRATIONS.slice(user_version)) this.db.exec(migration);
+      for (const migration of MIGRATIONS.slice(user_version)) typeof migration === "string" ? this.db.exec(migration) : migration(this.db);
       this.db.exec(`PRAGMA user_version = ${MIGRATIONS.length}`);
     });
   }

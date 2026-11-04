@@ -621,6 +621,7 @@ describe("retrying a create", () => {
     const operators = [await h.createSchedule({ name: "Same" }), await h.createSchedule({ name: "Same" })];
     const first = (await t.send("POST", "/api/schedules", { ...FIELDS, name: "Mine" })).body.schedule;
     const second = (await t.send("POST", "/api/schedules", { ...FIELDS, name: "Other" })).body.schedule;
+    const occupying = (await t.send("POST", "/api/schedules", { ...FIELDS, name: `Mine (${second.id})` })).body.schedule;
     const db = h.app.store.db;
     db.exec("DROP INDEX schedules_token_name; ALTER TABLE api_tokens DROP COLUMN limits;");
     db.query("UPDATE schedules SET name = 'Mine' WHERE id = ?").run(second.id);
@@ -630,7 +631,8 @@ describe("retrying a create", () => {
     const named = async (id: number) => (await h.call("GET", `/api/schedules/${id}`)).body.schedule;
     for (const s of operators) expect((await named(s.id)).name).toBe("Same");
     expect((await named(first.id)).name).toBe("Mine");
-    expect(await named(second.id)).toMatchObject({ name: `Mine (${second.id})`, enabled: true, nextRunAt: second.nextRunAt });
+    expect((await named(occupying.id)).name).toBe(`Mine (${second.id})`);
+    expect(await named(second.id)).toMatchObject({ name: `Mine (${second.id}) (${second.id})`, enabled: true, nextRunAt: second.nextRunAt });
     expect((await h.call("GET", "/api/tokens")).body.tokens[0].limits).toEqual({});
   });
 });
