@@ -39,7 +39,7 @@ function renderHistory(occurrences) {
     actions.className = "row-actions";
     if (a && (a.needsReview || (a.dispatch.state === "accepted" && !a.run))) {
       actions.append(
-        button("Check GitHub", async () => {
+        button("Check GitHub", "refresh-cw", async () => {
           const { occurrence } = await api("POST", `/api/attempts/${a.id}/reconcile`);
           notify(occurrence.latestAttempt.run ? `Linked run #${occurrence.latestAttempt.run.id}` : "No unique matching run found", !occurrence.latestAttempt.run);
           await refresh();
@@ -48,13 +48,13 @@ function renderHistory(occurrences) {
     }
     if (a?.needsReview) {
       actions.append(
-        button("Link run…", async () => {
+        button("Link run…", "link", async () => {
           const value = prompt("GitHub run ID created by this dispatch");
           if (!value) return;
           await api("POST", `/api/attempts/${a.id}/resolve`, { outcome: "dispatched", runId: Number(value) });
           await refresh();
         }),
-        button("Mark not dispatched", async () => {
+        button("Mark not dispatched", "ban", async () => {
           if (!confirm("Confirm GitHub has no run for this dispatch. It will not be retried automatically.")) return;
           await api("POST", `/api/attempts/${a.id}/resolve`, { outcome: "not_dispatched" });
           await refresh();

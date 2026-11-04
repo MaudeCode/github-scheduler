@@ -59,10 +59,13 @@ export const badge = (badge) => el("span", badge.label, `badge tone-${badge.tone
 /** @param {string | null} iso */
 export const when = (iso) => (iso ? new Date(iso).toLocaleString() : "—");
 
-/** @param {string} label @param {() => Promise<void>} action @param {string} [className] */
-export function button(label, action, className) {
-  const b = el("button", label, className);
+/** An icon-only button. @param {string} label its accessible name and tooltip @param {string} icon a symbol in icons.svg @param {() => Promise<void>} action @param {string} [className] */
+export function button(label, icon, action, className = "") {
+  const b = el("button", undefined, `icon ${className}`);
   b.type = "button";
+  b.title = label;
+  b.setAttribute("aria-label", label);
+  b.innerHTML = `<svg aria-hidden="true"><use href="/icons.svg#${icon}"></use></svg>`;
   b.addEventListener("click", async () => {
     b.disabled = true;
     try {

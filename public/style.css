@@ -58,7 +58,12 @@ button {
   font: inherit; font-size: 0.9rem; padding: 5px 12px; border-radius: 6px; cursor: pointer;
   border: 1px solid var(--accent); background: var(--accent); color: #fff;
 }
-td.row-actions button, button.quiet { background: transparent; color: var(--fg); border-color: var(--line); }
+button.icon { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; padding: 0; }
+button.icon svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+@media (pointer: coarse) {
+  button.icon { width: 44px; height: 44px; }
+}
+.row-actions button, button.quiet { background: transparent; color: var(--fg); border-color: var(--line); }
 button.danger { color: var(--error); }
 button:disabled { opacity: 0.6; cursor: progress; }
 button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -103,7 +108,6 @@ dialog::backdrop { background: rgb(0 0 0 / 0.4); }
 .top nav a { padding: 4px 0; text-decoration: none; }
 .top nav a[aria-current="page"] { color: var(--fg); font-weight: 600; }
 .session { display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: 0.9rem; text-align: right; }
-.session button { white-space: nowrap; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 @media (max-width: 700px) {
   main { padding: 0 16px 32px; }
