@@ -76,6 +76,18 @@ export function nextOccurrence(cron: Cron, timeZone: string, after: number): num
   return null;
 }
 
+/** Whether any two adjacent runs among the next 200 are closer than `gap` ms. A cron is a cross product of its fields, so its shortest gap shows up that soon. */
+export function runsCloserThan(cron: Cron, timeZone: string, after: number, gap: number): boolean {
+  let previous: number | undefined;
+  let seen = 0;
+  for (const t of occurrences(cron, timeZone, after, Number.POSITIVE_INFINITY)) {
+    if (previous !== undefined && t - previous < gap) return true;
+    previous = t;
+    if (++seen === 200) break;
+  }
+  return false;
+}
+
 /** "2026-11-03 02:00 America/New_York" */
 export function formatLocal(instant: number, timeZone: string): string {
   const iso = new Date(wallClock(instant, timeZone)).toISOString();

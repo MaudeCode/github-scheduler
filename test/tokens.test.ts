@@ -10,8 +10,8 @@ const FIELDS = { name: "Nightly", repository: REPOS[0], workflow: "nightly.yml",
 
 const bearer = (secret: string) => ({ authorization: `Bearer ${secret}` });
 
-async function issue(permissions: object = {}, repositories: string[] | null = null, name = "agent") {
-  const res = await h.call("POST", "/api/tokens", { name, permissions, repositories });
+async function issue(permissions: object = {}, repositories: string[] | null = null, name = "agent", limits?: object) {
+  const res = await h.call("POST", "/api/tokens", { name, permissions, repositories, limits });
   expect(res.status).toBe(201);
   const secret = res.body.secret as string;
   return { id: res.body.token.id as number, secret, send: (method: string, path: string, body?: unknown) => h.call(method, path, body, bearer(secret)) };
@@ -57,6 +57,7 @@ describe("issuing tokens", () => {
       name: "agent",
       permissions: { ...NO_PERMISSIONS, read: "own" },
       repositories: [REPOS[0]],
+      limits: {},
       createdAt: expect.any(String),
       lastUsedAt: null,
     });
@@ -370,6 +371,15 @@ describe("managing tokens", () => {
     { field: "repositories", patch: { repositories: undefined } },
     { field: "repositories", patch: { repositories: ["example-org/unconfigured"] } },
     { field: "repositories", patch: { repositories: [7] } },
+    { field: "limits", patch: { limits: { maxSchedules: 0 } } },
+    { field: "limits", patch: { limits: { minIntervalMinutes: -5 } } },
+    { field: "limits", patch: { limits: { triggerCooldownMinutes: 1.5 } } },
+    { field: "limits", patch: { limits: { maxSchedules: "2" } } },
+    { field: "limits", patch: { limits: { maxSchedules: null } } },
+    { field: "limits", patch: { limits: { maxRuns: 2 } } },
+    { field: "limits", patch: { limits: JSON.parse('{"__proto__":2}') } },
+    { field: "limits", patch: { limits: [2] } },
+    { field: "limits", patch: { limits: null } },
   ])("rejects invalid $field: $patch", async ({ field, patch, message }: { field: string; patch: object; message?: string }) => {
     h = harness();
     await issue({}, null, "Taken");
@@ -411,6 +421,217 @@ describe("managing tokens", () => {
     await t.send("GET", "/api/meta");
     expect(await lastUsed()).toBe(new Date(h.clock.t).toISOString());
     expect(writes()).toBe(before + 1);
+  });
+});
+
+describe("limits", () => {
+  const CAN_DO_ALL = { read: "own", create: true, edit: "own", trigger: "own", delete: "own" };
+  const schedules = async () => (await h.call("GET", "/api/schedules")).body.schedules as { id: number; name: string; cron: string }[];
+
+  test("a token has no limits unless the operator sets them", async () => {
+    h = harness();
+    const t = await issue(CAN_DO_ALL);
+    for (let i = 0; i < 26; i++) expect((await t.send("POST", "/api/schedules", { ...FIELDS, name: `Schedule ${i}`, cron: "* * * * *" })).status).toBe(201);
+    const [s] = await schedules();
+    for (let i = 0; i < 3; i++) {
+      expect((await t.send("POST", `/api/schedules/${s!.id}/trigger`)).status).toBe(201);
+      h.clock.advance(1000); // a manual trigger needs its own instant
+    }
+  });
+
+  test("limits round-trip through the token API; an edit that leaves them out keeps them, and {} clears them", async () => {
+    h = harness();
+    const limits = { minIntervalMinutes: 15, maxSchedules: 2, triggerCooldownMinutes: 5 };
+    const t = await issue({}, null, "agent", limits);
+    const listed = async () => (await h.call("GET", "/api/tokens")).body.tokens[0].limits;
+    expect(await listed()).toEqual(limits);
+
+    expect((await h.call("PUT", `/api/tokens/${t.id}`, { name: "agent", repositories: null, limits: { maxSchedules: 1 } })).body.token.limits).toEqual({ maxSchedules: 1 });
+    expect((await h.call("PUT", `/api/tokens/${t.id}`, { name: "agent", repositories: null })).body.token.limits).toEqual({ maxSchedules: 1 });
+    expect((await h.call("POST", `/api/tokens/${t.id}/regenerate`)).body.token.limits).toEqual({ maxSchedules: 1 });
+    expect((await h.call("PUT", `/api/tokens/${t.id}`, { name: "agent", repositories: null, limits: {} })).body.token.limits).toEqual({});
+  });
+
+  test("minIntervalMinutes refuses a faster cron on a token's create and edit; the operator is not limited", async () => {
+    h = harness();
+    const t = await issue(CAN_DO_ALL, null, "agent", { minIntervalMinutes: 15 });
+    const created = await t.send("POST", "/api/schedules", { ...FIELDS, cron: "*/15 * * * *" });
+    expect(created.status).toBe(201);
+    const id = created.body.schedule.id;
+
+    for (const cron of ["* * * * *", "*/10 * * * *", "0,59 * * * *"]) {
+      for (const [method, path] of [["POST", "/api/schedules"], ["PUT", `/api/schedules/${id}`]] as const) {
+        const res = await t.send(method, path, { ...FIELDS, name: "Faster", cron });
+        expect([cron, method, res.status]).toEqual([cron, method, 400]);
+        expect(res.body.fields).toEqual({ cron: "This token's schedules must run at least 15 minutes apart" });
+      }
+    }
+    expect((await schedules()).map((s) => [s.name, s.cron])).toEqual([[FIELDS.name, "*/15 * * * *"]]);
+
+    expect((await t.send("PUT", `/api/schedules/${id}`, { ...FIELDS, cron: "0 9 * * 1" })).status).toBe(200);
+    expect((await t.send("POST", "/api/schedules", { ...FIELDS, name: "Weekly", cron: "0 9 * * 1" })).status).toBe(201);
+    expect((await t.send("POST", "/api/schedules", { ...FIELDS, name: "Every 15", cron: "*/15 * * * *" })).status).toBe(201);
+
+    expect((await h.call("PUT", `/api/schedules/${id}`, { ...FIELDS, cron: "* * * * *" })).status).toBe(200);
+    expect((await h.call("POST", "/api/schedules", { ...FIELDS, name: "Operator", cron: "* * * * *" })).status).toBe(201);
+  });
+
+  test("maxSchedules counts undeleted schedules, paused ones too, and an idempotent retry at the cap still succeeds", async () => {
+    h = harness();
+    const t = await issue({ ...CAN_DO_ALL, pause: "own" }, null, "agent", { maxSchedules: 2 });
+    const a = (await t.send("POST", "/api/schedules", { ...FIELDS, name: "First" })).body.schedule;
+    await t.send("POST", "/api/schedules", { ...FIELDS, name: "Second" });
+    await t.send("POST", `/api/schedules/${a.id}/pause`);
+
+    const refused = await t.send("POST", "/api/schedules", { ...FIELDS, name: "Third" });
+    expect(refused.status).toBe(409);
+    expect(refused.body.error).toBe("This token may create at most 2 schedules");
+    expect(await schedules()).toHaveLength(2);
+
+    const retry = await t.send("POST", "/api/schedules", { ...FIELDS, name: "Second" });
+    expect(retry.status).toBe(200);
+    expect(await schedules()).toHaveLength(2);
+
+    expect((await t.send("DELETE", `/api/schedules/${a.id}`)).status).toBe(204);
+    expect((await t.send("POST", "/api/schedules", { ...FIELDS, name: "Third" })).status).toBe(201);
+    expect((await h.call("POST", "/api/schedules", { ...FIELDS, name: "Operator" })).status).toBe(201);
+  });
+
+  test("triggerCooldownMinutes refuses a second trigger of a schedule with Retry-After until it passes; the operator is not limited", async () => {
+    h = harness();
+    const t = await issue(CAN_DO_ALL, null, "agent", { triggerCooldownMinutes: 5 });
+    const s = (await t.send("POST", "/api/schedules", FIELDS)).body.schedule;
+    const other = (await t.send("POST", "/api/schedules", { ...FIELDS, name: "Other" })).body.schedule;
+    const trigger = () => t.send("POST", `/api/schedules/${s.id}/trigger`);
+    expect((await trigger()).status).toBe(201);
+
+    h.clock.advance(MINUTE);
+    const refused = await trigger();
+    expect(refused.status).toBe(429);
+    expect(refused.headers.get("retry-after")).toBe("240");
+    expect(refused.body.error).toBe("This token may trigger a schedule once every 5 minutes");
+    expect(await h.history(s.id)).toHaveLength(1);
+    expect(h.fake.dispatchRequests).toHaveLength(1);
+    expect((await t.send("POST", `/api/schedules/${other.id}/trigger`)).status).toBe(201);
+
+    h.clock.advance(4 * MINUTE - 1);
+    expect((await trigger()).headers.get("retry-after")).toBe("1");
+    expect(await h.history(s.id)).toHaveLength(1);
+
+    h.clock.advance(1);
+    expect((await trigger()).status).toBe(201);
+    h.clock.advance(1);
+    expect((await h.call("POST", `/api/schedules/${s.id}/trigger`)).status).toBe(201);
+  });
+
+  test("lowering a limit leaves existing schedules running and applies to the token's next write or trigger", async () => {
+    h = harness({ start: "2026-11-02T12:00:30Z" });
+    const t = await issue(CAN_DO_ALL);
+    const body = { ...FIELDS, name: "First", cron: "* * * * *" };
+    const a = (await t.send("POST", "/api/schedules", body)).body.schedule;
+    await t.send("POST", "/api/schedules", { ...body, name: "Second" });
+    expect((await t.send("POST", `/api/schedules/${a.id}/trigger`)).status).toBe(201);
+    h.clock.advance(1000);
+
+    const limits = { minIntervalMinutes: 15, maxSchedules: 1, triggerCooldownMinutes: 5 };
+    expect((await h.call("PUT", `/api/tokens/${t.id}`, { name: "agent", permissions: CAN_DO_ALL, repositories: null, limits })).status).toBe(200);
+
+    expect((await t.send("POST", "/api/schedules", { ...body, name: "Third", cron: "0 3 * * *" })).status).toBe(409);
+    expect((await t.send("PUT", `/api/schedules/${a.id}`, body)).status).toBe(400);
+    expect((await t.send("POST", `/api/schedules/${a.id}/trigger`)).status).toBe(429);
+    expect((await schedules()).map((s) => s.cron)).toEqual(["* * * * *", "* * * * *"]);
+
+    const dispatched = h.fake.dispatchRequests.length;
+    h.clock.advance(MINUTE);
+    await h.tick();
+    expect(h.fake.dispatchRequests).toHaveLength(dispatched + 2);
+  });
+});
+
+describe("retrying a create", () => {
+  const CREATES = { read: "own", create: true, edit: "own" };
+  const count = () => (h.app.store.db.query("SELECT COUNT(*) AS n FROM schedules").get() as { n: number }).n;
+
+  test("an identical create returns the same schedule with 200, and only one dispatch happens", async () => {
+    h = harness({ start: "2026-11-02T12:00:30Z" });
+    const t = await issue(CREATES);
+    const body = { ...FIELDS, cron: "* * * * *", inputs: { a: "1", b: 2 } };
+    const first = await t.send("POST", "/api/schedules", body);
+    expect(first.status).toBe(201);
+
+    // Spelled differently, but the same once validation has normalized it.
+    const retries = [body, { ...body, name: `  ${body.name} `, repository: REPOS[0].toUpperCase(), cron: "*  *  * * *", inputs: { b: 2, a: "1" } }];
+    for (const retry of retries) {
+      const again = await t.send("POST", "/api/schedules", retry);
+      expect(again.status).toBe(200);
+      expect(again.body.schedule).toEqual(first.body.schedule);
+    }
+    expect(count()).toBe(1);
+
+    h.clock.advance(MINUTE);
+    await h.tick();
+    expect(h.fake.dispatchRequests).toHaveLength(1);
+  });
+
+  test.each([{ repository: REPOS[1] }, { workflow: "other.yml" }, { ref: "develop" }, { cron: "0 4 * * *" }, { timezone: "Europe/Berlin" }, { inputs: { suite: "full" } }])(
+    "the same name with a different field is a 409 naming the schedule, which stays unchanged: %j",
+    async (change) => {
+      h = harness();
+      const t = await issue(CREATES);
+      const s = (await t.send("POST", "/api/schedules", FIELDS)).body.schedule;
+      const res = await t.send("POST", "/api/schedules", { ...FIELDS, ...change });
+      expect(res.status).toBe(409);
+      expect(res.body).toEqual({ error: expect.stringContaining(FIELDS.name), scheduleId: s.id });
+      expect((await t.send("GET", `/api/schedules/${s.id}`)).body.schedule).toEqual(s);
+      expect(count()).toBe(1);
+    },
+  );
+
+  test("the name is only unique per token: two tokens can share one, and the operator can repeat one", async () => {
+    h = harness();
+    expect((await (await issue(CREATES, null, "one")).send("POST", "/api/schedules", FIELDS)).status).toBe(201);
+    expect((await (await issue(CREATES, null, "two")).send("POST", "/api/schedules", FIELDS)).status).toBe(201);
+    for (let i = 0; i < 2; i++) expect((await h.call("POST", "/api/schedules", FIELDS)).status).toBe(201);
+    expect(count()).toBe(4);
+  });
+
+  test("renaming to a name the creating token already used is a 409 for the token and the operator", async () => {
+    h = harness();
+    const t = await issue(CREATES);
+    await t.send("POST", "/api/schedules", { ...FIELDS, name: "Taken" });
+    const s = (await t.send("POST", "/api/schedules", FIELDS)).body.schedule;
+    const operators = await h.createSchedule({ name: "Operator's" });
+    const rename = { ...FIELDS, name: "Taken" };
+
+    for (const res of [await t.send("PUT", `/api/schedules/${s.id}`, rename), await h.call("PUT", `/api/schedules/${s.id}`, rename)]) {
+      expect(res.status).toBe(409);
+      const error = "The token that created this schedule already has one named Taken";
+      expect(res.body).toEqual({ error, fields: { name: error } });
+    }
+    expect((await h.call("GET", `/api/schedules/${s.id}`)).body.schedule.name).toBe(FIELDS.name);
+
+    expect((await t.send("PUT", `/api/schedules/${s.id}`, { ...FIELDS, cron: "0 4 * * *" })).status).toBe(200);
+    expect((await h.call("PUT", `/api/schedules/${s.id}`, { ...FIELDS, name: "Free" })).status).toBe(200);
+    expect((await h.call("PUT", `/api/schedules/${operators.id}`, rename)).status).toBe(200);
+  });
+
+  test("a database with repeated names opens: the operator's stay, and a token's repeats get a unique name and keep running", async () => {
+    h = harness();
+    const t = await issue(CREATES);
+    const operators = [await h.createSchedule({ name: "Same" }), await h.createSchedule({ name: "Same" })];
+    const first = (await t.send("POST", "/api/schedules", { ...FIELDS, name: "Mine" })).body.schedule;
+    const second = (await t.send("POST", "/api/schedules", { ...FIELDS, name: "Other" })).body.schedule;
+    const db = h.app.store.db;
+    db.exec("DROP INDEX schedules_token_name; ALTER TABLE api_tokens DROP COLUMN limits;");
+    db.query("UPDATE schedules SET name = 'Mine' WHERE id = ?").run(second.id);
+    db.exec("PRAGMA user_version = 3;");
+
+    h.restart();
+    const named = async (id: number) => (await h.call("GET", `/api/schedules/${id}`)).body.schedule;
+    for (const s of operators) expect((await named(s.id)).name).toBe("Same");
+    expect((await named(first.id)).name).toBe("Mine");
+    expect(await named(second.id)).toMatchObject({ name: `Mine (${second.id})`, enabled: true, nextRunAt: second.nextRunAt });
+    expect((await h.call("GET", "/api/tokens")).body.tokens[0].limits).toEqual({});
   });
 });
 

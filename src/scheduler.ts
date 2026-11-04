@@ -20,7 +20,7 @@ const POLL_INTERVAL_MS = MINUTE;
 const POLL_MAX_AGE_MS = 48 * 60 * MINUTE;
 const BATCH = 20;
 
-export type TriggerResult = { occurrenceId: number } | "not_found" | "conflict";
+export type TriggerResult = { occurrenceId: number } | { retryAfterMs: number } | "not_found" | "conflict";
 
 /**
  * Owns schedule timing decisions and the single dispatch path. Scheduled ticks and manual
@@ -91,14 +91,18 @@ export class Scheduler {
     return this.store.deleteSchedule(id);
   }
 
-  async trigger(id: number): Promise<TriggerResult> {
+  /** `cooldownMs` is the shortest time since the schedule's latest manual occurrence that this trigger accepts. */
+  async trigger(id: number, cooldownMs = 0): Promise<TriggerResult> {
     const now = this.now();
     const claim = this.store.locked(() => {
       if (!this.store.getSchedule(id)) return "not_found" as const;
+      const retryAfterMs = (this.store.latestManualAt(id) ?? -Infinity) + cooldownMs - now;
+      if (cooldownMs > 0 && retryAfterMs > 0) return { retryAfterMs };
       const occurrence = this.store.insertOccurrence(id, "manual", now, "claimed", now);
       return occurrence === null ? ("conflict" as const) : this.store.beginAttempt(occurrence, now);
     });
     if (claim === "not_found" || claim === "conflict" || claim === null) return claim ?? "conflict";
+    if ("retryAfterMs" in claim) return claim;
     await this.send(claim);
     return { occurrenceId: claim.occurrenceId };
   }

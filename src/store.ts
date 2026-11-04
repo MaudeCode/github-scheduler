@@ -29,11 +29,16 @@ export type Scope = "none" | "own" | "all";
 export type Permissions = { read: Scope; create: boolean; edit: Scope; pause: Scope; trigger: Scope; delete: Scope; attempts: Scope };
 export const NO_PERMISSIONS: Permissions = { read: "none", create: false, edit: "none", pause: "none", trigger: "none", delete: "none", attempts: "none" };
 
+export const LIMIT_KEYS = ["minIntervalMinutes", "maxSchedules", "triggerCooldownMinutes"] as const;
+/** What the operator set for one token. An absent key means unlimited. */
+export type TokenLimits = Partial<Record<(typeof LIMIT_KEYS)[number], number>>;
+
 export type TokenFields = {
   name: string;
   permissions: Permissions;
   /** Null means every repository the GitHub App is installed on. */
   repositories: string[] | null;
+  limits: TokenLimits;
 };
 
 /** An unrevoked API token. Its hash stays in the database and never enters a row. */
@@ -156,13 +161,20 @@ const MIGRATIONS = [
    );
    CREATE UNIQUE INDEX api_tokens_active_name ON api_tokens (name) WHERE revoked_at IS NULL;
    ALTER TABLE schedules ADD COLUMN created_by_token_id INTEGER REFERENCES api_tokens(id);`,
+  // Per-token limits, and one name per creating token so a retried create can find its schedule.
+  // A token's repeated names from before this are renamed, oldest kept, so the index can apply; the operator's may repeat.
+  `ALTER TABLE api_tokens ADD COLUMN limits TEXT NOT NULL DEFAULT '{}';
+   UPDATE schedules SET name = name || ' (' || id || ')'
+     WHERE created_by_token_id IS NOT NULL
+       AND id NOT IN (SELECT MIN(id) FROM schedules WHERE created_by_token_id IS NOT NULL GROUP BY created_by_token_id, name);
+   CREATE UNIQUE INDEX schedules_token_name ON schedules (created_by_token_id, name) WHERE created_by_token_id IS NOT NULL;`,
 ];
 
 const SCHEDULE_SELECT = `SELECT s.id, s.name, s.repository, s.workflow, s.ref, s.inputs, s.cron, s.timezone, s.enabled,
   s.cursor_at AS cursorAt, s.next_run_at AS nextRunAt, s.created_at AS createdAt, s.updated_at AS updatedAt,
   s.created_by_token_id AS createdByTokenId, t.name AS creatorName, t.revoked_at AS creatorRevokedAt
   FROM schedules s LEFT JOIN api_tokens t ON t.id = s.created_by_token_id`;
-const TOKEN_COLUMNS = `id, name, permissions, repositories, created_at AS createdAt, last_used_at AS lastUsedAt`;
+const TOKEN_COLUMNS = `id, name, permissions, repositories, limits, created_at AS createdAt, last_used_at AS lastUsedAt`;
 const OCCURRENCE_COLUMNS = `o.id, o.schedule_id AS scheduleId, s.name AS scheduleName, o.kind, o.scheduled_at AS scheduledAt,
   o.status, o.retry_at AS retryAt, o.created_at AS createdAt`;
 const ATTEMPT_COLUMNS = `a.id, a.occurrence_id AS occurrenceId, a.state, a.request, a.created_at AS createdAt,
@@ -185,6 +197,7 @@ function token(raw: Raw): TokenRow {
     ...(raw as TokenRow),
     permissions: { ...NO_PERMISSIONS, ...JSON.parse(raw.permissions as string) },
     repositories: raw.repositories === null ? null : JSON.parse(raw.repositories as string),
+    limits: JSON.parse(raw.limits as string),
   };
 }
 function attempt(raw: Raw): AttemptRow {
@@ -260,15 +273,15 @@ export class Store {
 
   insertToken(f: TokenFields, hash: string, now: number): TokenRow {
     const raw = this.db
-      .query(`INSERT INTO api_tokens (name, token_hash, permissions, repositories, created_at) VALUES (?, ?, ?, ?, ?) RETURNING ${TOKEN_COLUMNS}`)
-      .get(f.name, hash, JSON.stringify(f.permissions), f.repositories && JSON.stringify(f.repositories), now);
+      .query(`INSERT INTO api_tokens (name, token_hash, permissions, repositories, limits, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING ${TOKEN_COLUMNS}`)
+      .get(f.name, hash, JSON.stringify(f.permissions), f.repositories && JSON.stringify(f.repositories), JSON.stringify(f.limits), now);
     return token(raw as Raw);
   }
 
   updateToken(id: number, f: TokenFields): void {
     this.db
-      .query("UPDATE api_tokens SET name = ?, permissions = ?, repositories = ? WHERE id = ? AND revoked_at IS NULL")
-      .run(f.name, JSON.stringify(f.permissions), f.repositories && JSON.stringify(f.repositories), id);
+      .query("UPDATE api_tokens SET name = ?, permissions = ?, repositories = ?, limits = ? WHERE id = ? AND revoked_at IS NULL")
+      .run(f.name, JSON.stringify(f.permissions), f.repositories && JSON.stringify(f.repositories), JSON.stringify(f.limits), id);
   }
 
   setTokenHash(id: number, hash: string): void {
@@ -297,6 +310,16 @@ export class Store {
   getSchedule(id: number): ScheduleRow | null {
     const raw = this.db.query(`${SCHEDULE_SELECT} WHERE s.id = ?`).get(id);
     return raw ? schedule(raw as Raw) : null;
+  }
+
+  /** The schedule this token created under this name; the index allows at most one. */
+  tokenScheduleNamed(tokenId: number, name: string): ScheduleRow | null {
+    const raw = this.db.query(`${SCHEDULE_SELECT} WHERE s.created_by_token_id = ? AND s.name = ?`).get(tokenId, name);
+    return raw ? schedule(raw as Raw) : null;
+  }
+
+  countTokenSchedules(tokenId: number): number {
+    return (this.db.query("SELECT COUNT(*) AS n FROM schedules WHERE created_by_token_id = ?").get(tokenId) as { n: number }).n;
   }
 
   insertSchedule(f: ScheduleFields, cursorAt: number, nextRunAt: number | null, now: number, createdByTokenId: number | null): number {
@@ -345,6 +368,10 @@ export class Store {
       )
       .get(scheduleId, kind, at, status, now) as { id: number } | null;
     return row?.id ?? null;
+  }
+
+  latestManualAt(scheduleId: number): number | null {
+    return (this.db.query("SELECT MAX(scheduled_at) AS at FROM occurrences WHERE schedule_id = ? AND kind = 'manual'").get(scheduleId) as { at: number | null }).at;
   }
 
   /**

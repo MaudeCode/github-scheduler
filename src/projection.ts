@@ -94,5 +94,5 @@ export function scheduleView(store: Store, s: ScheduleRow) {
 }
 
 export function tokenView(t: TokenRow) {
-  return { id: t.id, name: t.name, permissions: t.permissions, repositories: t.repositories, createdAt: iso(t.createdAt), lastUsedAt: iso(t.lastUsedAt) };
+  return { id: t.id, name: t.name, permissions: t.permissions, repositories: t.repositories, limits: t.limits, createdAt: iso(t.createdAt), lastUsedAt: iso(t.lastUsedAt) };
 }

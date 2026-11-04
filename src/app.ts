@@ -5,10 +5,10 @@ import { GitHubClient, GitHubError } from "./github";
 import { Logger } from "./log";
 import { CALLBACK_PATH, Oidc } from "./oidc";
 import { occurrenceViews, scheduleView, tokenView } from "./projection";
-import { occurrences } from "./cron";
+import { occurrences, parseCron, runsCloserThan } from "./cron";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
-import { Store, type Permissions, type ScheduleRow, type TokenRow } from "./store";
-import { validateSchedule, validateTiming, validateToken, workflowReference } from "./validation";
+import { Store, type Permissions, type ScheduleFields, type ScheduleRow, type TokenRow } from "./store";
+import { validateSchedule, validateTiming, validateToken, workflowReference, type Validation } from "./validation";
 
 const PUBLIC_DIR = join(import.meta.dir, "..", "public");
 const STATIC: Record<string, string> = {
@@ -51,6 +51,10 @@ class HttpError extends Error {
 }
 
 const json = (data: unknown, status = 200, headers: Record<string, string> = {}) => Response.json(data, { status, headers });
+const MINUTE = 60_000;
+const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+/** A schedule's fields, for comparing with a validated body. */
+const fieldsOf = ({ name, repository, workflow, ref, inputs, cron, timezone }: ScheduleRow): ScheduleFields => ({ name, repository, workflow, ref, inputs, cron, timezone });
 
 async function readJson(req: Request): Promise<unknown> {
   const text = await req.text();
@@ -137,25 +141,46 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return repository && principal.kind === "token" && !inRepositories(principal.token, repository) ? null : repository;
   }
 
-  /** Validate a schedule body against the repositories this caller can use. */
-  async function validateBody(req: Request, principal: Principal) {
+  /** Validate a schedule body against the repositories and shortest run interval this caller can use. */
+  async function validateBody(req: Request, principal: Principal): Promise<Validation> {
     const body = await readJson(req);
     const name = (body as { repository?: unknown })?.repository;
     const repository = typeof name === "string" && name.trim() ? await reachableRepository(principal, name.trim()) : null;
-    return validateSchedule(body, () => repository);
+    const v = validateSchedule(body, () => repository);
+    const interval = principal.kind === "token" ? principal.token.limits.minIntervalMinutes : undefined;
+    if (v.ok && interval && runsCloserThan(parseCron(v.value.cron), v.value.timezone, now(), interval * MINUTE)) {
+      return { ok: false, errors: { cron: `This token's schedules must run at least ${count(interval, "minute")} apart` } };
+    }
+    return v;
+  }
+
+  /** A token's create: its name finds a schedule from an earlier try, so a retry can't leave a duplicate. */
+  function createForToken(token: TokenRow, fields: ScheduleFields): Response {
+    return store.locked(() => {
+      const existing = store.tokenScheduleNamed(token.id, fields.name);
+      if (existing) {
+        if (Bun.deepEquals(fieldsOf(existing), fields)) return json({ schedule: scheduleView(store, existing) });
+        throw new HttpError(409, { error: `This token already has a different schedule named ${fields.name}`, scheduleId: existing.id });
+      }
+      const { maxSchedules } = token.limits;
+      if (maxSchedules && store.countTokenSchedules(token.id) >= maxSchedules) {
+        throw new HttpError(409, { error: `This token may create at most ${count(maxSchedules, "schedule")}` });
+      }
+      return json({ schedule: scheduleView(store, scheduleOr404(scheduler.create(fields, token.id))) }, 201);
+    });
   }
 
   // ponytail: two concurrent writes of one new name can both pass this check; the unique index stops the second with a 500, never a duplicate.
   /** Validate a token body against the repositories the GitHub App is installed on. */
-  async function validateTokenBody(req: Request, ownId?: number) {
+  async function validateTokenBody(req: Request, own?: TokenRow) {
     const body = await readJson(req);
     const requested = (body as { repositories?: unknown })?.repositories;
     const installed = new Map<string, string | null>();
     for (const r of Array.isArray(requested) ? requested : []) {
       if (typeof r === "string" && r.trim()) installed.set(r.trim(), await installedRepository(r.trim()));
     }
-    const taken = (name: string) => store.listTokens().some((t) => t.name === name && t.id !== ownId);
-    return validateToken(body, taken, (r) => installed.get(r) ?? null);
+    const taken = (name: string) => store.listTokens().some((t) => t.name === name && t.id !== own?.id);
+    return validateToken(body, taken, (r) => installed.get(r) ?? null, own?.limits);
   }
   let lastTickAt: number | null = null;
 
@@ -361,8 +386,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         authorize(principal, "create");
         const v = await validateBody(req, principal);
         if (!v.ok) return json({ error: "Invalid schedule", fields: v.errors }, 400);
-        const createdBy = principal.kind === "token" ? principal.token.id : null;
-        return json({ schedule: scheduleView(store, scheduleOr404(scheduler.create(v.value, createdBy))) }, 201);
+        if (principal.kind === "token") return createForToken(principal.token, v.value);
+        return json({ schedule: scheduleView(store, scheduleOr404(scheduler.create(v.value, null))) }, 201);
       }
     }
 
@@ -374,10 +399,18 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         return json({ schedule: scheduleView(store, s), occurrences });
       }
       if (method === "PUT") {
-        scheduleFor(principal, "edit", scheduleId);
+        const { createdByTokenId } = scheduleFor(principal, "edit", scheduleId);
         const v = await validateBody(req, principal);
         if (!v.ok) return json({ error: "Invalid schedule", fields: v.errors }, 400);
-        scheduler.update(scheduleId, v.value);
+        const { name } = v.value;
+        store.locked(() => {
+          const other = createdByTokenId === null ? null : store.tokenScheduleNamed(createdByTokenId, name);
+          if (other && other.id !== scheduleId) {
+            const error = `The token that created this schedule already has one named ${name}`;
+            throw new HttpError(409, { error, fields: { name: error } });
+          }
+          scheduler.update(scheduleId, v.value);
+        });
         return json({ schedule: scheduleView(store, scheduleOr404(scheduleId)) });
       }
       if (method === "DELETE") {
@@ -397,9 +430,13 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       }
       if (action === "trigger") {
         scheduleFor(principal, "trigger", scheduleId);
-        const result = await scheduler.trigger(scheduleId);
+        const cooldown = principal.kind === "token" ? (principal.token.limits.triggerCooldownMinutes ?? 0) : 0;
+        const result = await scheduler.trigger(scheduleId, cooldown * MINUTE);
         if (result === "not_found") throw new HttpError(404, { error: "Schedule not found" });
         if (result === "conflict") throw new HttpError(409, { error: "A manual trigger for this schedule is already in progress" });
+        if ("retryAfterMs" in result) {
+          return json({ error: `This token may trigger a schedule once every ${count(cooldown, "minute")}` }, 429, { "Retry-After": String(Math.ceil(result.retryAfterMs / 1000)) });
+        }
         return occurrenceResponse(result.occurrenceId, 201);
       }
     }
@@ -458,8 +495,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     if (resource === "tokens" && parts.length === 2) {
       const tokenId = id(rawId);
       if (method === "PUT") {
-        tokenOr404(tokenId);
-        const v = await validateTokenBody(req, tokenId);
+        const v = await validateTokenBody(req, tokenOr404(tokenId));
         if (!v.ok) return json({ error: "Invalid token", fields: v.errors }, 400);
         store.updateToken(tokenId, v.value);
         endTokenStreams(tokenId);

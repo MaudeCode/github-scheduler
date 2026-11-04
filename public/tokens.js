@@ -5,19 +5,30 @@ import { $, api, button, cell, el, formDialog, notify, refresh, start, when } fr
 const SCOPED = { read: "Read", edit: "Edit", pause: "Pause and resume", trigger: "Trigger", delete: "Delete", attempts: "Resolve attempts" };
 const SCOPED_KEYS = /** @type {(keyof typeof SCOPED)[]} */ (Object.keys(SCOPED));
 
+const count = (/** @type {number} */ n, /** @type {string} */ noun) => `${n} ${noun}${n === 1 ? "" : "s"}`;
+/** The optional limits, each one number field and one line in the access summary. */
+const LIMITS = {
+  minIntervalMinutes: { label: "Minutes between runs", summary: (/** @type {number} */ n) => `Runs at least ${count(n, "minute")} apart` },
+  maxSchedules: { label: "Schedules it can create", summary: (/** @type {number} */ n) => `Creates at most ${count(n, "schedule")}` },
+  triggerCooldownMinutes: { label: "Minutes between triggers", summary: (/** @type {number} */ n) => `Triggers a schedule once every ${count(n, "minute")}` },
+};
+const LIMIT_KEYS = /** @type {(keyof typeof LIMITS)[]} */ (Object.keys(LIMITS));
+
 /** @type {number | null} */
 let editingId = null;
 /** The repositories the App is installed on; null until GitHub has answered. @type {string[] | null} */
 let installed = null;
 
-/** @param {any} permissions */
-function accessLines(permissions) {
+/** @param {any} permissions @param {any} limits */
+function accessLines(permissions, limits) {
   const granted = (/** @type {string} */ scope) => SCOPED_KEYS.filter((k) => permissions[k] === scope).map((k) => SCOPED[k].toLowerCase()).join(", ");
   const lines = [];
   if (granted("all")) lines.push(`All schedules: ${granted("all")}`);
   if (granted("own")) lines.push(`Own schedules: ${granted("own")}`);
   if (permissions.create) lines.push("Create schedules");
-  return lines.length ? lines : ["No access"];
+  if (!lines.length) lines.push("No access");
+  for (const k of LIMIT_KEYS) if (limits[k]) lines.push(LIMITS[k].summary(limits[k]));
+  return lines;
 }
 
 /** Wrapping text, so a long value can't push a row's actions out of view. @param {string[]} lines */
@@ -31,7 +42,7 @@ function renderTokens(tokens) {
   for (const t of tokens) {
     const row = body.insertRow();
     cell(row, ...wrapped([t.name]));
-    cell(row, ...wrapped(accessLines(t.permissions)));
+    cell(row, ...wrapped(accessLines(t.permissions, t.limits)));
     cell(row, ...wrapped(t.repositories ?? ["All"]));
     cell(row, when(t.createdAt));
     cell(row, when(t.lastUsedAt));
@@ -90,12 +101,19 @@ function syncRepositoryScope(form) {
   $("repository-list").hidden = new FormData(form).get("scope") !== "selected";
 }
 
-const editor = formDialog("editor", ["name", "permissions", "repositories"], async (form) => {
+/** A blank field sets no limit; an unreadable one sends null, so the API reports it. @param {HTMLFormElement} form */
+function limitsFrom(form) {
+  const inputs = LIMIT_KEYS.map((k) => /** @type {HTMLInputElement} */ (form.elements.namedItem(k)));
+  return Object.fromEntries(inputs.filter((i) => i.value || i.validity.badInput).map((i) => [i.name, i.valueAsNumber]));
+}
+
+const editor = formDialog("editor", ["name", "permissions", "repositories", "limits"], async (form) => {
   const data = new FormData(form);
   const body = {
     name: data.get("name"),
     permissions: { create: data.has("create"), ...Object.fromEntries(SCOPED_KEYS.map((k) => [k, data.get(k)])) },
     repositories: data.get("scope") === "selected" ? data.getAll("repositories") : null,
+    limits: limitsFrom(form),
   };
   if (editingId === null) {
     const { token, secret } = await api("POST", "/api/tokens", body);
@@ -121,6 +139,7 @@ function openEditor(t) {
       for (const k of SCOPED_KEYS) field(k).value = t.permissions[k];
       field("create").checked = t.permissions.create;
       field("scope").value = t.repositories ? "selected" : "all";
+      for (const k of LIMIT_KEYS) field(k).value = t.limits[k] ?? "";
     }
     syncRepositoryScope(form);
   });
@@ -162,6 +181,23 @@ $("scoped-permissions").append(
     select.append(new Option("None", "none"), new Option("Own schedules", "own"), new Option("All schedules", "all"));
     const wrap = el("div");
     wrap.append(label, select);
+    return wrap;
+  }),
+);
+$("limits").append(
+  ...LIMIT_KEYS.map((key) => {
+    const label = el("label", LIMITS[key].label);
+    label.htmlFor = `f-${key}`;
+    const input = el("input");
+    input.id = `f-${key}`;
+    input.name = key;
+    input.type = "number";
+    input.min = "1";
+    input.step = "1";
+    input.autocomplete = "off";
+    input.setAttribute("data-1p-ignore", "");
+    const wrap = el("div");
+    wrap.append(label, input);
     return wrap;
   }),
 );

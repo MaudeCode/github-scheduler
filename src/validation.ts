@@ -1,6 +1,6 @@
 import type { Cron } from "croner";
 import { isTimeZone, nextOccurrence, parseCron } from "./cron";
-import { NO_PERMISSIONS, type Permissions, type ScheduleFields, type TokenFields } from "./store";
+import { LIMIT_KEYS, NO_PERMISSIONS, type Permissions, type ScheduleFields, type TokenFields, type TokenLimits } from "./store";
 
 export type FieldErrors<T = ScheduleFields> = Partial<Record<keyof T, string>>;
 export type Validation<T = ScheduleFields> = { ok: true; value: T } | { ok: false; errors: FieldErrors<T> };
@@ -82,9 +82,15 @@ export function validateSchedule(body: unknown, canonicalRepository: (r: string)
 
 /**
  * The single validator for API token writes. A permission left out means none. `repositories` must be
- * sent, so leaving it out of an edit can't widen a token to every repository.
+ * sent, so leaving it out of an edit can't widen a token to every repository. For the same reason,
+ * leaving `limits` out keeps `currentLimits`.
  */
-export function validateToken(body: unknown, nameTaken: (name: string) => boolean, canonicalRepository: (r: string) => string | null): Validation<TokenFields> {
+export function validateToken(
+  body: unknown,
+  nameTaken: (name: string) => boolean,
+  canonicalRepository: (r: string) => string | null,
+  currentLimits: TokenLimits = {},
+): Validation<TokenFields> {
   const input = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
   const errors: FieldErrors<TokenFields> = {};
 
@@ -118,6 +124,16 @@ export function validateToken(body: unknown, nameTaken: (name: string) => boolea
     }
   }
 
+  const limits = input.limits ?? currentLimits;
+  if (input.limits === null || typeof limits !== "object" || Array.isArray(limits)) {
+    errors.limits = "Limits must be a JSON object";
+  } else {
+    for (const [key, value] of Object.entries(limits)) {
+      if (!(LIMIT_KEYS as readonly string[]).includes(key)) errors.limits ??= `"${key.slice(0, 40)}" is not a limit`;
+      else if (!Number.isSafeInteger(value) || value <= 0) errors.limits ??= "Each limit must be a positive whole number";
+    }
+  }
+
   if (Object.keys(errors).length) return { ok: false, errors };
-  return { ok: true, value: { name, permissions, repositories } };
+  return { ok: true, value: { name, permissions, repositories, limits: limits as TokenLimits } };
 }
