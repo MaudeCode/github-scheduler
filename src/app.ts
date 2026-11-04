@@ -16,6 +16,7 @@ const STATIC: Record<string, string> = {
   "/common.js": "text/javascript",
   "/history.js": "text/javascript",
   "/style.css": "text/css",
+  "/icons.svg": "image/svg+xml",
   "/favicon.png": "image/png",
   "/apple-touch-icon.png": "image/png",
 };
@@ -229,7 +230,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   /** The header of every signed-in page. */
   function header(current: string): string {
     const links = Object.entries(PAGES).map(([path, { label }]) => `<a href="${path}"${path === current ? ' aria-current="page"' : ""}>${label}</a>`);
-    return `<header class="top"><h1>GitHub Scheduler</h1><nav aria-label="Pages">${links.join("")}</nav><div class="session"><span id="signed-in-as"></span><form method="post" action="/logout"><button type="submit" class="quiet">Sign out</button></form></div></header>`;
+    return `<header class="top"><h1>GitHub Scheduler</h1><nav aria-label="Pages">${links.join("")}</nav><div class="session"><span id="signed-in-as"></span><form method="post" action="/logout"><button type="submit" class="icon quiet" aria-label="Sign out" title="Sign out"><svg aria-hidden="true"><use href="/icons.svg#log-out"></use></svg></button></form></div></header>`;
   }
 
   // Live updates: every open page holds an event stream and reloads its lists when the database changed.

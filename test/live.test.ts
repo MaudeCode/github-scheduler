@@ -90,6 +90,15 @@ test("every page has the same header, marking itself as the current page", async
   expect(schedules).toContain('action="/logout"');
 });
 
+test.each(["/", "/history"])("the icons %s references are in a sprite served as SVG", async (path) => {
+  h = harness();
+  const icons = [...(await h.call("GET", path)).text.matchAll(/\/icons\.svg#([\w-]+)/g)].map((m) => m[1]);
+  expect(icons.length).toBeGreaterThan(0);
+  const sprite = await h.call("GET", "/icons.svg");
+  expect(sprite.headers.get("content-type")).toBe("image/svg+xml");
+  for (const icon of icons) expect(sprite.text).toContain(`<symbol id="${icon}"`);
+});
+
 test.each(["/", "/history"])("the scripts %s loads are served, including what they import", async (path) => {
   h = harness();
   const [, entry] = (await h.call("GET", path)).text.match(/<script type="module" src="([^"]+)"/) ?? [];

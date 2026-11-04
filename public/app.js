@@ -331,18 +331,19 @@ function renderSchedules() {
     const actions = cell(row);
     actions.className = "row-actions";
     actions.append(
-      button("Run now", async () => {
+      button("Run now", "zap", async () => {
         const { occurrence } = await api("POST", `/api/schedules/${s.id}/trigger`);
         notify(`${s.name}: ${occurrence.summary.label}`, occurrence.summary.tone === "error");
         await refresh();
       }),
-      button(s.enabled ? "Pause" : "Resume", async () => {
+      button(s.enabled ? "Pause" : "Resume", s.enabled ? "pause" : "play", async () => {
         await api("POST", `/api/schedules/${s.id}/${s.enabled ? "pause" : "resume"}`);
         await refresh();
       }),
-      button("Edit", async () => openEditor(s)),
+      button("Edit", "pencil", async () => openEditor(s)),
       button(
         "Delete",
+        "trash-2",
         async () => {
           if (!confirm(`Delete “${s.name}” and its history?`)) return;
           await api("DELETE", `/api/schedules/${s.id}`);
