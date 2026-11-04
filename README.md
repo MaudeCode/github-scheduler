@@ -148,11 +148,11 @@ All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's ses
 |---|---|
 | `GET /api/meta` | Configured repositories, time zones, catch-up window, and who is calling (`session`). |
 | `GET /api/schedules` | Schedules with next run, state, and last occurrence. |
-| `POST /api/schedules` | Create. Body: `name`, `repository`, `workflow` (file name or ID), `ref`, `cron`, `timezone`, `inputs` (object of string/number/boolean, at most 25). |
+| `POST /api/schedules` | Create. Body: `name`, `repository`, `workflow` (file name or ID), `ref`, `cron`, `timezone`, `inputs` (object of string/number/boolean, at most 25). An API token's create [is safe to retry](#api-tokens). |
 | `GET /api/schedules/:id` | One schedule and its last 50 occurrences. |
 | `PUT /api/schedules/:id` | Replace the editable fields (same body as create). |
 | `POST /api/schedules/:id/pause` / `resume` | Pause or resume. |
-| `POST /api/schedules/:id/trigger` | Dispatch now; returns the occurrence with its attempt. |
+| `POST /api/schedules/:id/trigger` | Dispatch now; returns the occurrence with its attempt. An API token can get `429` from its [trigger limit](#api-tokens). |
 | `DELETE /api/schedules/:id` | Delete the schedule and its history. |
 | `GET /api/occurrences?scheduleId=&limit=` | History, newest first (default 100, max 500). |
 | `GET /api/events` | Server-sent events: a `change` event after anything is written (an API write or a scheduler tick that changed state). The UI reloads its lists on each one. |
@@ -160,7 +160,7 @@ All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's ses
 | `POST /api/attempts/:id/resolve` | Body `{"outcome":"not_dispatched"}` or `{"outcome":"dispatched","runId":123}`. |
 | `GET /api/tokens` | Unrevoked API tokens. Operator only, like every `/api/tokens` route. |
 | `POST /api/tokens` | Issue a token. Returns `{token, secret}`. |
-| `PUT /api/tokens/:id` | Replace `name`, `permissions` and `repositories`. |
+| `PUT /api/tokens/:id` | Replace `name`, `permissions`, `repositories` and `limits`. Leaving `limits` out keeps the current ones. |
 | `POST /api/tokens/:id/regenerate` | Replace the secret. Returns `{token, secret}`. |
 | `DELETE /api/tokens/:id` | Revoke. |
 | `GET /healthz` | Liveness, no auth. |
@@ -201,6 +201,18 @@ The secret appears only in the response to `POST /api/tokens` and `POST /api/tok
 **Repositories.** `repositories` is required: `null` means every repository the GitHub App is installed on, and otherwise it is a non-empty list of installed repositories. The list bounds everything. A schedule in another repository is out of reach whatever the permissions say, and that repository can't be chosen for a new or edited schedule or listed in `GET /api/meta`, `/api/workflows` or `/api/refs`.
 
 **Refusals.** A permission that isn't granted returns `403` naming it. A schedule the token can't read (outside its repositories, or not covered by `read`) returns the same `404` as a missing one, whatever the action. A schedule it can read but can't act on returns `403`. So `read` also limits every other permission: `edit: "all"` with `read: "own"` reaches only the token's own schedules.
+
+**Limits.** `limits` is optional. Each field is a positive whole number, and one left out means no limit. The operator sets them per token; there are no defaults, and the operator's own requests are never limited.
+
+| Limit | What it does | Refusal |
+|---|---|---|
+| `minIntervalMinutes` | The shortest gap allowed between a schedule's runs, checked against its next 200 runs when this token creates or edits it. | `400` with a `cron` field error |
+| `maxSchedules` | How many undeleted schedules this token may have created. Paused schedules count. | `409` |
+| `triggerCooldownMinutes` | The shortest time between manual dispatches of one schedule through this token, counted from that schedule's latest manual dispatch by anyone. | `429` with `Retry-After` in seconds |
+
+Lowering a limit doesn't change existing schedules, which keep running. It applies to the token's next create, edit or trigger, so an edit that leaves a too-frequent cron in place is refused.
+
+**Retrying a create.** A name is unique among the schedules one token created, so a token can safely repeat `POST /api/schedules`. If it already has a schedule with that name and all the other fields match after validation, the response is that schedule with `200`, and nothing is created or counted against `maxSchedules`. If any field differs, the response is `409` with `{"error", "scheduleId"}` and the schedule stays as it was. Renaming a schedule with `PUT` to a name its creating token already used returns `409` with a `name` field error, for the operator too. A deleted schedule frees its name. Other tokens and the operator can use the same name, and the operator can repeat a name. On upgrade, a token's repeated names get ` (<id>)` appended, until the name is free, on all but the oldest. Those schedules keep running.
 
 **Revoking.** `DELETE /api/tokens/:id` stops the secret at once and frees the name. Schedules don't depend on any token, so narrowing or revoking one leaves its schedules running. They keep showing its name, with `revoked: true` in `createdByToken`, and the operator can still manage them.
 
