@@ -68,7 +68,7 @@ button.icon svg { width: 16px; height: 16px; fill: none; stroke: currentColor; s
 .row-actions button, button.quiet { background: transparent; color: var(--fg); border-color: var(--line); }
 button.danger { color: var(--error); }
 button:disabled { opacity: 0.6; cursor: progress; }
-button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, summary:focus-visible, a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 a { color: var(--accent); }
 .foot { padding: 16px 24px; border-top: 1px solid var(--line); color: var(--muted); font-size: 0.85rem; }
 .foot a { color: inherit; }
@@ -88,7 +88,12 @@ fieldset { border: 0; padding: 0; margin: 12px 0 0; min-width: 0; }
 legend { padding: 0; font-weight: 600; font-size: 0.9rem; }
 input[type="checkbox"], input[type="radio"] { width: auto; margin: 0; flex: none; }
 label.check { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-weight: 400; overflow-wrap: anywhere; }
+label.check[hidden] { display: none; }
 #repository-list { padding-left: 24px; }
+#repository-list summary { margin-top: 8px; padding: 2px 0; cursor: pointer; }
+#repository-list summary input { margin: 0 8px 0 4px; vertical-align: -1px; }
+#repository-list details > label { margin-left: 24px; }
+.tally { color: var(--muted); font-size: 0.85rem; margin-left: 8px; }
 .copy-field { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
 .copy-field input { margin: 0; min-width: 0; flex: 1; }
 input[readonly] { color: var(--muted); background: transparent; }

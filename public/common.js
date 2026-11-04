@@ -59,6 +59,35 @@ export const badge = (badge) => el("span", badge.label, `badge tone-${badge.tone
 /** @param {string | null} iso */
 export const when = (iso) => (iso ? new Date(iso).toLocaleString() : "—");
 
+/** GitHub spells owners and repositories case-insensitively. @param {string} a @param {string} b */
+export const sameName = (a, b) => a.toLowerCase() === b.toLowerCase();
+
+/** The `owner` of `owner/name`. @param {string} repository */
+export const repositoryOwner = (repository) => repository.slice(0, repository.indexOf("/"));
+
+/** The part of `owner/name` a picker shows under its organization. @param {string} repository */
+export const repositoryName = (repository) => repository.slice(repository.indexOf("/") + 1);
+
+const byName = new Intl.Collator("en", { sensitivity: "accent" }).compare;
+
+/**
+ * Sort `owner/name` strings under their owners, keeping the full names. Owners differing only in case share one group.
+ * @param {string[]} list
+ * @returns {{ owner: string, repositories: string[] }[]}
+ */
+export function groupRepositories(list) {
+  /** @type {Map<string, { owner: string, repositories: string[] }>} */
+  const groups = new Map();
+  for (const repository of list) {
+    const owner = repositoryOwner(repository);
+    const group = groups.get(owner.toLowerCase()) ?? { owner, repositories: [] };
+    group.repositories.push(repository);
+    groups.set(owner.toLowerCase(), group);
+  }
+  for (const group of groups.values()) group.repositories.sort(byName);
+  return [...groups.values()].sort((a, b) => byName(a.owner, b.owner));
+}
+
 /** An icon-only button. @param {string} label its accessible name and tooltip @param {string} icon a symbol in icons.svg @param {() => Promise<void>} action @param {string} [className] */
 export function button(label, icon, action, className = "") {
   const b = el("button", undefined, `icon ${className}`);
