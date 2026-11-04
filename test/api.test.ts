@@ -126,7 +126,7 @@ describe("secret handling", () => {
     const lines: string[] = [];
     const log = new Logger((l) => lines.push(l));
     log.addSecret("ghs_secretvalue123");
-    log.error("failed", { error: new Error("token ghs_secretvalue123 rejected"), authorization: "Bearer abc", nested: { privateKey: "pem" } });
-    expect(JSON.parse(lines[0]!)).toMatchObject({ error: "token [redacted] rejected", authorization: "[redacted]", nested: { privateKey: "[redacted]" } });
+    log.error("failed", { error: new Error("token ghs_secretvalue123 rejected"), authorization: "Bearer abc", nested: { privateKey: "pem" }, detail: `sent gsch_${"A-z_9".repeat(8)}abc twice` });
+    expect(JSON.parse(lines[0]!)).toMatchObject({ error: "token [redacted] rejected", authorization: "[redacted]", nested: { privateKey: "[redacted]" }, detail: "sent [redacted] twice" });
   });
 });

@@ -3,10 +3,12 @@ export type Sink = (line: string) => void;
 
 const SENSITIVE_KEY = /token|authorization|secret|password|private.?key|jwt|cookie/i;
 const REDACTED = "[redacted]";
+/** The app keeps only hashes of API tokens, so it can't register their secrets; it recognizes them instead. */
+const API_TOKEN_SECRET = /gsch_[A-Za-z0-9_-]{43}/g;
 
 /**
  * JSON-lines logger. Every record passes through `redact`, the single chokepoint
- * that strips registered secret values and sensitive-looking keys.
+ * that strips registered secret values, API token secrets and sensitive-looking keys.
  */
 export class Logger {
   private secrets = new Set<string>();
@@ -23,7 +25,7 @@ export class Logger {
 
   redact(value: unknown): unknown {
     if (typeof value === "string") {
-      let out = value;
+      let out = value.replace(API_TOKEN_SECRET, REDACTED);
       for (const secret of this.secrets) out = out.split(secret).join(REDACTED);
       return out;
     }

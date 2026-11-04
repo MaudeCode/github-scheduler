@@ -1,9 +1,9 @@
 import type { Cron } from "croner";
 import { isTimeZone, nextOccurrence, parseCron } from "./cron";
-import type { ScheduleFields } from "./store";
+import { NO_PERMISSIONS, type Permissions, type ScheduleFields, type TokenFields } from "./store";
 
-export type FieldErrors = Partial<Record<keyof ScheduleFields, string>>;
-export type Validation = { ok: true; value: ScheduleFields } | { ok: false; errors: FieldErrors };
+export type FieldErrors<T = ScheduleFields> = Partial<Record<keyof T, string>>;
+export type Validation<T = ScheduleFields> = { ok: true; value: T } | { ok: false; errors: FieldErrors<T> };
 
 const WORKFLOW = /^(\d+|[A-Za-z0-9._-]+\.ya?ml)$/;
 /** Git's ref-name rules (git check-ref-format), minus a leading "-" or "/". Non-ASCII names are allowed. */
@@ -78,4 +78,44 @@ export function validateSchedule(body: unknown, canonicalRepository: (r: string)
 
   if (Object.keys(errors).length) return { ok: false, errors };
   return { ok: true, value: { name, repository: repository!, workflow, ref, inputs, cron, timezone } };
+}
+
+/**
+ * The single validator for API token writes. A permission left out means none. `repositories` must be
+ * sent, so leaving it out of an edit can't widen a token to every repository.
+ */
+export function validateToken(body: unknown, nameTaken: (name: string) => boolean, canonicalRepository: (r: string) => string | null): Validation<TokenFields> {
+  const input = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
+  const errors: FieldErrors<TokenFields> = {};
+
+  const name = text(input.name);
+  if (!name || name.length > 100) errors.name = "Enter a name of 1–100 characters";
+  else if (nameTaken(name)) errors.name = "Another active token has this name";
+
+  const permissions: Permissions = { ...NO_PERMISSIONS };
+  const rawPermissions = input.permissions ?? {};
+  if (typeof rawPermissions !== "object" || Array.isArray(rawPermissions)) {
+    errors.permissions = "Permissions must be a JSON object";
+  } else {
+    for (const [key, value] of Object.entries(rawPermissions)) {
+      const known = Object.hasOwn(NO_PERMISSIONS, key);
+      const valid = key === "create" ? typeof value === "boolean" : value === "none" || value === "own" || value === "all";
+      if (known && valid) Object.assign(permissions, { [key]: value });
+      else errors.permissions ??= `"${key.slice(0, 40)}" is not a permission or has an unknown value`;
+    }
+  }
+
+  let repositories: string[] | null = null;
+  if (input.repositories !== null) {
+    if (!Array.isArray(input.repositories) || input.repositories.length === 0) {
+      errors.repositories = "Send null for every repository the GitHub App is installed on, or a non-empty list";
+    } else {
+      const canonical = input.repositories.map((r) => canonicalRepository(text(r)));
+      if (canonical.includes(null)) errors.repositories = "Choose repositories the GitHub App is installed on";
+      repositories = [...new Set(canonical as string[])];
+    }
+  }
+
+  if (Object.keys(errors).length) return { ok: false, errors };
+  return { ok: true, value: { name, permissions, repositories } };
 }

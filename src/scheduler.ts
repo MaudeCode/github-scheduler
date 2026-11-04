@@ -45,9 +45,9 @@ export class Scheduler {
     if (count) this.log.warn("Marked interrupted dispatch attempts unknown", { count });
   }
 
-  create(fields: ScheduleFields): number {
+  create(fields: ScheduleFields, createdByTokenId: number | null): number {
     const now = this.now();
-    return this.store.insertSchedule(fields, now, this.next(fields, now), now);
+    return this.store.insertSchedule(fields, now, this.next(fields, now), now, createdByTokenId);
   }
 
   /** Edits keep pending timing unless the cron or time zone changes; then timing restarts from now. */

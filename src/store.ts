@@ -19,7 +19,25 @@ export type ScheduleRow = ScheduleFields & {
   nextRunAt: number | null;
   createdAt: number;
   updatedAt: number;
+  /** Null means the operator created it. */
+  createdByTokenId: number | null;
+  createdByToken: { name: string; revoked: boolean } | null;
 };
+
+/** What a permission reaches: nothing, the schedules this token created, or every schedule in its repositories. */
+export type Scope = "none" | "own" | "all";
+export type Permissions = { read: Scope; create: boolean; edit: Scope; pause: Scope; trigger: Scope; delete: Scope; attempts: Scope };
+export const NO_PERMISSIONS: Permissions = { read: "none", create: false, edit: "none", pause: "none", trigger: "none", delete: "none", attempts: "none" };
+
+export type TokenFields = {
+  name: string;
+  permissions: Permissions;
+  /** Null means every repository the GitHub App is installed on. */
+  repositories: string[] | null;
+};
+
+/** An unrevoked API token. Its hash stays in the database and never enters a row. */
+export type TokenRow = TokenFields & { id: number; createdAt: number; lastUsedAt: number | null };
 
 export type DispatchRequest = Pick<ScheduleFields, "repository" | "workflow" | "ref" | "inputs">;
 
@@ -125,10 +143,26 @@ const MIGRATIONS = [
   SCHEMA,
   // UI sessions survive restarts. Only a hash of the cookie value is stored.
   `CREATE TABLE sessions (id_hash TEXT PRIMARY KEY, identity TEXT NOT NULL, expires_at INTEGER NOT NULL);`,
+  // API tokens. Only a hash of the secret is stored; revoking keeps the row, so schedules can still name their creator.
+  `CREATE TABLE api_tokens (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     name TEXT NOT NULL,
+     token_hash TEXT NOT NULL UNIQUE,
+     permissions TEXT NOT NULL,
+     repositories TEXT,
+     created_at INTEGER NOT NULL,
+     last_used_at INTEGER,
+     revoked_at INTEGER
+   );
+   CREATE UNIQUE INDEX api_tokens_active_name ON api_tokens (name) WHERE revoked_at IS NULL;
+   ALTER TABLE schedules ADD COLUMN created_by_token_id INTEGER REFERENCES api_tokens(id);`,
 ];
 
-const SCHEDULE_COLUMNS = `id, name, repository, workflow, ref, inputs, cron, timezone, enabled,
-  cursor_at AS cursorAt, next_run_at AS nextRunAt, created_at AS createdAt, updated_at AS updatedAt`;
+const SCHEDULE_SELECT = `SELECT s.id, s.name, s.repository, s.workflow, s.ref, s.inputs, s.cron, s.timezone, s.enabled,
+  s.cursor_at AS cursorAt, s.next_run_at AS nextRunAt, s.created_at AS createdAt, s.updated_at AS updatedAt,
+  s.created_by_token_id AS createdByTokenId, t.name AS creatorName, t.revoked_at AS creatorRevokedAt
+  FROM schedules s LEFT JOIN api_tokens t ON t.id = s.created_by_token_id`;
+const TOKEN_COLUMNS = `id, name, permissions, repositories, created_at AS createdAt, last_used_at AS lastUsedAt`;
 const OCCURRENCE_COLUMNS = `o.id, o.schedule_id AS scheduleId, s.name AS scheduleName, o.kind, o.scheduled_at AS scheduledAt,
   o.status, o.retry_at AS retryAt, o.created_at AS createdAt`;
 const ATTEMPT_COLUMNS = `a.id, a.occurrence_id AS occurrenceId, a.state, a.request, a.created_at AS createdAt,
@@ -138,8 +172,20 @@ const ATTEMPT_COLUMNS = `a.id, a.occurrence_id AS occurrenceId, a.state, a.reque
 
 type Raw = Record<string, unknown>;
 
-function schedule(raw: Raw): ScheduleRow {
-  return { ...(raw as ScheduleRow), inputs: JSON.parse(raw.inputs as string), enabled: raw.enabled === 1 };
+function schedule({ creatorName, creatorRevokedAt, ...raw }: Raw): ScheduleRow {
+  return {
+    ...(raw as ScheduleRow),
+    inputs: JSON.parse(raw.inputs as string),
+    enabled: raw.enabled === 1,
+    createdByToken: creatorName === null ? null : { name: creatorName as string, revoked: creatorRevokedAt !== null },
+  };
+}
+function token(raw: Raw): TokenRow {
+  return {
+    ...(raw as TokenRow),
+    permissions: { ...NO_PERMISSIONS, ...JSON.parse(raw.permissions as string) },
+    repositories: raw.repositories === null ? null : JSON.parse(raw.repositories as string),
+  };
 }
 function attempt(raw: Raw): AttemptRow {
   return { ...(raw as AttemptRow), request: JSON.parse(raw.request as string) };
@@ -196,10 +242,52 @@ export class Store {
     this.db.query("DELETE FROM sessions WHERE id_hash = ?").run(idHash);
   }
 
+  // API tokens: every read and write below sees only unrevoked tokens.
+
+  listTokens(): TokenRow[] {
+    return this.db.query(`SELECT ${TOKEN_COLUMNS} FROM api_tokens WHERE revoked_at IS NULL ORDER BY name, id`).all().map((r) => token(r as Raw));
+  }
+
+  getToken(id: number): TokenRow | null {
+    const raw = this.db.query(`SELECT ${TOKEN_COLUMNS} FROM api_tokens WHERE id = ? AND revoked_at IS NULL`).get(id);
+    return raw ? token(raw as Raw) : null;
+  }
+
+  tokenByHash(hash: string): TokenRow | null {
+    const raw = this.db.query(`SELECT ${TOKEN_COLUMNS} FROM api_tokens WHERE token_hash = ? AND revoked_at IS NULL`).get(hash);
+    return raw ? token(raw as Raw) : null;
+  }
+
+  insertToken(f: TokenFields, hash: string, now: number): TokenRow {
+    const raw = this.db
+      .query(`INSERT INTO api_tokens (name, token_hash, permissions, repositories, created_at) VALUES (?, ?, ?, ?, ?) RETURNING ${TOKEN_COLUMNS}`)
+      .get(f.name, hash, JSON.stringify(f.permissions), f.repositories && JSON.stringify(f.repositories), now);
+    return token(raw as Raw);
+  }
+
+  updateToken(id: number, f: TokenFields): void {
+    this.db
+      .query("UPDATE api_tokens SET name = ?, permissions = ?, repositories = ? WHERE id = ? AND revoked_at IS NULL")
+      .run(f.name, JSON.stringify(f.permissions), f.repositories && JSON.stringify(f.repositories), id);
+  }
+
+  setTokenHash(id: number, hash: string): void {
+    this.db.query("UPDATE api_tokens SET token_hash = ? WHERE id = ? AND revoked_at IS NULL").run(hash, id);
+  }
+
+  revokeToken(id: number, now: number): boolean {
+    return this.db.query("UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL").run(now, id).changes === 1;
+  }
+
+  /** Record a use, unless one was recorded within the interval. */
+  touchToken(id: number, now: number, minIntervalMs: number): void {
+    this.db.query("UPDATE api_tokens SET last_used_at = ? WHERE id = ? AND (last_used_at IS NULL OR last_used_at <= ?)").run(now, id, now - minIntervalMs);
+  }
+
   // Schedules
 
   listSchedules(): ScheduleRow[] {
-    return this.db.query(`SELECT ${SCHEDULE_COLUMNS} FROM schedules ORDER BY name, id`).all().map((r) => schedule(r as Raw));
+    return this.db.query(`${SCHEDULE_SELECT} ORDER BY s.name, s.id`).all().map((r) => schedule(r as Raw));
   }
 
   enabledScheduleIds(): number[] {
@@ -207,17 +295,17 @@ export class Store {
   }
 
   getSchedule(id: number): ScheduleRow | null {
-    const raw = this.db.query(`SELECT ${SCHEDULE_COLUMNS} FROM schedules WHERE id = ?`).get(id);
+    const raw = this.db.query(`${SCHEDULE_SELECT} WHERE s.id = ?`).get(id);
     return raw ? schedule(raw as Raw) : null;
   }
 
-  insertSchedule(f: ScheduleFields, cursorAt: number, nextRunAt: number | null, now: number): number {
+  insertSchedule(f: ScheduleFields, cursorAt: number, nextRunAt: number | null, now: number, createdByTokenId: number | null): number {
     const row = this.db
       .query(
-        `INSERT INTO schedules (name, repository, workflow, ref, inputs, cron, timezone, enabled, cursor_at, next_run_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?) RETURNING id`,
+        `INSERT INTO schedules (name, repository, workflow, ref, inputs, cron, timezone, enabled, cursor_at, next_run_at, created_at, updated_at, created_by_token_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?) RETURNING id`,
       )
-      .get(f.name, f.repository, f.workflow, f.ref, JSON.stringify(f.inputs), f.cron, f.timezone, cursorAt, nextRunAt, now, now) as {
+      .get(f.name, f.repository, f.workflow, f.ref, JSON.stringify(f.inputs), f.cron, f.timezone, cursorAt, nextRunAt, now, now, createdByTokenId) as {
       id: number;
     };
     return row.id;
@@ -346,15 +434,14 @@ export class Store {
     this.db.query("UPDATE occurrences SET status = 'missed', retry_at = NULL WHERE id = ? AND status = 'claimed'").run(occurrenceId);
   }
 
-  listOccurrences(opts: { scheduleId?: number; limit: number }): OccurrenceRow[] {
-    const where = opts.scheduleId === undefined ? "" : "WHERE o.schedule_id = ?";
-    const params = opts.scheduleId === undefined ? [opts.limit] : [opts.scheduleId, opts.limit];
+  listOccurrences(opts: { scheduleIds?: number[]; limit: number }): OccurrenceRow[] {
+    const where = opts.scheduleIds ? `WHERE o.schedule_id IN (${opts.scheduleIds.map(() => "?").join(",")})` : "";
     return this.db
       .query(
         `SELECT ${OCCURRENCE_COLUMNS} FROM occurrences o JOIN schedules s ON s.id = o.schedule_id ${where}
          ORDER BY o.scheduled_at DESC, o.id DESC LIMIT ?`,
       )
-      .all(...params) as OccurrenceRow[];
+      .all(...(opts.scheduleIds ?? []), opts.limit) as OccurrenceRow[];
   }
 
   getOccurrence(id: number): OccurrenceRow | null {

@@ -76,14 +76,16 @@ Every secret can be given directly or as `<NAME>_FILE` pointing at a file.
 | `OIDC_ALLOWED_GROUPS` | — | Comma-separated groups. Only users whose `groups` claim contains one of them can sign in. |
 | `PUBLIC_URL` | — | External base URL, e.g. `https://scheduler.example.com`. The redirect URI is `PUBLIC_URL/auth/oidc/callback`. |
 
-Logs are JSON lines on stdout. Registered secrets (operator token, private key, App JWTs, installation tokens, OIDC client secret) and credential-named fields are redacted before writing.
+Logs are JSON lines on stdout. Registered secrets (operator token, private key, App JWTs, installation tokens, OIDC client secret), anything shaped like an API token secret, and credential-named fields are redacted before writing.
 
 ## Signing in
 
 The UI offers up to two ways to sign in, and both create the same 12-hour session cookie (HttpOnly, SameSite=Strict, Secure unless `COOKIE_SECURE=false`). Sessions are stored in the database (only a hash of the cookie value), so restarts and image updates keep you signed in.
 
-- **Operator token.** Always available. It is also the only API credential (`Authorization: Bearer`), and the break-glass sign-in when the identity provider is down.
+- **Operator token.** Always available. It also works as an API credential (`Authorization: Bearer`), and is the break-glass sign-in when the identity provider is down.
 - **Pocket ID (OIDC).** Shown when `OIDC_ISSUER_URL` is set. The service uses the authorization code flow with PKCE (S256), state and nonce, and verifies the ID token's signature against the provider's JWKS, plus its issuer, audience and expiry. Login state is single-use and expires after 10 minutes. A user outside `OIDC_ALLOWED_GROUPS` is refused. Provider tokens are not stored and are not accepted by the API. Sign-out ends the local session only.
+
+[API tokens](#api-tokens) can't sign in: they are refused at the sign-in form and get the sign-in page.
 
 If the provider is unreachable, "Sign in with Pocket ID" shows an error while token sign-in and `/readyz` keep working.
 
@@ -140,11 +142,11 @@ On the History page (`/history`), an unknown attempt offers:
 
 ## API
 
-All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's session cookie with `Content-Type: application/json`). Responses are JSON, except `/api/events`. The UI pages embed their data, so they show it without waiting for a request: `/` its schedules, and `/history?schedule=<id>` the runs of that schedule, or of all of them without a valid ID. Validation errors return `400` with `{"error", "fields": {"<field>": "<message>"}}`.
+All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's session cookie with `Content-Type: application/json`), or an [API token](#api-tokens) where its permissions allow. Responses are JSON, except `/api/events`. The UI pages embed their data, so they show it without waiting for a request: `/` its schedules, and `/history?schedule=<id>` the runs of that schedule, or of all of them without a valid ID. Validation errors return `400` with `{"error", "fields": {"<field>": "<message>"}}`.
 
 | Method and path | Purpose |
 |---|---|
-| `GET /api/meta` | Configured repositories, time zones, catch-up window. |
+| `GET /api/meta` | Configured repositories, time zones, catch-up window, and who is calling (`session`). |
 | `GET /api/schedules` | Schedules with next run, state, and last occurrence. |
 | `POST /api/schedules` | Create. Body: `name`, `repository`, `workflow` (file name or ID), `ref`, `cron`, `timezone`, `inputs` (object of string/number/boolean, at most 25). |
 | `GET /api/schedules/:id` | One schedule and its last 50 occurrences. |
@@ -156,6 +158,11 @@ All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's ses
 | `GET /api/events` | Server-sent events: a `change` event after anything is written (an API write or a scheduler tick that changed state). The UI reloads its lists on each one. |
 | `POST /api/attempts/:id/reconcile` | Look for the run of an unknown or unlinked accepted attempt. |
 | `POST /api/attempts/:id/resolve` | Body `{"outcome":"not_dispatched"}` or `{"outcome":"dispatched","runId":123}`. |
+| `GET /api/tokens` | Unrevoked API tokens. Operator only, like every `/api/tokens` route. |
+| `POST /api/tokens` | Issue a token. Returns `{token, secret}`. |
+| `PUT /api/tokens/:id` | Replace `name`, `permissions` and `repositories`. |
+| `POST /api/tokens/:id/regenerate` | Replace the secret. Returns `{token, secret}`. |
+| `DELETE /api/tokens/:id` | Revoke. |
 | `GET /healthz` | Liveness, no auth. |
 | `GET /readyz` | Database reachable, last tick time; no auth. |
 
@@ -164,6 +171,38 @@ curl -H "Authorization: Bearer $OPERATOR_TOKEN" -H "Content-Type: application/js
   -d '{"name":"Nightly","repository":"example-org/api","workflow":"nightly.yml","ref":"main","cron":"0 3 * * *","timezone":"Europe/Berlin","inputs":{"suite":"full"}}' \
   http://localhost:8080/api/schedules
 ```
+
+## API tokens
+
+The operator can issue any number of API tokens, so an agent gets its own credential with only the access it needs. Use one as `Authorization: Bearer gsch_...`. A token works on `/api` only: it can't open a UI session or load a page, and it can't manage tokens. `/api/tokens` always returns `403` to an API token, since one that could manage tokens could grant itself anything.
+
+```sh
+curl -H "Authorization: Bearer $OPERATOR_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"release-agent","permissions":{"read":"own","create":true,"trigger":"own"},"repositories":["example-org/api"]}' \
+  http://localhost:8080/api/tokens
+```
+
+The secret appears only in the response to `POST /api/tokens` and `POST /api/tokens/:id/regenerate`. Only its SHA-256 hash is stored, so a lost secret can't be recovered, only regenerated. Regenerating stops the old secret at once and keeps the token's ID, settings and schedules. Changes to a token apply from its next request, and end any event stream it has open. `lastUsedAt` is updated at most once a minute per token.
+
+**Permissions.** A permission left out means none, so a new token can do nothing until granted.
+
+| Permission | Values | Grants |
+|---|---|---|
+| `read` | `none`, `own`, `all` | Schedules, occurrences, and the event stream. |
+| `create` | `true`, `false` | Creating schedules. |
+| `edit` | `none`, `own`, `all` | Changing a schedule's fields. |
+| `pause` | `none`, `own`, `all` | Pause and resume. |
+| `trigger` | `none`, `own`, `all` | Manual dispatch. |
+| `delete` | `none`, `own`, `all` | Deleting a schedule and its history. |
+| `attempts` | `none`, `own`, `all` | Reconciling and resolving attempts. |
+
+`own` means schedules this token created; `createdByToken` on a schedule names its creator and is `null` when the operator created it. The workflow and ref lists need `create` or `edit` to be granted. `GET /api/meta` and `GET /api/cron-preview` work for any token.
+
+**Repositories.** `repositories` is required: `null` means every repository the GitHub App is installed on, and otherwise it is a non-empty list of installed repositories. The list bounds everything. A schedule in another repository is out of reach whatever the permissions say, and that repository can't be chosen for a new or edited schedule or listed in `GET /api/meta`, `/api/workflows` or `/api/refs`.
+
+**Refusals.** A permission that isn't granted returns `403` naming it. A schedule the token can't read (outside its repositories, or not covered by `read`) returns the same `404` as a missing one, whatever the action. A schedule it can read but can't act on returns `403`. So `read` also limits every other permission: `edit: "all"` with `read: "own"` reaches only the token's own schedules.
+
+**Revoking.** `DELETE /api/tokens/:id` stops the secret at once and frees the name. Schedules don't depend on any token, so narrowing or revoking one leaves its schedules running. They keep showing its name, with `revoked: true` in `createdByToken`, and the operator can still manage them.
 
 ## Persistence and backup
 

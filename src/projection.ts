@@ -1,5 +1,5 @@
 import { formatLocal } from "./cron";
-import type { AttemptRow, AttemptState, OccurrenceRow, ScheduleRow, Store } from "./store";
+import type { AttemptRow, AttemptState, OccurrenceRow, ScheduleRow, Store, TokenRow } from "./store";
 
 /** Server-owned presentation state. The UI renders these fields and makes no status decisions. */
 export type Tone = "ok" | "pending" | "warn" | "error" | "neutral";
@@ -72,7 +72,7 @@ export function occurrenceViews(store: Store, rows: OccurrenceRow[]): Occurrence
 }
 
 export function scheduleView(store: Store, s: ScheduleRow) {
-  const [last] = occurrenceViews(store, store.listOccurrences({ scheduleId: s.id, limit: 1 }));
+  const [last] = occurrenceViews(store, store.listOccurrences({ scheduleIds: [s.id], limit: 1 }));
   return {
     id: s.id,
     name: s.name,
@@ -87,7 +87,12 @@ export function scheduleView(store: Store, s: ScheduleRow) {
     nextRunAt: iso(s.nextRunAt),
     nextRunLocal: s.nextRunAt === null ? null : formatLocal(s.nextRunAt, s.timezone),
     lastOccurrence: last ?? null,
+    createdByToken: s.createdByToken,
     createdAt: iso(s.createdAt),
     updatedAt: iso(s.updatedAt),
   };
+}
+
+export function tokenView(t: TokenRow) {
+  return { id: t.id, name: t.name, permissions: t.permissions, repositories: t.repositories, createdAt: iso(t.createdAt), lastUsedAt: iso(t.lastUsedAt) };
 }

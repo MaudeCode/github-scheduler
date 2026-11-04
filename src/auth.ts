@@ -1,13 +1,25 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import type { Store } from "./store";
+import type { Store, TokenRow } from "./store";
 
 const COOKIE = "gs_session";
 const SESSION_MS = 12 * 60 * 60_000;
 
+const TOKEN_TOUCH_MS = 60_000;
+
 const digest = (v: string) => createHash("sha256").update(v).digest();
+const digestHex = (v: string) => digest(v).toString("hex");
+
+/** A new API token secret and the hash to store; the secret is never kept. */
+export function mintTokenSecret(): { secret: string; hash: string } {
+  const secret = `gsch_${randomBytes(32).toString("base64url")}`;
+  return { secret, hash: digestHex(secret) };
+}
 
 /** How a UI session was created: the operator token, or an OIDC sign-in. */
 export type Identity = { method: "token" } | { method: "oidc"; subject: string; name: string };
+
+/** Who is calling: the operator, by bearer token or UI session, or an API token. */
+export type Principal = { kind: "operator"; via: "bearer" | "session" } | { kind: "token"; token: TokenRow };
 
 export function readCookie(req: Request, name: string): string | null {
   const cookie = req.headers.get("cookie") ?? "";
@@ -24,9 +36,10 @@ export function cookieHeader(
 }
 
 /**
- * Operator authentication for both UI and API: a bearer token, or a session cookie issued
- * after signing in with the token or through OIDC. Sessions are stored in the database by
- * the hash of their cookie value, so they survive restarts.
+ * Authentication for both UI and API. The operator uses a bearer token, or a session cookie
+ * issued after signing in with the token or through OIDC. Sessions are stored in the database
+ * by the hash of their cookie value, so they survive restarts. API tokens are bearer-only, so
+ * they can't open a session.
  */
 export class Auth {
   private expected: Buffer;
@@ -46,15 +59,22 @@ export class Auth {
 
   identity(req: Request): Identity | null {
     const id = readCookie(req, COOKIE);
-    const identity = id && this.store.getSession(digest(id).toString("hex"), this.now());
+    const identity = id && this.store.getSession(digestHex(id), this.now());
     return identity ? (JSON.parse(identity) as Identity) : null;
   }
 
-  /** How the request authenticated, or null. Only the operator token is accepted as a bearer. */
-  authenticate(req: Request): "bearer" | "session" | null {
+  /** Who the request authenticated as, or null. A bearer is the operator token first, then an unrevoked API token. */
+  authenticate(req: Request): Principal | null {
     const header = req.headers.get("authorization");
-    if (header?.startsWith("Bearer ")) return this.checkToken(header.slice(7)) ? "bearer" : null;
-    return this.identity(req) ? "session" : null;
+    if (header?.startsWith("Bearer ")) {
+      const bearer = header.slice(7);
+      if (this.checkToken(bearer)) return { kind: "operator", via: "bearer" };
+      const token = this.store.tokenByHash(digestHex(bearer));
+      if (!token) return null;
+      this.store.touchToken(token.id, this.now(), TOKEN_TOUCH_MS);
+      return { kind: "token", token };
+    }
+    return this.identity(req) ? { kind: "operator", via: "session" } : null;
   }
 
   private cookie(value: string, maxAgeSeconds: number): string {
@@ -63,13 +83,13 @@ export class Auth {
 
   startSession(identity: Identity): string {
     const id = randomBytes(32).toString("base64url");
-    this.store.insertSession(digest(id).toString("hex"), JSON.stringify(identity), this.now() + SESSION_MS, this.now());
+    this.store.insertSession(digestHex(id), JSON.stringify(identity), this.now() + SESSION_MS, this.now());
     return this.cookie(id, SESSION_MS / 1000);
   }
 
   endSession(req: Request): string {
     const id = readCookie(req, COOKIE);
-    if (id) this.store.deleteSession(digest(id).toString("hex"));
+    if (id) this.store.deleteSession(digestHex(id));
     return this.cookie("", 0);
   }
 }
