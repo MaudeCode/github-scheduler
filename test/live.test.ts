@@ -79,18 +79,38 @@ describe("the /history filter", () => {
   });
 });
 
+test("/tokens arrives with tokens embedded, without secrets or hashes, and stored text can't break out; signed out it is the login page", async () => {
+  h = harness();
+  const created = await h.call("POST", "/api/tokens", { name: "</script><img src=x onerror=alert(1)>$`", permissions: { read: "own" }, repositories: null });
+  const { token_hash: hash } = h.app.store.db.query("SELECT token_hash FROM api_tokens").get() as { token_hash: string };
+
+  const page = await h.call("GET", "/tokens");
+  expect(page.status).toBe(200);
+  expect(firstView(page.text).tokens).toEqual([created.body.token]);
+  expect(page.text).not.toContain(created.body.secret);
+  expect(page.text).not.toContain(hash);
+
+  const signedOut = await h.app.fetch(new Request("http://scheduler.test/tokens"));
+  const login = await signedOut.text();
+  expect(login).toContain('action="/login"');
+  expect(login).not.toContain('id="first-view"');
+});
+
 test("every page has the same header, marking itself as the current page", async () => {
   h = harness();
   const header = async (path: string) => (await h.call("GET", path)).text.match(/<header.*?<\/header>/s)?.[0] ?? "";
+  const links = '<a href="/">Schedules</a><a href="/history">History</a><a href="/tokens">Tokens</a>';
   const schedules = await header("/");
-  const history = await header("/history");
-  expect(schedules).toContain('<a href="/" aria-current="page">Schedules</a><a href="/history">History</a>');
-  expect(history).toContain('<a href="/">Schedules</a><a href="/history" aria-current="page">History</a>');
-  expect(history.replace(' aria-current="page"', "")).toBe(schedules.replace(' aria-current="page"', ""));
+  expect(schedules).toContain(links.replace('href="/">', 'href="/" aria-current="page">'));
   expect(schedules).toContain('action="/logout"');
+  for (const path of ["/history", "/tokens"]) {
+    const page = await header(path);
+    expect(page).toContain(links.replace(`href="${path}">`, `href="${path}" aria-current="page">`));
+    expect(page.replace(' aria-current="page"', "")).toBe(schedules.replace(' aria-current="page"', ""));
+  }
 });
 
-test.each(["/", "/history"])("the icons %s references are in a sprite served as SVG", async (path) => {
+test.each(["/", "/history", "/tokens"])("the icons %s references are in a sprite served as SVG", async (path) => {
   h = harness();
   const icons = [...(await h.call("GET", path)).text.matchAll(/\/icons\.svg#([\w-]+)/g)].map((m) => m[1]);
   expect(icons.length).toBeGreaterThan(0);
@@ -99,7 +119,7 @@ test.each(["/", "/history"])("the icons %s references are in a sprite served as 
   for (const icon of icons) expect(sprite.text).toContain(`<symbol id="${icon}"`);
 });
 
-test.each(["/", "/history"])("the scripts %s loads are served, including what they import", async (path) => {
+test.each(["/", "/history", "/tokens"])("the scripts %s loads are served, including what they import", async (path) => {
   h = harness();
   const [, entry] = (await h.call("GET", path)).text.match(/<script type="module" src="([^"]+)"/) ?? [];
   const script = await h.call("GET", entry ?? "/missing");
@@ -125,6 +145,21 @@ test("an open event stream is told about API writes and scheduler ticks that cha
 
   h.clock.advance(MINUTE);
   await h.tick(); // the minute's occurrence is dispatched
+  expect(await next()).toStartWith("event: change\n");
+});
+
+test("an open event stream learns of a token's new last-used time at the next tick", async () => {
+  h = harness();
+  const created = await h.call("POST", "/api/tokens", { name: "agent", repositories: null });
+  const res = await h.app.fetch(new Request("http://scheduler.test/api/events", { headers: { authorization: `Bearer ${OPERATOR_TOKEN}` } }));
+  reader = res.body!.getReader();
+  await next(); // the retry line
+
+  await h.tick();
+  expect(await next()).toBe("timeout");
+
+  await h.call("GET", "/api/meta", undefined, { authorization: `Bearer ${created.body.secret}` });
+  await h.tick();
   expect(await next()).toStartWith("event: change\n");
 });
 

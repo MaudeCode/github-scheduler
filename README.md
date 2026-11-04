@@ -142,7 +142,7 @@ On the History page (`/history`), an unknown attempt offers:
 
 ## API
 
-All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's session cookie with `Content-Type: application/json`), or an [API token](#api-tokens) where its permissions allow. Responses are JSON, except `/api/events`. The UI pages embed their data, so they show it without waiting for a request: `/` its schedules, and `/history?schedule=<id>` the runs of that schedule, or of all of them without a valid ID. Validation errors return `400` with `{"error", "fields": {"<field>": "<message>"}}`.
+All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's session cookie with `Content-Type: application/json`), or an [API token](#api-tokens) where its permissions allow. Responses are JSON, except `/api/events`. The UI pages embed their data, so they show it without waiting for a request: `/` its schedules, `/history?schedule=<id>` the runs of that schedule, or of all of them without a valid ID, and `/tokens` the API tokens, never their secrets. Validation errors return `400` with `{"error", "fields": {"<field>": "<message>"}}`.
 
 | Method and path | Purpose |
 |---|---|
@@ -174,7 +174,7 @@ curl -H "Authorization: Bearer $OPERATOR_TOKEN" -H "Content-Type: application/js
 
 ## API tokens
 
-The operator can issue any number of API tokens, so an agent gets its own credential with only the access it needs. Use one as `Authorization: Bearer gsch_...`. A token works on `/api` only: it can't open a UI session or load a page, and it can't manage tokens. `/api/tokens` always returns `403` to an API token, since one that could manage tokens could grant itself anything.
+The operator can issue any number of API tokens, so an agent gets its own credential with only the access it needs. The Tokens page (`/tokens`) creates, edits, regenerates and revokes them; the API below does the same. Use one as `Authorization: Bearer gsch_...`. A token works on `/api` only: it can't open a UI session or load a page, and it can't manage tokens. `/api/tokens` always returns `403` to an API token, since one that could manage tokens could grant itself anything.
 
 ```sh
 curl -H "Authorization: Bearer $OPERATOR_TOKEN" -H "Content-Type: application/json" \
@@ -182,7 +182,7 @@ curl -H "Authorization: Bearer $OPERATOR_TOKEN" -H "Content-Type: application/js
   http://localhost:8080/api/tokens
 ```
 
-The secret appears only in the response to `POST /api/tokens` and `POST /api/tokens/:id/regenerate`. Only its SHA-256 hash is stored, so a lost secret can't be recovered, only regenerated. Regenerating stops the old secret at once and keeps the token's ID, settings and schedules. Changes to a token apply from its next request, and end any event stream it has open. `lastUsedAt` is updated at most once a minute per token.
+The secret appears only in the response to `POST /api/tokens` and `POST /api/tokens/:id/regenerate`. Only its SHA-256 hash is stored, so a lost secret can't be recovered, only regenerated. Regenerating stops the old secret at once and keeps the token's ID, settings and schedules. Changes to a token apply from its next request, and end any event stream it has open. `lastUsedAt` is updated at most once a minute per token, and an open Tokens page shows it after the next scheduler tick.
 
 **Permissions.** A permission left out means none, so a new token can do nothing until granted.
 

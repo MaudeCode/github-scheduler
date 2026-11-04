@@ -15,6 +15,7 @@ const STATIC: Record<string, string> = {
   "/app.js": "text/javascript",
   "/common.js": "text/javascript",
   "/history.js": "text/javascript",
+  "/tokens.js": "text/javascript",
   "/style.css": "text/css",
   "/icons.svg": "image/svg+xml",
   "/favicon.png": "image/png",
@@ -225,6 +226,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         return { schedules: schedulesView(), filter, occurrences: historyView(filter === null ? undefined : [filter]) };
       },
     },
+    "/tokens": { file: "tokens.html", label: "Tokens", data: () => ({ tokens: store.listTokens().map(tokenView) }) },
   };
 
   /** The header of every signed-in page. */

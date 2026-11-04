@@ -43,7 +43,7 @@
     <!--data-->
 
     <dialog id="editor" aria-labelledby="editor-heading">
-      <form id="schedule-form" novalidate>
+      <form novalidate>
         <h2 id="editor-heading">New schedule</h2>
         <label for="f-name">Name</label>
         <input id="f-name" name="name" required maxlength="100" autocomplete="off" data-1p-ignore />
@@ -116,7 +116,7 @@
 
         <div class="actions">
           <button type="submit" class="icon" aria-label="Save" title="Save"><svg aria-hidden="true"><use href="/icons.svg#save"></use></svg></button>
-          <button type="button" class="icon quiet" id="cancel-edit" aria-label="Cancel" title="Cancel"><svg aria-hidden="true"><use href="/icons.svg#x"></use></svg></button>
+          <button type="button" class="icon quiet" data-cancel aria-label="Cancel" title="Cancel"><svg aria-hidden="true"><use href="/icons.svg#x"></use></svg></button>
         </div>
       </form>
     </dialog>
