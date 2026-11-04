@@ -1,0 +1,122 @@
+import { createMcpHandler, fromJsonSchema, McpServer } from "@modelcontextprotocol/server";
+import type { Logger } from "./log";
+
+type Args = Record<string, unknown>;
+
+const INSTRUCTIONS =
+  "Manages cron schedules that dispatch GitHub Actions workflows. To add a schedule: call list_repositories, then list_workflows and list_refs for the repository, then preview_cron to check the timing, then create_schedule. A refused call returns the API's JSON error, which names any permission this token lacks; the operator grants permissions.";
+
+const ID = { type: "integer", minimum: 1 };
+const REPOSITORY = { type: "string", description: "owner/repo, as list_repositories returns it" };
+const CRON = { type: "string", description: "Five-field cron expression" };
+const TIMEZONE = { type: "string", description: "IANA time zone, such as Europe/Berlin" };
+const SCHEDULE = {
+  name: { type: "string" },
+  repository: REPOSITORY,
+  workflow: { type: "string", description: "The value of a workflow from list_workflows" },
+  ref: { type: "string", description: "Branch or tag from list_refs" },
+  cron: CRON,
+  timezone: TIMEZONE,
+  inputs: { type: "object", description: "workflow_dispatch inputs", additionalProperties: { type: ["string", "number", "boolean"] } },
+};
+const SCHEDULE_REQUIRED = ["name", "repository", "workflow", "ref", "cron", "timezone"];
+
+type Tool = {
+  /** The API route. `:id` comes from the `id` argument; the rest are the query of a GET and otherwise the JSON body. */
+  route: string;
+  description: string;
+  properties?: Record<string, object>;
+  required?: string[];
+  readOnly?: boolean;
+  destructive?: boolean;
+  view?(body: Args): unknown;
+};
+
+const byId = { properties: { id: ID }, required: ["id"] };
+const repositoryOnly = { properties: { repository: REPOSITORY }, required: ["repository"], readOnly: true };
+
+const TOOLS: Record<string, Tool> = {
+  list_repositories: {
+    route: "GET /api/meta",
+    description: "Repositories this token can schedule.",
+    readOnly: true,
+    view: ({ repositories, repositoriesError }) => ({ repositories, repositoriesError }),
+  },
+  list_workflows: { route: "GET /api/workflows", description: "Workflows in a repository. Needs the create or edit permission.", ...repositoryOnly },
+  list_refs: { route: "GET /api/refs", description: "Branches and tags in a repository. Needs the create or edit permission.", ...repositoryOnly },
+  preview_cron: {
+    route: "GET /api/cron-preview",
+    description: "The next three runs of a cron expression in a time zone.",
+    properties: { cron: CRON, timezone: TIMEZONE },
+    required: ["cron", "timezone"],
+    readOnly: true,
+  },
+  list_schedules: { route: "GET /api/schedules", description: "Schedules with next run, state and last occurrence.", readOnly: true },
+  get_schedule: { route: "GET /api/schedules/:id", description: "One schedule and its last 50 occurrences.", ...byId, readOnly: true },
+  create_schedule: {
+    route: "POST /api/schedules",
+    description: "Create a schedule. Safe to retry: this token's name finds a schedule from an earlier try, and different fields under that name are refused.",
+    properties: SCHEDULE,
+    required: SCHEDULE_REQUIRED,
+  },
+  update_schedule: {
+    route: "PUT /api/schedules/:id",
+    description: "Replace a schedule's fields. Inputs left out are cleared.",
+    properties: { id: ID, ...SCHEDULE },
+    required: ["id", ...SCHEDULE_REQUIRED],
+  },
+  pause_schedule: { route: "POST /api/schedules/:id/pause", description: "Stop a schedule dispatching.", ...byId },
+  resume_schedule: { route: "POST /api/schedules/:id/resume", description: "Resume a paused schedule from its next future run.", ...byId },
+  trigger_schedule: { route: "POST /api/schedules/:id/trigger", description: "Dispatch a schedule now. Works on a paused schedule.", ...byId },
+  delete_schedule: { route: "DELETE /api/schedules/:id", description: "Delete a schedule and its history.", ...byId, destructive: true },
+  list_occurrences: {
+    route: "GET /api/occurrences",
+    description: "Dispatch history, newest first.",
+    properties: { scheduleId: ID, limit: { type: "integer", minimum: 1, maximum: 500, description: "Defaults to 100" } },
+    readOnly: true,
+  },
+  reconcile_attempt: { route: "POST /api/attempts/:id/reconcile", description: "Look for the run of an unknown or unlinked accepted attempt.", ...byId },
+  resolve_attempt: {
+    route: "POST /api/attempts/:id/resolve",
+    description: "Settle an unknown attempt: not_dispatched records that no run exists, dispatched links the run with this runId.",
+    properties: { id: ID, outcome: { type: "string", enum: ["not_dispatched", "dispatched"] }, runId: ID },
+    required: ["id", "outcome"],
+  },
+};
+
+const textResult = (text: string, isError?: true) => ({ content: [{ type: "text" as const, text }], isError });
+
+/**
+ * The /mcp handler. Tools hold no logic: each becomes an internal request carrying the caller's own
+ * Authorization header, so permissions, repository rules and limits apply once, in the API.
+ */
+export function createMcp(respond: (req: Request) => Promise<Response>, version: string, log: Logger) {
+  const { fetch } = createMcpHandler(
+    ({ requestInfo }) => {
+      const server = new McpServer({ name: "github-scheduler", version }, { instructions: INSTRUCTIONS });
+      for (const [name, { route, description, properties = {}, required = [], readOnly, destructive, view }] of Object.entries(TOOLS)) {
+        const annotations = { ...(readOnly && { readOnlyHint: true }), ...(destructive && { destructiveHint: true }) };
+        const inputSchema = fromJsonSchema<Args>({ type: "object", properties, required, additionalProperties: false });
+        server.registerTool(name, { description, inputSchema, annotations }, async (args) => {
+          const [method, path] = route.split(" ") as [string, string];
+          const { id, ...rest } = args;
+          const url = new URL(path.replace(":id", String(id)), requestInfo!.url);
+          if (method === "GET") for (const [key, value] of Object.entries(rest)) url.searchParams.set(key, String(value));
+          const res = await respond(
+            new Request(url, {
+              method,
+              headers: { authorization: requestInfo!.headers.get("authorization")!, "content-type": "application/json" },
+              body: method === "GET" ? undefined : JSON.stringify(rest),
+            }),
+          );
+          const text = await res.text();
+          if (!res.ok) return textResult(text, true);
+          return textResult(view ? JSON.stringify(view(JSON.parse(text))) : text || "Done");
+        });
+      }
+      return server;
+    },
+    { legacy: "stateless", responseMode: "json", onerror: (error) => log.warn("MCP request failed", { error }) },
+  );
+  return fetch;
+}

@@ -3,6 +3,7 @@ import { Auth, mintTokenSecret, type Identity, type Principal } from "./auth";
 import type { Config } from "./config";
 import { GitHubClient, GitHubError } from "./github";
 import { Logger } from "./log";
+import { createMcp } from "./mcp";
 import { CALLBACK_PATH, Oidc } from "./oidc";
 import { occurrenceViews, scheduleView, tokenView } from "./projection";
 import { occurrences, parseCron, runsCloserThan } from "./cron";
@@ -583,6 +584,13 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       const firstView = { session: sessionView(auth.identity(req) ?? { method: "token" }), version: config.version, ...signedInPage.data(url) };
       return page(signedInPage.file, 200, undefined, firstView, header(path));
     }
+    if (path === "/mcp") {
+      const principal = auth.authenticate(req);
+      if (!principal || (principal.kind === "operator" && principal.via === "session")) return json({ error: "Authentication required" }, 401, { "WWW-Authenticate": "Bearer" });
+      // The only callers in scope are command-line agents, which send no Origin; browsers have no reason to reach this.
+      if (req.headers.has("origin")) return json({ error: "Requests with an Origin header are not allowed" }, 403);
+      return mcp(req);
+    }
     if (path.startsWith("/api/")) {
       const principal = auth.authenticate(req);
       if (!principal) return json({ error: "Authentication required" }, 401, { "WWW-Authenticate": "Bearer" });
@@ -607,20 +615,31 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return new Response(html, { status, headers: { "Content-Type": "text/html; charset=utf-8" } });
   }
 
-  async function fetch(req: Request): Promise<Response> {
-    const started = performance.now();
-    const path = new URL(req.url).pathname;
+  /**
+   * `route` with its errors turned into responses, then open pages told of any write. MCP tools come through
+   * here but not `fetch`, so they log no request line of their own. They need the `publish` here: a legacy
+   * MCP client's response is a stream that `fetch` gets back before the tool has run.
+   */
+  async function respond(req: Request): Promise<Response> {
     let res: Response;
     try {
       res = await route(req);
     } catch (err) {
       if (err instanceof HttpError) res = json(err.body, err.status);
       else {
-        log.error("Request failed", { method: req.method, path, error: err });
+        log.error("Request failed", { method: req.method, path: new URL(req.url).pathname, error: err });
         res = json({ error: "Internal error" }, 500);
       }
     }
     if (req.method !== "GET") publish();
+    return res;
+  }
+  const mcp = createMcp(respond, config.version, log);
+
+  async function fetch(req: Request): Promise<Response> {
+    const started = performance.now();
+    const path = new URL(req.url).pathname;
+    const res = await respond(req);
     for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.headers.set(k, v);
     if (path !== "/healthz" && path !== "/readyz") {
       log.info("request", { method: req.method, path, status: res.status, ms: Math.round(performance.now() - started) });
