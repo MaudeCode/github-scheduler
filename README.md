@@ -147,6 +147,9 @@ All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's ses
 | Method and path | Purpose |
 |---|---|
 | `GET /api/meta` | Configured repositories, time zones, catch-up window, and who is calling (`session`). |
+| `GET /api/workflows?repository=` | The repository's active workflows, for a schedule's `workflow`. Returns `{workflows, filtered}`. Each workflow has `id`, `name`, `file`, `dispatchable`, and `value`, the reference to store in a schedule: its file name, or its ID as a string when the file name can't be scheduled. `filtered` is `true` when the list was narrowed to workflows that can be triggered manually, and `false` when the App can't read workflow files, so the list may include workflows that can't be dispatched and `dispatchable` is `null`. |
+| `GET /api/refs?repository=` | The repository's branches and tags, for a schedule's `ref`. Returns `{defaultBranch, branches, tags, available, truncated}`, with the default branch first in `branches`. `available` is `false` when the App can't read branches and tags, so only the default branch is listed. `truncated` is `true` when a list stopped at the limit of 10 pages from GitHub. |
+| `GET /api/cron-preview?cron=&timezone=` | The next three run times, as `{next: ["<ISO 8601 time>", ...]}`. An invalid value returns `400` with field errors for `cron` and `timezone`. |
 | `GET /api/schedules` | Schedules with next run, state, and last occurrence. |
 | `POST /api/schedules` | Create. Body: `name`, `repository`, `workflow` (file name or ID), `ref`, `cron`, `timezone`, `inputs` (object of string/number/boolean, at most 25). An API token's create [is safe to retry](#api-tokens). |
 | `GET /api/schedules/:id` | One schedule and its last 50 occurrences. |
@@ -165,6 +168,8 @@ All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's ses
 | `DELETE /api/tokens/:id` | Revoke. |
 | `GET /healthz` | Liveness, no auth. |
 | `GET /readyz` | Database reachable, last tick time; no auth. |
+
+`/api/workflows` and `/api/refs` return `404` when the App is not installed on the repository, which is also the answer when `repository` is missing or outside an API token's list. They return `503` when the installed repositories can't be loaded, and `502` when GitHub can't list the workflows or refs.
 
 ```sh
 curl -H "Authorization: Bearer $OPERATOR_TOKEN" -H "Content-Type: application/json" \
