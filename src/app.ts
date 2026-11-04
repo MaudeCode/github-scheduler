@@ -1,14 +1,14 @@
 import { join } from "node:path";
-import { Auth, type Identity } from "./auth";
+import { Auth, mintTokenSecret, type Identity, type Principal } from "./auth";
 import type { Config } from "./config";
 import { GitHubClient, GitHubError } from "./github";
 import { Logger } from "./log";
 import { CALLBACK_PATH, Oidc } from "./oidc";
-import { occurrenceViews, scheduleView } from "./projection";
+import { occurrenceViews, scheduleView, tokenView } from "./projection";
 import { occurrences } from "./cron";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
-import { Store } from "./store";
-import { validateSchedule, validateTiming, workflowReference } from "./validation";
+import { Store, type Permissions, type ScheduleRow, type TokenRow } from "./store";
+import { validateSchedule, validateTiming, validateToken, workflowReference } from "./validation";
 
 const PUBLIC_DIR = join(import.meta.dir, "..", "public");
 const STATIC: Record<string, string> = {
@@ -66,6 +66,48 @@ function id(raw: string | undefined): number {
   return n;
 }
 
+/** The only API routes an API token can reach; `authorize` then decides what it may do there. */
+const TOKEN_ROUTES = new Set([
+  "GET meta",
+  "GET cron-preview",
+  "GET workflows",
+  "GET refs",
+  "GET events",
+  "GET schedules",
+  "POST schedules",
+  "GET schedules/:id",
+  "PUT schedules/:id",
+  "DELETE schedules/:id",
+  "POST schedules/:id/pause",
+  "POST schedules/:id/resume",
+  "POST schedules/:id/trigger",
+  "GET occurrences",
+  "POST attempts/:id/reconcile",
+  "POST attempts/:id/resolve",
+]);
+
+type Action = keyof Permissions;
+
+const inRepositories = (token: TokenRow, repository: string) => token.repositories === null || token.repositories.some((r) => r.toLowerCase() === repository.toLowerCase());
+const covers = (scope: Permissions[Action], token: TokenRow, schedule: ScheduleRow) => scope === true || scope === "all" || (scope === "own" && schedule.createdByTokenId === token.id);
+const canRead = (token: TokenRow, schedule: ScheduleRow) => inRepositories(token, schedule.repository) && covers(token.permissions.read, token, schedule);
+
+/**
+ * The one authorization check. The operator may do anything. An API token needs one of the actions'
+ * permissions; on a schedule it can't read, it gets the 404 a missing one would, so existence doesn't leak.
+ */
+function authorize(principal: Principal, actions: Action | Action[], schedule?: ScheduleRow, missing = "Schedule not found"): void {
+  if (principal.kind === "operator") return;
+  const { token } = principal;
+  const wanted = [actions].flat();
+  const scopes = wanted.map((a) => token.permissions[a]);
+  const denied = new HttpError(403, { error: `This token needs the ${wanted.join(" or ")} permission` });
+  if (scopes.every((s) => s === "none" || s === false)) throw denied;
+  if (!schedule) return;
+  if (!canRead(token, schedule)) throw new HttpError(404, { error: missing });
+  if (!scopes.some((s) => covers(s, token, schedule))) throw denied;
+}
+
 export function createApp({ config, now = Date.now, log = new Logger(undefined, now) }: AppOptions) {
   log.addSecret(config.operatorToken);
   log.addSecret(config.github.privateKey);
@@ -77,20 +119,41 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   if (config.oidc) log.addSecret(config.oidc.clientSecret);
   const REPOSITORIES_UNAVAILABLE = "Could not load repositories from GitHub";
 
-  /** Validate a schedule body against the repositories the GitHub App is installed on. */
-  async function validateBody(req: Request) {
+  /** GitHub's spelling of an installed repository, or null. 503 when the installed list can't be loaded. */
+  async function installedRepository(name: string): Promise<string | null> {
+    try {
+      return await github.canonicalRepository(name);
+    } catch (err) {
+      log.warn(REPOSITORIES_UNAVAILABLE, { error: err });
+      throw new HttpError(503, { error: REPOSITORIES_UNAVAILABLE });
+    }
+  }
+
+  /** The same, as this caller sees it: to a token, a repository outside its list is not installed. */
+  async function reachableRepository(principal: Principal, name: string): Promise<string | null> {
+    const repository = await installedRepository(name);
+    return repository && principal.kind === "token" && !inRepositories(principal.token, repository) ? null : repository;
+  }
+
+  /** Validate a schedule body against the repositories this caller can use. */
+  async function validateBody(req: Request, principal: Principal) {
     const body = await readJson(req);
     const name = (body as { repository?: unknown })?.repository;
-    let repository: string | null = null;
-    if (typeof name === "string" && name.trim()) {
-      try {
-        repository = await github.canonicalRepository(name.trim());
-      } catch (err) {
-        log.warn(REPOSITORIES_UNAVAILABLE, { error: err });
-        throw new HttpError(503, { error: REPOSITORIES_UNAVAILABLE });
-      }
-    }
+    const repository = typeof name === "string" && name.trim() ? await reachableRepository(principal, name.trim()) : null;
     return validateSchedule(body, () => repository);
+  }
+
+  // ponytail: two concurrent writes of one new name can both pass this check; the unique index stops the second with a 500, never a duplicate.
+  /** Validate a token body against the repositories the GitHub App is installed on. */
+  async function validateTokenBody(req: Request, ownId?: number) {
+    const body = await readJson(req);
+    const requested = (body as { repositories?: unknown })?.repositories;
+    const installed = new Map<string, string | null>();
+    for (const r of Array.isArray(requested) ? requested : []) {
+      if (typeof r === "string" && r.trim()) installed.set(r.trim(), await installedRepository(r.trim()));
+    }
+    const taken = (name: string) => store.listTokens().some((t) => t.name === name && t.id !== ownId);
+    return validateToken(body, taken, (r) => installed.get(r) ?? null);
   }
   let lastTickAt: number | null = null;
 
@@ -112,8 +175,37 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return s;
   }
 
-  const schedulesView = () => store.listSchedules().map((s) => scheduleView(store, s));
-  const historyView = (scheduleId?: number, limit = HISTORY_LIMIT) => occurrenceViews(store, store.listOccurrences({ scheduleId, limit }));
+  function tokenOr404(tokenId: number) {
+    const t = store.getToken(tokenId);
+    if (!t) throw new HttpError(404, { error: "Token not found" });
+    return t;
+  }
+
+  /** The schedule this caller is about to act on, after its permission is known to allow the action at all. */
+  function scheduleFor(principal: Principal, action: Action, scheduleId: number) {
+    authorize(principal, action);
+    const s = scheduleOr404(scheduleId);
+    authorize(principal, action, s);
+    return s;
+  }
+
+  /** The attempt this caller is about to act on, judged against its schedule and the repository it dispatched to. */
+  function attemptFor(principal: Principal, attemptId: number) {
+    authorize(principal, "attempts");
+    const missing = "Attempt not found";
+    const attempt = store.getAttempt(attemptId);
+    if (!attempt) throw new HttpError(404, { error: missing });
+    authorize(principal, "attempts", scheduleOr404(store.getOccurrence(attempt.occurrenceId)!.scheduleId), missing);
+    if (principal.kind === "token" && !inRepositories(principal.token, attempt.request.repository)) throw new HttpError(404, { error: missing });
+    return attempt;
+  }
+
+  const readableSchedules = (principal: Principal) => {
+    const all = store.listSchedules();
+    return principal.kind === "token" ? all.filter((s) => canRead(principal.token, s)) : all;
+  };
+  const schedulesView = (rows = store.listSchedules()) => rows.map((s) => scheduleView(store, s));
+  const historyView = (scheduleIds?: number[], limit = HISTORY_LIMIT) => occurrenceViews(store, store.listOccurrences({ scheduleIds, limit }));
 
   /** The schedule a /history URL selects; anything that names no schedule selects all of them. */
   function historyFilter(url: URL): number | null {
@@ -129,7 +221,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       label: "History",
       data(url) {
         const filter = historyFilter(url);
-        return { schedules: schedulesView(), filter, occurrences: historyView(filter ?? undefined) };
+        return { schedules: schedulesView(), filter, occurrences: historyView(filter === null ? undefined : [filter]) };
       },
     },
   };
@@ -141,7 +233,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   }
 
   // Live updates: every open page holds an event stream and reloads its lists when the database changed.
-  const streams = new Set<{ change(): void; end(): void }>();
+  const streams = new Set<{ tokenId: number | null; change(): void; end(): void }>();
   let revision = store.changes();
   /** Tell open pages when anything was written since the last call. */
   function publish(): void {
@@ -151,8 +243,13 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     for (const s of streams) s.change();
   }
 
-  function events(req: Request): Response {
-    let stream: { change(): void; end(): void };
+  /** A stream outlives the request that authorized it, so changing a token ends its streams; a client that reconnects is judged anew. */
+  function endTokenStreams(tokenId: number): void {
+    for (const s of streams) if (s.tokenId === tokenId) s.end();
+  }
+
+  function events(req: Request, principal: Principal): Response {
+    let stream: { tokenId: number | null; change(): void; end(): void };
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
         const send = (text: string) => {
@@ -164,6 +261,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         };
         const heartbeat = setInterval(() => send(": ping\n\n"), HEARTBEAT_MS);
         stream = {
+          tokenId: principal.kind === "token" ? principal.token.id : null,
           change: () => send(`event: change\ndata: ${revision}\n\n`),
           end: () => {
             clearInterval(heartbeat);
@@ -190,22 +288,21 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return json({ occurrence: occurrenceViews(store, [o])[0] }, status);
   }
 
-  function attemptOr404(attemptId: number) {
-    const a = store.getAttempt(attemptId);
-    if (!a) throw new HttpError(404, { error: "Attempt not found" });
-    return a;
-  }
-
-  async function api(req: Request, path: string, url: URL): Promise<Response> {
+  async function api(req: Request, path: string, url: URL, principal: Principal): Promise<Response> {
     const method = req.method;
     const parts = path.split("/").slice(2); // ["schedules", "1", "pause"]
     const [resource, rawId, action] = parts;
+
+    if (principal.kind === "token" && !TOKEN_ROUTES.has(`${method} ${parts.map((p, i) => (i === 1 ? ":id" : p)).join("/")}`)) {
+      throw new HttpError(403, { error: "API tokens cannot use this route" });
+    }
 
     if (resource === "meta" && parts.length === 1 && method === "GET") {
       let repositories: string[] = [];
       let repositoriesError: string | undefined;
       try {
         repositories = await github.installedRepositories();
+        if (principal.kind === "token") repositories = repositories.filter((r) => inRepositories(principal.token, r));
       } catch (err) {
         log.warn(REPOSITORIES_UNAVAILABLE, { error: err });
         repositoriesError = REPOSITORIES_UNAVAILABLE;
@@ -215,12 +312,15 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         repositoriesError,
         timeZones: ["UTC", ...Intl.supportedValuesOf("timeZone")],
         catchUpMinutes: CATCH_UP_MS / 60_000,
-        session: sessionView(auth.identity(req) ?? { method: "token" }),
+        session: principal.kind === "token" ? { method: "apiToken", label: `Token ${principal.token.name}` } : sessionView(auth.identity(req) ?? { method: "token" }),
         version: config.version,
       });
     }
 
-    if (resource === "events" && parts.length === 1 && method === "GET") return events(req);
+    if (resource === "events" && parts.length === 1 && method === "GET") {
+      authorize(principal, "read");
+      return events(req, principal);
+    }
 
     if (resource === "cron-preview" && parts.length === 1 && method === "GET") {
       const { parsed, timezone, errors } = validateTiming(url.searchParams.get("cron"), url.searchParams.get("timezone"));
@@ -234,14 +334,9 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     }
 
     if ((resource === "workflows" || resource === "refs") && parts.length === 1 && method === "GET") {
+      authorize(principal, ["create", "edit"]);
       const repository = url.searchParams.get("repository")?.trim() ?? "";
-      let installed: string | null;
-      try {
-        installed = repository ? await github.canonicalRepository(repository) : null;
-      } catch (err) {
-        log.warn(REPOSITORIES_UNAVAILABLE, { error: err });
-        throw new HttpError(503, { error: REPOSITORIES_UNAVAILABLE });
-      }
+      const installed = repository ? await reachableRepository(principal, repository) : null;
       if (!installed) throw new HttpError(404, { error: `GitHub App is not installed on ${repository || "that repository"}` });
       try {
         if (resource === "refs") return json(await github.listRefs(installed));
@@ -255,29 +350,35 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     }
 
     if (resource === "schedules" && parts.length === 1) {
-      if (method === "GET") return json({ schedules: schedulesView() });
+      if (method === "GET") {
+        authorize(principal, "read");
+        return json({ schedules: schedulesView(readableSchedules(principal)) });
+      }
       if (method === "POST") {
-        const v = await validateBody(req);
+        authorize(principal, "create");
+        const v = await validateBody(req, principal);
         if (!v.ok) return json({ error: "Invalid schedule", fields: v.errors }, 400);
-        return json({ schedule: scheduleView(store, scheduleOr404(scheduler.create(v.value))) }, 201);
+        const createdBy = principal.kind === "token" ? principal.token.id : null;
+        return json({ schedule: scheduleView(store, scheduleOr404(scheduler.create(v.value, createdBy))) }, 201);
       }
     }
 
     if (resource === "schedules" && parts.length === 2) {
       const scheduleId = id(rawId);
       if (method === "GET") {
-        const s = scheduleOr404(scheduleId);
-        const occurrences = historyView(scheduleId, 50);
+        const s = scheduleFor(principal, "read", scheduleId);
+        const occurrences = historyView([scheduleId], 50);
         return json({ schedule: scheduleView(store, s), occurrences });
       }
       if (method === "PUT") {
-        scheduleOr404(scheduleId);
-        const v = await validateBody(req);
+        scheduleFor(principal, "edit", scheduleId);
+        const v = await validateBody(req, principal);
         if (!v.ok) return json({ error: "Invalid schedule", fields: v.errors }, 400);
         scheduler.update(scheduleId, v.value);
         return json({ schedule: scheduleView(store, scheduleOr404(scheduleId)) });
       }
       if (method === "DELETE") {
+        scheduleFor(principal, "delete", scheduleId);
         if (!scheduler.delete(scheduleId)) throw new HttpError(404, { error: "Schedule not found" });
         return new Response(null, { status: 204 });
       }
@@ -286,11 +387,13 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     if (resource === "schedules" && parts.length === 3 && method === "POST") {
       const scheduleId = id(rawId);
       if (action === "pause" || action === "resume") {
+        scheduleFor(principal, "pause", scheduleId);
         const done = action === "pause" ? scheduler.pause(scheduleId) : scheduler.resume(scheduleId);
         if (!done) throw new HttpError(404, { error: "Schedule not found" });
         return json({ schedule: scheduleView(store, scheduleOr404(scheduleId)) });
       }
       if (action === "trigger") {
+        scheduleFor(principal, "trigger", scheduleId);
         const result = await scheduler.trigger(scheduleId);
         if (result === "not_found") throw new HttpError(404, { error: "Schedule not found" });
         if (result === "conflict") throw new HttpError(409, { error: "A manual trigger for this schedule is already in progress" });
@@ -301,11 +404,15 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     if (resource === "occurrences" && parts.length === 1 && method === "GET") {
       const scheduleParam = url.searchParams.get("scheduleId");
       const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || HISTORY_LIMIT, 1), 500);
-      return json({ occurrences: historyView(scheduleParam ? id(scheduleParam) : undefined, limit) });
+      authorize(principal, "read");
+      const requested = scheduleParam ? [id(scheduleParam)] : undefined;
+      if (principal.kind === "operator") return json({ occurrences: historyView(requested, limit) });
+      const readable = readableSchedules(principal).map((s) => s.id);
+      return json({ occurrences: historyView(requested?.filter((i) => readable.includes(i)) ?? readable, limit) });
     }
 
     if (resource === "attempts" && parts.length === 3 && method === "POST") {
-      const attempt = attemptOr404(id(rawId));
+      const attempt = attemptFor(principal, id(rawId));
       if (action === "reconcile") {
         if (attempt.runId !== null || !["unknown", "accepted"].includes(attempt.state)) {
           throw new HttpError(409, { error: "Only unknown or unlinked accepted attempts can be reconciled" });
@@ -333,6 +440,42 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         }
         return occurrenceResponse(attempt.occurrenceId);
       }
+    }
+
+    if (resource === "tokens" && parts.length === 1) {
+      if (method === "GET") return json({ tokens: store.listTokens().map(tokenView) });
+      if (method === "POST") {
+        const v = await validateTokenBody(req);
+        if (!v.ok) return json({ error: "Invalid token", fields: v.errors }, 400);
+        const { secret, hash } = mintTokenSecret();
+        return json({ token: tokenView(store.insertToken(v.value, hash, now())), secret }, 201);
+      }
+    }
+
+    if (resource === "tokens" && parts.length === 2) {
+      const tokenId = id(rawId);
+      if (method === "PUT") {
+        tokenOr404(tokenId);
+        const v = await validateTokenBody(req, tokenId);
+        if (!v.ok) return json({ error: "Invalid token", fields: v.errors }, 400);
+        store.updateToken(tokenId, v.value);
+        endTokenStreams(tokenId);
+        return json({ token: tokenView(tokenOr404(tokenId)) });
+      }
+      if (method === "DELETE") {
+        if (!store.revokeToken(tokenId, now())) throw new HttpError(404, { error: "Token not found" });
+        endTokenStreams(tokenId);
+        return new Response(null, { status: 204 });
+      }
+    }
+
+    if (resource === "tokens" && parts.length === 3 && action === "regenerate" && method === "POST") {
+      const tokenId = id(rawId);
+      tokenOr404(tokenId);
+      const { secret, hash } = mintTokenSecret();
+      store.setTokenHash(tokenId, hash);
+      endTokenStreams(tokenId);
+      return json({ token: tokenView(tokenOr404(tokenId)), secret });
     }
 
     throw new HttpError(404, { error: "Not found" });
@@ -396,18 +539,19 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     }
     const signedInPage = method === "GET" ? PAGES[path] : undefined;
     if (signedInPage) {
-      if (!auth.authenticate(req)) return page("login.html");
+      // An API token can't load a page, only the operator can.
+      if (auth.authenticate(req)?.kind !== "operator") return page("login.html");
       const firstView = { session: sessionView(auth.identity(req) ?? { method: "token" }), version: config.version, ...signedInPage.data(url) };
       return page(signedInPage.file, 200, undefined, firstView, header(path));
     }
     if (path.startsWith("/api/")) {
-      const via = auth.authenticate(req);
-      if (!via) return json({ error: "Authentication required" }, 401, { "WWW-Authenticate": "Bearer" });
+      const principal = auth.authenticate(req);
+      if (!principal) return json({ error: "Authentication required" }, 401, { "WWW-Authenticate": "Bearer" });
       // Browsers cannot send a cross-site JSON request without a CORS preflight, which this server never grants.
-      if (via === "session" && method !== "GET" && !req.headers.get("content-type")?.startsWith("application/json")) {
+      if (principal.kind === "operator" && principal.via === "session" && method !== "GET" && !req.headers.get("content-type")?.startsWith("application/json")) {
         return json({ error: "Content-Type must be application/json" }, 415);
       }
-      return api(req, path, url);
+      return api(req, path, url, principal);
     }
     return json({ error: "Not found" }, 404);
   }
