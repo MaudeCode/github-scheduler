@@ -1,5 +1,5 @@
 // @ts-check
-import { $, api, badge, button, cell, el, formDialog, notify, refresh, start, when } from "./common.js";
+import { $, api, badge, button, cell, el, formDialog, groupRepositories, notify, refresh, repositoryName, repositoryOwner, sameName, start, when } from "./common.js";
 
 const FIELDS = ["name", "repository", "workflow", "ref", "cron", "timezone", "inputs"];
 
@@ -156,9 +156,46 @@ class Combobox {
   }
 }
 
-/** Options with `current` kept selectable, marked as no longer listed. @param {ComboOption[]} options @param {string} current */
-function keepCurrent(options, current) {
-  return current && !options.some((o) => o.value === current) ? [{ value: current, label: current, detail: "not found" }, ...options] : options;
+/** Options with `current` kept selectable, marked as no longer listed. @param {ComboOption[]} options @param {string} current @param {string} [label] */
+function keepCurrent(options, current, label = current) {
+  return current && !options.some((o) => o.value === current) ? [{ value: current, label, detail: "not found" }, ...options] : options;
+}
+
+const orgSelect = /** @type {HTMLSelectElement} */ ($("f-org"));
+const repositorySelect = /** @type {HTMLSelectElement} */ ($("f-repository"));
+/** Repositories by organization; null until GitHub has answered. @type {ReturnType<typeof groupRepositories> | null} */
+let repositoryGroups = null;
+/** The repository the open editor started on. It stays choosable under its organization when GitHub no longer lists it. */
+let storedRepository = "";
+
+/** `name` as GitHub currently spells it, if listed. @param {string} name @param {string[]} listed */
+const listedAs = (name, listed) => listed.find((l) => sameName(l, name)) ?? name;
+
+/** @param {HTMLSelectElement} select @param {string} placeholder @param {ComboOption[]} options @param {string} value */
+function fillSelect(select, placeholder, options, value) {
+  const first = new Option(placeholder, "", true, true);
+  first.disabled = true;
+  // Without an answer from GitHub, nothing is known to be missing.
+  select.replaceChildren(first, ...options.map((o) => new Option(o.detail && repositoryGroups ? `${o.label} (${o.detail})` : o.label, o.value)));
+  select.value = value;
+}
+
+/** List the organization's repositories by short name, with `repository` selected. @param {string} owner @param {string} repository */
+function showRepositories(owner, repository) {
+  const listed = repositoryGroups?.find((g) => g.owner === owner)?.repositories ?? [];
+  const options = listed.map((r) => ({ value: r, label: repositoryName(r) }));
+  const stored = storedRepository && sameName(repositoryOwner(storedRepository), owner) ? listedAs(storedRepository, listed) : "";
+  fillSelect(repositorySelect, owner ? "Choose a repository" : "Choose an organization first", keepCurrent(options, stored, repositoryName(stored)), repository && listedAs(repository, listed));
+  repositorySelect.disabled = !owner;
+}
+
+/** Put both pickers on the stored repository. A new schedule has none, so a lone organization is preselected; no repository is, so GitHub is asked for nothing. */
+function showStoredRepository() {
+  const owners = (repositoryGroups ?? []).map((g) => g.owner);
+  const stored = storedRepository && listedAs(repositoryOwner(storedRepository), owners);
+  const owner = stored || (owners.length === 1 ? String(owners[0]) : "");
+  fillSelect(orgSelect, "Choose an organization", keepCurrent(owners.map((o) => ({ value: o, label: o })), stored), owner);
+  showRepositories(owner, storedRepository);
 }
 
 const workflowPicker = new Combobox("workflow");
@@ -365,14 +402,17 @@ async function load() {
 /** @param {any} [s] */
 function openEditor(s) {
   editingId = s?.id ?? null;
+  storedRepository = s?.repository ?? "";
   $("editor-heading").textContent = s ? `Edit ${s.name}` : "New schedule";
   editor.open((form) => {
     if (s) {
       for (const f of FIELDS) {
+        if (f === "repository") continue;
         const input = /** @type {HTMLInputElement} */ (form.elements.namedItem(f));
         input.value = f === "inputs" ? JSON.stringify(s.inputs, null, 2) : s[f];
       }
     }
+    showStoredRepository();
     timezonePicker.value = s?.timezone ?? defaultZone;
     showCron(s?.cron ?? "0 3 * * *");
   });
@@ -402,7 +442,11 @@ function init() {
   renderSchedules();
   for (const id of ["f-repeat", "f-weekday", "f-monthday", "f-time", "f-minute"]) $(id).addEventListener("input", syncCron);
   $("f-cron").addEventListener("input", previewCron);
-  $("f-repository").addEventListener("change", () => void loadRepositoryOptions("", ""));
+  repositorySelect.addEventListener("change", () => void loadRepositoryOptions("", ""));
+  orgSelect.addEventListener("change", () => {
+    showRepositories(orgSelect.value, "");
+    void loadRepositoryOptions("", "");
+  });
   $("new-schedule").addEventListener("click", () => openEditor());
   void loadEditorOptions().catch((err) => notify(err.message, true));
 }
@@ -411,8 +455,10 @@ function init() {
 async function loadEditorOptions() {
   const meta = await api("GET", "/api/meta");
   if (meta.repositoriesError) notify(meta.repositoriesError, true);
-  // After the "Choose a repository" placeholder: nothing is preselected, so GitHub is asked for nothing until one is chosen.
-  $("f-repository").append(...meta.repositories.map((/** @type {string} */ r) => new Option(r, r)));
+  else {
+    repositoryGroups = groupRepositories(meta.repositories);
+    showStoredRepository();
+  }
   setTimeZones(meta.timeZones);
 }
 

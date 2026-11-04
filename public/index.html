@@ -49,8 +49,11 @@
         <input id="f-name" name="name" required maxlength="100" autocomplete="off" data-1p-ignore />
         <p class="field-error" id="e-name"></p>
 
+        <label for="f-org">Organization</label>
+        <select id="f-org"><option value="" disabled selected>Choose an organization</option></select>
+
         <label for="f-repository">Repository</label>
-        <select id="f-repository" name="repository" required><option value="" disabled selected>Choose a repository</option></select>
+        <select id="f-repository" name="repository" required disabled><option value="" disabled selected>Choose an organization first</option></select>
         <p class="field-error" id="e-repository"></p>
 
         <label for="f-workflow">Workflow</label>
