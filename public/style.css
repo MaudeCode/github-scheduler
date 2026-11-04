@@ -41,7 +41,8 @@ th, td { text-align: left; vertical-align: top; padding: 8px 10px; border-bottom
 th { font-weight: 600; color: var(--muted); font-size: 0.85rem; white-space: nowrap; }
 td.row-actions { white-space: nowrap; text-align: right; }
 td.row-actions button { margin-left: 4px; }
-.sub { color: var(--muted); font-size: 0.85rem; margin-top: 2px; max-width: 36ch; overflow-wrap: anywhere; white-space: normal; }
+.sub, .wrap { max-width: 36ch; overflow-wrap: anywhere; white-space: normal; }
+.sub { color: var(--muted); font-size: 0.85rem; margin-top: 2px; }
 .sub.keep { white-space: nowrap; }
 code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .badge { font-weight: 600; font-size: 0.85rem; }
@@ -79,8 +80,15 @@ label.inline select { width: auto; min-width: 0; margin: 0; }
 .field-hint { color: var(--muted); font-size: 0.85rem; margin: 4px 0 0; }
 .field-hint:empty { display: none; }
 .combobox { position: relative; }
-.cron-parts { display: flex; flex-wrap: wrap; gap: 0 12px; }
-.cron-parts > div { flex: 1 1 140px; }
+.cron-parts, .field-grid { display: flex; flex-wrap: wrap; gap: 0 12px; }
+.cron-parts > div, .field-grid > div { flex: 1 1 140px; }
+fieldset { border: 0; padding: 0; margin: 12px 0 0; min-width: 0; }
+legend { padding: 0; font-weight: 600; font-size: 0.9rem; }
+input[type="checkbox"], input[type="radio"] { width: auto; margin: 0; flex: none; }
+label.check { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-weight: 400; overflow-wrap: anywhere; }
+#repository-list { padding-left: 24px; }
+.copy-field { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
+.copy-field input { margin: 0; min-width: 0; flex: 1; }
 input[readonly] { color: var(--muted); background: transparent; }
 .combobox input { padding-right: 28px; }
 .combobox::after {

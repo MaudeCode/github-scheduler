@@ -107,8 +107,10 @@ export function validateToken(body: unknown, nameTaken: (name: string) => boolea
 
   let repositories: string[] | null = null;
   if (input.repositories !== null) {
-    if (!Array.isArray(input.repositories) || input.repositories.length === 0) {
+    if (!Array.isArray(input.repositories)) {
       errors.repositories = "Send null for every repository the GitHub App is installed on, or a non-empty list";
+    } else if (input.repositories.length === 0) {
+      errors.repositories = "Choose at least one repository";
     } else {
       const canonical = input.repositories.map((r) => canonicalRepository(text(r)));
       if (canonical.includes(null)) errors.repositories = "Choose repositories the GitHub App is installed on";

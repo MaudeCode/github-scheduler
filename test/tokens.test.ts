@@ -82,7 +82,7 @@ describe("authentication", () => {
     const login = await h.app.fetch(new Request("http://scheduler.test/login", { method: "POST", body: new URLSearchParams({ token: t.secret }) }));
     expect(login.status).toBe(401);
     expect(login.headers.get("set-cookie")).toBeNull();
-    for (const path of ["/", "/history"]) {
+    for (const path of ["/", "/history", "/tokens"]) {
       const page = await t.send("GET", path);
       expect(page.text).toContain('action="/login"');
       expect(page.text).not.toContain('id="first-view"');
@@ -365,12 +365,12 @@ describe("managing tokens", () => {
     { field: "permissions", patch: { permissions: { admin: "all" } } },
     { field: "permissions", patch: { permissions: JSON.parse('{"toString":"all"}') } },
     { field: "permissions", patch: { permissions: ["read"] } },
-    { field: "repositories", patch: { repositories: [] } },
+    { field: "repositories", patch: { repositories: [] }, message: "Choose at least one repository" },
     { field: "repositories", patch: { repositories: "example-org/api" } },
     { field: "repositories", patch: { repositories: undefined } },
     { field: "repositories", patch: { repositories: ["example-org/unconfigured"] } },
     { field: "repositories", patch: { repositories: [7] } },
-  ])("rejects invalid $field: $patch", async ({ field, patch }) => {
+  ])("rejects invalid $field: $patch", async ({ field, patch, message }: { field: string; patch: object; message?: string }) => {
     h = harness();
     await issue({}, null, "Taken");
     const before = (await h.call("GET", "/api/tokens")).text;
@@ -378,6 +378,7 @@ describe("managing tokens", () => {
     expect(res.status).toBe(400);
     expect(res.body.error).toBe("Invalid token");
     expect(Object.keys(res.body.fields)).toEqual([field]);
+    if (message) expect(res.body.fields[field]).toBe(message);
     expect((await h.call("GET", "/api/tokens")).text).toBe(before);
   });
 

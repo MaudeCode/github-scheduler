@@ -1,5 +1,5 @@
 // @ts-check
-import { $, api, badge, button, cell, el, notify, refresh, start, when } from "./common.js";
+import { $, api, badge, button, cell, el, formDialog, notify, refresh, start, when } from "./common.js";
 
 const FIELDS = ["name", "repository", "workflow", "ref", "cron", "timezone", "inputs"];
 
@@ -315,7 +315,8 @@ function renderSchedules() {
   $("schedules-empty").hidden = schedules.length > 0;
   for (const s of schedules) {
     const row = body.insertRow();
-    cell(row, s.name);
+    const name = cell(row, s.name);
+    if (s.createdByToken) name.append(el("div", `${s.createdByToken.name}${s.createdByToken.revoked ? " (revoked)" : ""}`, "sub"));
     cell(row, s.repository);
     cell(row, `${s.workflow} @ ${s.ref}`);
     cell(row, el("code", s.cron), el("div", s.timezone, "sub keep"));
@@ -365,48 +366,36 @@ async function load() {
 function openEditor(s) {
   editingId = s?.id ?? null;
   $("editor-heading").textContent = s ? `Edit ${s.name}` : "New schedule";
-  const form = /** @type {HTMLFormElement} */ ($("schedule-form"));
-  form.reset();
-  for (const f of FIELDS) $(`e-${f}`).textContent = "";
-  if (s) {
-    for (const f of FIELDS) {
-      const input = /** @type {HTMLInputElement} */ (form.elements.namedItem(f));
-      input.value = f === "inputs" ? JSON.stringify(s.inputs, null, 2) : s[f];
+  editor.open((form) => {
+    if (s) {
+      for (const f of FIELDS) {
+        const input = /** @type {HTMLInputElement} */ (form.elements.namedItem(f));
+        input.value = f === "inputs" ? JSON.stringify(s.inputs, null, 2) : s[f];
+      }
     }
-  }
-  timezonePicker.value = s?.timezone ?? defaultZone;
-  showCron(s?.cron ?? "0 3 * * *");
-  /** @type {HTMLDialogElement} */ ($("editor")).showModal();
+    timezonePicker.value = s?.timezone ?? defaultZone;
+    showCron(s?.cron ?? "0 3 * * *");
+  });
   void loadRepositoryOptions(s?.workflow ?? "", s?.ref ?? "");
 }
 
-async function save(/** @type {SubmitEvent} */ event) {
-  event.preventDefault();
+const editor = formDialog("editor", FIELDS, async (form) => {
   workflowPicker.commit();
   refPicker.commit();
   timezonePicker.commit();
-  const form = /** @type {HTMLFormElement} */ (event.target);
   const data = Object.fromEntries(new FormData(form));
-  for (const f of FIELDS) $(`e-${f}`).textContent = "";
   let inputs;
   try {
     inputs = JSON.parse(String(data.inputs || "{}"));
   } catch {
-    $("e-inputs").textContent = "Inputs must be valid JSON";
-    return;
+    throw Object.assign(new Error("Invalid inputs"), { data: { fields: { inputs: "Inputs must be valid JSON" } } });
   }
-  try {
-    const body = { ...data, inputs };
-    const { schedule } = editingId === null ? await api("POST", "/api/schedules", body) : await api("PUT", `/api/schedules/${editingId}`, body);
-    /** @type {HTMLDialogElement} */ ($("editor")).close();
-    notify(`Saved ${schedule.name}`);
-    await refresh();
-  } catch (err) {
-    const fields = /** @type {any} */ (err).data?.fields;
-    if (fields) for (const [f, message] of Object.entries(fields)) $(`e-${f}`).textContent = String(message);
-    else notify(/** @type {Error} */ (err).message, true);
-  }
-}
+  const body = { ...data, inputs };
+  const { schedule } = editingId === null ? await api("POST", "/api/schedules", body) : await api("PUT", `/api/schedules/${editingId}`, body);
+  editor.close();
+  notify(`Saved ${schedule.name}`);
+  await refresh();
+});
 
 function init() {
   schedules = start(load).schedules;
@@ -415,8 +404,6 @@ function init() {
   $("f-cron").addEventListener("input", previewCron);
   $("f-repository").addEventListener("change", () => void loadRepositoryOptions("", ""));
   $("new-schedule").addEventListener("click", () => openEditor());
-  $("cancel-edit").addEventListener("click", () => /** @type {HTMLDialogElement} */ ($("editor")).close());
-  $("schedule-form").addEventListener("submit", (e) => void save(/** @type {SubmitEvent} */ (e)));
   void loadEditorOptions().catch((err) => notify(err.message, true));
 }
 
