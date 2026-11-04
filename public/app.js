@@ -1,63 +1,12 @@
 // @ts-check
-// Renders server projections from /api. Validation, timing and status decisions live on the server.
+import { $, api, badge, button, cell, el, notify, refresh, start, when } from "./common.js";
 
-/** @param {string} id */
-const $ = (id) => /** @type {HTMLElement} */ (document.getElementById(id));
 const FIELDS = ["name", "repository", "workflow", "ref", "cron", "timezone", "inputs"];
 
 /** @type {any[]} */
 let schedules = [];
 /** @type {number | null} */
 let editingId = null;
-
-/**
- * @param {string} method
- * @param {string} path
- * @param {unknown} [body]
- */
-async function api(method, path, body) {
-  const unavailable = (/** @type {string} */ why) => new Error(`GitHub Scheduler is unavailable (${why}), probably restarting. Try again in a moment.`);
-  let res;
-  try {
-    res = await fetch(path, {
-      method,
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-  } catch {
-    throw unavailable("no connection");
-  }
-  if (res.status === 401) {
-    location.reload();
-    throw new Error("Signed out");
-  }
-  if (!res.ok) {
-    // During a rollout the proxy answers with an empty or plain-text body, not the API's JSON.
-    const data = await res.json().catch(() => null);
-    if (!data && res.status >= 502) throw unavailable(`HTTP ${res.status}`);
-    throw Object.assign(new Error(data?.error ?? `HTTP ${res.status}`), { data });
-  }
-  return res.status === 204 ? {} : res.json();
-}
-
-/** @param {string} message @param {boolean} [error] */
-function notify(message, error = false) {
-  const el = $("status");
-  el.textContent = message;
-  el.className = error ? "error" : "";
-}
-
-/**
- * @template {keyof HTMLElementTagNameMap} K
- * @param {K} tag @param {string} [text] @param {string} [className]
- * @returns {HTMLElementTagNameMap[K]}
- */
-function el(tag, text, className) {
-  const node = document.createElement(tag);
-  if (text !== undefined) node.textContent = text;
-  if (className) node.className = className;
-  return node;
-}
 
 /** @typedef {{ value: string, label: string, detail?: string }} ComboOption */
 
@@ -360,47 +309,6 @@ function previewCron() {
   }, 250);
 }
 
-/** @param {{label: string, tone: string}} badge */
-const badge = (badge) => el("span", badge.label, `badge tone-${badge.tone}`);
-
-/** @param {string | null} iso */
-const when = (iso) => (iso ? new Date(iso).toLocaleString() : "—");
-
-/** @param {string} label @param {() => Promise<void>} action @param {string} [className] */
-function button(label, action, className) {
-  const b = el("button", label, className);
-  b.type = "button";
-  b.addEventListener("click", async () => {
-    b.disabled = true;
-    try {
-      await action();
-    } catch (err) {
-      notify(/** @type {Error} */ (err).message, true);
-    } finally {
-      b.disabled = false;
-    }
-  });
-  return b;
-}
-
-/** @param {HTMLTableRowElement} row @param {...(Node | string)} content */
-function cell(row, ...content) {
-  const td = row.insertCell();
-  td.append(...content);
-  return td;
-}
-
-/** @param {{id: number, url: string | null} | null} run */
-function runLink(run) {
-  if (!run) return "—";
-  if (!run.url || !/^https?:\/\//.test(run.url)) return `#${run.id}`;
-  const a = el("a", `#${run.id}`);
-  a.href = run.url;
-  a.target = "_blank";
-  a.rel = "noopener noreferrer";
-  return a;
-}
-
 function renderSchedules() {
   const body = /** @type {HTMLTableSectionElement} */ ($("schedules").querySelector("tbody"));
   body.replaceChildren();
@@ -414,7 +322,12 @@ function renderSchedules() {
     cell(row, s.nextRunLocal ?? "—");
     cell(row, badge(s.state));
     const last = s.lastOccurrence;
-    cell(row, ...(last ? [badge(last.summary), el("div", when(last.scheduledAt), "sub")] : ["—"]));
+    if (last) {
+      const link = el("a");
+      link.href = `/history?schedule=${s.id}`;
+      link.append(badge(last.summary), el("div", when(last.scheduledAt), "sub"));
+      cell(row, link);
+    } else cell(row, "—");
     const actions = cell(row);
     actions.className = "row-actions";
     actions.append(
@@ -440,67 +353,11 @@ function renderSchedules() {
       ),
     );
   }
-  const filter = /** @type {HTMLSelectElement} */ ($("history-filter"));
-  const selected = filter.value;
-  filter.replaceChildren(new Option("All", ""), ...schedules.map((s) => new Option(s.name, String(s.id))));
-  filter.value = schedules.some((s) => String(s.id) === selected) ? selected : "";
-}
-
-/** @param {any[]} occurrences */
-function renderHistory(occurrences) {
-  const body = /** @type {HTMLTableSectionElement} */ ($("history").querySelector("tbody"));
-  body.replaceChildren();
-  $("history-empty").hidden = occurrences.length > 0;
-  for (const o of occurrences) {
-    const a = o.latestAttempt;
-    const row = body.insertRow();
-    cell(row, when(o.scheduledAt));
-    cell(row, o.scheduleName);
-    cell(row, o.trigger === "manual" ? "Manual" : "Scheduled");
-    const dispatch = cell(row, badge(o.summary));
-    if (a?.dispatch.error) dispatch.append(el("div", a.dispatch.error, "sub"));
-    if (o.retryAt) dispatch.append(el("div", `Retry after ${when(o.retryAt)}`, "sub"));
-    if (o.attempts.length > 1) dispatch.append(el("div", `${o.attempts.length} attempts`, "sub"));
-    cell(row, runLink(a?.run ?? null));
-    cell(row, a?.workflow ? badge(a.workflow) : "—");
-    const actions = cell(row);
-    actions.className = "row-actions";
-    if (a && (a.needsReview || (a.dispatch.state === "accepted" && !a.run))) {
-      actions.append(
-        button("Check GitHub", async () => {
-          const { occurrence } = await api("POST", `/api/attempts/${a.id}/reconcile`);
-          notify(occurrence.latestAttempt.run ? `Linked run #${occurrence.latestAttempt.run.id}` : "No unique matching run found", !occurrence.latestAttempt.run);
-          await refresh();
-        }),
-      );
-    }
-    if (a?.needsReview) {
-      actions.append(
-        button("Link run…", async () => {
-          const value = prompt("GitHub run ID created by this dispatch");
-          if (!value) return;
-          await api("POST", `/api/attempts/${a.id}/resolve`, { outcome: "dispatched", runId: Number(value) });
-          await refresh();
-        }),
-        button("Mark not dispatched", async () => {
-          if (!confirm("Confirm GitHub has no run for this dispatch. It will not be retried automatically.")) return;
-          await api("POST", `/api/attempts/${a.id}/resolve`, { outcome: "not_dispatched" });
-          await refresh();
-        }),
-      );
-    }
-  }
 }
 
 async function load() {
-  const filter = /** @type {HTMLSelectElement} */ ($("history-filter")).value;
-  const [list, history] = await Promise.all([
-    api("GET", "/api/schedules"),
-    api("GET", `/api/occurrences?limit=100${filter ? `&scheduleId=${filter}` : ""}`),
-  ]);
-  schedules = list.schedules;
+  ({ schedules } = await api("GET", "/api/schedules"));
   renderSchedules();
-  renderHistory(history.occurrences);
 }
 
 /** @param {any} [s] */
@@ -550,24 +407,15 @@ async function save(/** @type {SubmitEvent} */ event) {
   }
 }
 
-/** The page arrives with its data embedded, so the first paint already shows schedules and history. */
 function init() {
-  const first = JSON.parse(/** @type {HTMLElement} */ ($("first-view")).textContent ?? "{}");
-  $("signed-in-as").textContent = first.session.label;
-  // Release builds link to their release notes; a dev build has none.
-  const release = /^\d+\.\d+\.\d+$/.test(first.version) ? `https://github.com/MaudeCode/github-scheduler/releases/tag/v${first.version}` : null;
-  $("version").replaceChildren(release ? Object.assign(document.createElement("a"), { href: release, textContent: `v${first.version}` }) : `v${first.version}`);
-  schedules = first.schedules;
+  schedules = start(load).schedules;
   renderSchedules();
-  renderHistory(first.occurrences);
   for (const id of ["f-repeat", "f-weekday", "f-monthday", "f-time", "f-minute"]) $(id).addEventListener("input", syncCron);
   $("f-cron").addEventListener("input", previewCron);
   $("f-repository").addEventListener("change", () => void loadRepositoryOptions("", ""));
   $("new-schedule").addEventListener("click", () => openEditor());
   $("cancel-edit").addEventListener("click", () => /** @type {HTMLDialogElement} */ ($("editor")).close());
   $("schedule-form").addEventListener("submit", (e) => void save(/** @type {SubmitEvent} */ (e)));
-  $("history-filter").addEventListener("change", () => void refresh());
-  listen();
   void loadEditorOptions().catch((err) => notify(err.message, true));
 }
 
@@ -578,47 +426,6 @@ async function loadEditorOptions() {
   // After the "Choose a repository" placeholder: nothing is preselected, so GitHub is asked for nothing until one is chosen.
   $("f-repository").append(...meta.repositories.map((/** @type {string} */ r) => new Option(r, r)));
   setTimeZones(meta.timeZones);
-}
-
-/** Reload the lists whenever the server reports a change, and after every (re)connect to catch up on missed ones. */
-function listen() {
-  const events = new EventSource("/api/events");
-  events.addEventListener("open", () => void refresh());
-  events.addEventListener("change", () => void refresh());
-  events.addEventListener("error", () => {
-    // The browser retries a dropped stream by itself. It gives up on an error response
-    // (signed out, or the proxy's 503 during a rollout): refresh() shows why, then listen again.
-    if (events.readyState !== EventSource.CLOSED) return;
-    void refresh();
-    setTimeout(listen, 5_000);
-  });
-}
-
-let refreshing = /** @type {Promise<void> | null} */ (null);
-let refreshAgain = false;
-let refreshError = "";
-/** Reload the lists; calls during a reload run once after it. An error stays shown until a later reload succeeds. */
-async function refresh() {
-  if (refreshing) {
-    refreshAgain = true;
-    return;
-  }
-  refreshing = load().then(
-    () => {
-      if (refreshError && $("status").textContent === refreshError) notify("");
-      refreshError = "";
-    },
-    (err) => {
-      refreshError = err.message;
-      notify(refreshError, true);
-    },
-  );
-  await refreshing;
-  refreshing = null;
-  if (refreshAgain) {
-    refreshAgain = false;
-    void refresh();
-  }
 }
 
 init();

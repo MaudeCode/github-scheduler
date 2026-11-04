@@ -132,7 +132,7 @@ Exactly-once delivery across SQLite and GitHub is not guaranteed. The service gu
 
 ### Resolving unknown attempts
 
-In the History table, an unknown attempt offers:
+On the History page (`/history`), an unknown attempt offers:
 
 - **Check GitHub**: run reconciliation now.
 - **Link run…**: enter the run ID you found in GitHub. The run is read back before linking.
@@ -140,7 +140,7 @@ In the History table, an unknown attempt offers:
 
 ## API
 
-All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's session cookie with `Content-Type: application/json`). Responses are JSON, except `/api/events`. The UI page embeds its schedules and history, so it shows them without waiting for a request. Validation errors return `400` with `{"error", "fields": {"<field>": "<message>"}}`.
+All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's session cookie with `Content-Type: application/json`). Responses are JSON, except `/api/events`. The UI pages embed their data, so they show it without waiting for a request: `/` its schedules, and `/history?schedule=<id>` the runs of that schedule, or of all of them without a valid ID. Validation errors return `400` with `{"error", "fields": {"<field>": "<message>"}}`.
 
 | Method and path | Purpose |
 |---|---|

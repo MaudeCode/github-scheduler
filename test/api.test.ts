@@ -15,10 +15,13 @@ describe("authentication", () => {
     expect((await h.call("GET", "/readyz", undefined, { authorization: "" })).status).toBe(200);
     expect((await h.call("GET", "/api/schedules", undefined, { authorization: "" })).status).toBe(401);
     expect((await h.call("GET", "/api/schedules", undefined, { authorization: "Bearer wrong-token-0123456789" })).status).toBe(401);
-    const ui = await h.call("GET", "/", undefined, { authorization: "" });
-    expect(ui.text).toContain('action="/login"');
-    expect(ui.text).not.toContain("/app.js");
-    expect(ui.text).toContain('href="/favicon.png"');
+    for (const path of ["/", "/history"]) {
+      const ui = await h.call("GET", path, undefined, { authorization: "" });
+      expect(ui.text).toContain('action="/login"');
+      expect(ui.text).toContain('href="/favicon.png"');
+      expect(ui.text).not.toContain("/app.js");
+      expect(ui.text).not.toContain('id="first-view"');
+    }
     const icon = await h.app.fetch(new Request("http://scheduler.test/favicon.png"));
     expect(icon.status).toBe(200);
     expect(icon.headers.get("content-type")).toBe("image/png");
@@ -101,7 +104,10 @@ describe("secret handling", () => {
       ["GET", "/api/occurrences"],
       ["GET", "/api/meta"],
       ["GET", "/"],
+      ["GET", "/history"],
       ["GET", "/app.js"],
+      ["GET", "/common.js"],
+      ["GET", "/history.js"],
       ["GET", "/style.css"],
     ] as const) {
       bodies.push((await h.call(method, path)).text);

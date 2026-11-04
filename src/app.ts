@@ -13,6 +13,8 @@ import { validateSchedule, validateTiming, workflowReference } from "./validatio
 const PUBLIC_DIR = join(import.meta.dir, "..", "public");
 const STATIC: Record<string, string> = {
   "/app.js": "text/javascript",
+  "/common.js": "text/javascript",
+  "/history.js": "text/javascript",
   "/style.css": "text/css",
   "/favicon.png": "image/png",
   "/apple-touch-icon.png": "image/png",
@@ -113,9 +115,29 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   const schedulesView = () => store.listSchedules().map((s) => scheduleView(store, s));
   const historyView = (scheduleId?: number, limit = HISTORY_LIMIT) => occurrenceViews(store, store.listOccurrences({ scheduleId, limit }));
 
-  /** Everything the signed-in page shows, so the first paint needs no request. */
-  function firstView(req: Request) {
-    return { session: sessionView(auth.identity(req) ?? { method: "token" }), version: config.version, schedules: schedulesView(), occurrences: historyView() };
+  /** The schedule a /history URL selects; anything that names no schedule selects all of them. */
+  function historyFilter(url: URL): number | null {
+    const scheduleId = Number(url.searchParams.get("schedule"));
+    return Number.isSafeInteger(scheduleId) && scheduleId > 0 && store.getSchedule(scheduleId) ? scheduleId : null;
+  }
+
+  /** The signed-in pages in navigation order. `data` is what the page shows, so its first paint needs no request. */
+  const PAGES: Record<string, { file: string; label: string; data(url: URL): object }> = {
+    "/": { file: "index.html", label: "Schedules", data: () => ({ schedules: schedulesView() }) },
+    "/history": {
+      file: "history.html",
+      label: "History",
+      data(url) {
+        const filter = historyFilter(url);
+        return { schedules: schedulesView(), filter, occurrences: historyView(filter ?? undefined) };
+      },
+    },
+  };
+
+  /** The header of every signed-in page. */
+  function header(current: string): string {
+    const links = Object.entries(PAGES).map(([path, { label }]) => `<a href="${path}"${path === current ? ' aria-current="page"' : ""}>${label}</a>`);
+    return `<header class="top"><h1>GitHub Scheduler</h1><nav aria-label="Pages">${links.join("")}</nav><div class="session"><span id="signed-in-as"></span><form method="post" action="/logout"><button type="submit" class="quiet">Sign out</button></form></div></header>`;
   }
 
   // Live updates: every open page holds an event stream and reloads its lists when the database changed.
@@ -372,8 +394,11 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     if (method === "POST" && path === "/logout") {
       return new Response(null, { status: 303, headers: { Location: "/", "Set-Cookie": auth.endSession(req) } });
     }
-    if (method === "GET" && path === "/") {
-      return auth.authenticate(req) ? page("index.html", 200, undefined, firstView(req)) : page("login.html");
+    const signedInPage = method === "GET" ? PAGES[path] : undefined;
+    if (signedInPage) {
+      if (!auth.authenticate(req)) return page("login.html");
+      const firstView = { session: sessionView(auth.identity(req) ?? { method: "token" }), version: config.version, ...signedInPage.data(url) };
+      return page(signedInPage.file, 200, undefined, firstView, header(path));
     }
     if (path.startsWith("/api/")) {
       const via = auth.authenticate(req);
@@ -388,10 +413,12 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   }
 
   /** Serve a static page; `error` must be fixed server text, never request data. `data` is embedded as inert JSON. */
-  async function page(file: string, status = 200, error?: string, data?: unknown): Promise<Response> {
+  async function page(file: string, status = 200, error?: string, data?: unknown, top?: string): Promise<Response> {
     let html = await Bun.file(join(PUBLIC_DIR, file)).text();
-    // "<" is escaped so no stored text (a schedule name) can close the script element.
-    if (data) html = html.replace("<!--data-->", `<script id="first-view" type="application/json">${JSON.stringify(data).replace(/</g, "\\u003c")}</script>`);
+    // "<" is escaped so no stored text (a schedule name) can close the script element, and the
+    // replacement is a function so "$`" in that text is not expanded into the page around it.
+    if (data) html = html.replace("<!--data-->", () => `<script id="first-view" type="application/json">${JSON.stringify(data).replace(/</g, "\\u003c")}</script>`);
+    if (top) html = html.replace("<!--header-->", top);
     if (error) html = html.replace("<!--error-->", `<p class="error" role="alert">${error}</p>`);
     if (oidc) html = html.replace("<!--oidc-->", OIDC_SIGN_IN);
     return new Response(html, { status, headers: { "Content-Type": "text/html; charset=utf-8" } });
