@@ -253,7 +253,7 @@ const form = /** @type {HTMLFormElement} */ ($("editor").querySelector("form"));
       radio.value = String(value);
       radio.setAttribute("aria-label", `${SCOPED[key]}: ${scope}`);
       radio.setAttribute("data-1p-ignore", "");
-      if (value === "none") radio.checked = true;
+      if (value === "none") radio.defaultChecked = true; // Survives the form.reset() that opening the dialog does.
       const td = el("td");
       td.append(radio);
       row.append(td);
