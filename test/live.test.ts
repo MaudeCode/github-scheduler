@@ -99,15 +99,16 @@ test("/tokens arrives with tokens embedded, without secrets or hashes, and store
 test("every page has the same sidebar, marking itself as the current page", async () => {
   h = harness();
   const sidebar = async (path: string) => (await h.call("GET", path)).text.match(/<aside.*?<\/aside>/s)?.[0] ?? "";
-  const link = (path: string, current = false) => `<a href="${path}"${current ? ' aria-current="page"' : ""}><svg aria-hidden="true"><use href="/icons.svg#`;
+  // Every link names itself, since narrow widths hide the visible label.
+  const link = (path: string, label: string, current = false) => `<a href="${path}" aria-label="${label}" title="${label}"${current ? ' aria-current="page"' : ""}><svg aria-hidden="true"><use href="/icons.svg#`;
   const schedules = await sidebar("/");
-  expect(schedules).toContain(link("/", true));
-  expect(schedules).toContain(link("/history"));
-  expect(schedules).toContain(link("/tokens"));
+  expect(schedules).toContain(link("/", "Schedules", true));
+  expect(schedules).toContain(link("/history", "History"));
+  expect(schedules).toContain(link("/tokens", "Tokens"));
   expect(schedules).toContain('action="/logout"');
   for (const path of ["/history", "/tokens"]) {
     const page = await sidebar(path);
-    expect(page).toContain(link(path, true));
+    expect(page).toContain(link(path, path === "/history" ? "History" : "Tokens", true));
     expect(page.replace(' aria-current="page"', "")).toBe(schedules.replace(' aria-current="page"', ""));
   }
 });

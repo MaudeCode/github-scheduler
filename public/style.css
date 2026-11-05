@@ -344,15 +344,24 @@ body.login-page { display: block; }
 .login .divider::before, .login .divider::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
 .login .error { margin-top: var(--space-2); font-size: var(--text-sm); }
 
-/* 12. Small screens --------------------------------------------------------------------------- */
+/* 12. Smaller screens ------------------------------------------------------------------------- */
+/* Between a laptop and a phone (an unfolded foldable in landscape is 951 px) the sidebar is an icon rail. */
+@media (max-width: 1100px) {
+  :root { --side: 64px; }
+  .side { padding: var(--space-4) var(--space-2); }
+  .brand { justify-content: center; padding-left: 0; padding-right: 0; }
+  .brand h1, .side nav a span, .session > span { display: none; }
+  .side nav a { justify-content: center; padding: 0; }
+  .session { grid-template-columns: 1fr; justify-items: center; padding: 0; }
+}
 @media (max-width: 900px) {
-  body { grid-template-columns: 1fr; }
+  /* The bar takes only its own height and main gets the rest; otherwise both grid rows share the spare height. */
+  body { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
   .side { position: sticky; height: auto; flex-direction: row; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-right: 0; border-bottom: 1px solid var(--line); z-index: 2; }
-  .brand { padding: 0 var(--space-2) 0 0; }
-  .brand h1 { display: none; }
-  .side nav { flex-direction: row; }
-  .side nav a { min-height: var(--control); padding: 0 var(--space-3); }
-  .session { margin: 0 0 0 auto; display: flex; }
+  .brand { display: none; }
+  .side nav { flex-direction: row; flex: 1; min-width: 0; gap: var(--space-1); }
+  .side nav a { min-height: var(--control); padding: 0 var(--space-3); flex: none; }
+  .session { margin: 0; display: flex; flex: none; }
   .session > span { display: none; }
   .split { grid-template-columns: 1fr; min-height: 0; }
   .list-pane { border-right: 0; }
@@ -372,6 +381,18 @@ body.login-page { display: block; }
   .form-columns, .cron-parts { grid-template-columns: 1fr; }
   dialog { width: calc(100vw - 16px); max-height: calc(100dvh - 16px); }
   .dialog-head, .dialog-body, .actions { padding-left: var(--space-4); padding-right: var(--space-4); }
+}
+@media (max-width: 520px) {
+  /* Narrow phones and foldable split view (around 382 to 400 px): only the current page keeps its label. */
+  .side nav a:not([aria-current="page"]) span { display: none; }
+  .side nav a:not([aria-current="page"]) { width: var(--control); padding: 0; justify-content: center; }
+  /* The next run goes under the name instead of beside it. */
+  .pick-list a { grid-template-columns: 10px 1fr; }
+  .pick-list .next { grid-column: 2; grid-row: 3; text-align: left; margin-top: 2px; }
+  .pick-list .next strong { display: inline; }
+  .pick-list .next strong::after { content: " · "; font-weight: 400; color: var(--fg-muted); }
+  .pick-list .next.off strong::after { content: ""; }
+  .page-head { gap: var(--space-2); }
 }
 
 /* Compact timeline (a schedule's own dispatches): badges left, time and run right. Last, so it wins on every screen. */
