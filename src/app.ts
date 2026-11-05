@@ -259,7 +259,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   /** The sidebar of every signed-in page. */
   function header(current: string): string {
     const links = Object.entries(PAGES).map(
-      ([path, { label }]) => `<a href="${path}"${path === current ? ' aria-current="page"' : ""}><svg aria-hidden="true"><use href="/icons.svg#${ICONS[path]}"></use></svg><span>${label}</span></a>`,
+      // The name is on the link itself, so it survives the narrow widths where the stylesheet hides the label.
+      ([path, { label }]) => `<a href="${path}" aria-label="${label}" title="${label}"${path === current ? ' aria-current="page"' : ""}><svg aria-hidden="true"><use href="/icons.svg#${ICONS[path]}"></use></svg><span>${label}</span></a>`,
     );
     return `<aside class="side"><a class="brand" href="/"><svg aria-hidden="true"><use href="/icons.svg#calendar-sync"></use></svg><h1>GitHub Scheduler</h1></a><nav aria-label="Pages">${links.join("")}</nav><div class="session"><span id="signed-in-as"></span><form method="post" action="/logout"><button type="submit" class="icon quiet" aria-label="Sign out" title="Sign out"><svg aria-hidden="true"><use href="/icons.svg#log-out"></use></svg></button></form><span id="version"></span></div></aside>`;
   }
