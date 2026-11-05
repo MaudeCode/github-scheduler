@@ -1,5 +1,5 @@
 // @ts-check
-import { $, api, button, cell, el, formDialog, groupRepositories, notify, refresh, repositoryName, sameName, start, when } from "./common.js";
+import { $, api, button, cell, el, formDialog, groupRepositories, moment, notify, refresh, repositoryName, rowActions, sameName, showCount, start, when } from "./common.js";
 
 /** The permissions a token holds per schedule: none, own or all. `create` is a checkbox of its own. */
 const SCOPED = { read: "Read", edit: "Edit", pause: "Pause and resume", trigger: "Trigger", delete: "Delete", attempts: "Resolve attempts" };
@@ -19,36 +19,40 @@ let editingId = null;
 /** The repositories the App is installed on; null until GitHub has answered. @type {string[] | null} */
 let installed = null;
 
-/** @param {any} permissions @param {any} limits */
-function accessLines(permissions, limits) {
-  const granted = (/** @type {string} */ scope) => SCOPED_KEYS.filter((k) => permissions[k] === scope).map((k) => SCOPED[k].toLowerCase()).join(", ");
-  const lines = [];
-  if (granted("all")) lines.push(`All schedules: ${granted("all")}`);
-  if (granted("own")) lines.push(`Own schedules: ${granted("own")}`);
-  if (permissions.create) lines.push("Create schedules");
-  if (!lines.length) lines.push("No access");
-  for (const k of LIMIT_KEYS) if (limits[k]) lines.push(LIMITS[k].summary(limits[k]));
-  return lines;
+/** The access a token holds, one chip per grant and per limit. @param {any} permissions @param {any} limits */
+function accessChips(permissions, limits) {
+  const chips = [];
+  for (const scope of /** @type {const} */ (["all", "own"])) {
+    const granted = SCOPED_KEYS.filter((k) => permissions[k] === scope);
+    if (!granted.length) continue;
+    const chip = el("span", undefined, "chip");
+    chip.append(el("b", scope === "all" ? "All schedules" : "Own schedules"), granted.map((k) => SCOPED[k].toLowerCase()).join(", "));
+    chips.push(chip);
+  }
+  if (permissions.create) chips.push(el("span", "Create schedules", "chip"));
+  if (!chips.length) chips.push(el("span", "No access", "chip muted"));
+  for (const k of LIMIT_KEYS) if (limits[k]) chips.push(el("span", LIMITS[k].summary(limits[k]), "chip"));
+  const wrap = el("div", undefined, "chips");
+  wrap.append(...chips);
+  return wrap;
 }
-
-/** Wrapping text, so a long value can't push a row's actions out of view. @param {string[]} lines */
-const wrapped = (lines) => lines.map((line) => el("div", line, "wrap"));
 
 /** @param {any[]} tokens */
 function renderTokens(tokens) {
   const body = /** @type {HTMLTableSectionElement} */ ($("tokens").querySelector("tbody"));
   body.replaceChildren();
   $("tokens-empty").hidden = tokens.length > 0;
+  showCount("tokens-count", tokens.length);
   for (const t of tokens) {
     const row = body.insertRow();
-    cell(row, ...wrapped([t.name]));
-    cell(row, ...wrapped(accessLines(t.permissions, t.limits)));
-    cell(row, ...wrapped(t.repositories ?? ["All"]));
-    cell(row, when(t.createdAt));
-    cell(row, when(t.lastUsedAt));
-    const actions = cell(row);
-    actions.className = "row-actions";
-    actions.append(
+    const name = cell(row, el("span", t.name, "lead"), el("span", `Created ${when(t.createdAt)}`, "sub"));
+    name.className = "wrap";
+    cell(row, accessChips(t.permissions, t.limits));
+    const repositories = cell(row, ...(t.repositories ?? ["All"]).map((/** @type {string} */ r) => el("div", r)));
+    repositories.className = "wrap";
+    cell(row, t.lastUsedAt ? moment(t.lastUsedAt) : el("span", "Never", "muted")).className = "nowrap";
+    rowActions(
+      row,
       button("Edit", "pencil", async () => openEditor(t)),
       button("Regenerate", "rotate-ccw", async () => {
         if (!confirm(`Regenerate “${t.name}”? Its current token stops working immediately.`)) return;
@@ -159,9 +163,13 @@ function renderRepositories(chosen) {
   filterRepositories("");
 }
 
-/** @param {HTMLFormElement} form */
+/** Show the list only for Selected, and say how many each choice covers. @param {HTMLFormElement} form */
 function syncRepositoryScope(form) {
-  $("repository-list").hidden = new FormData(form).get("scope") !== "selected";
+  const data = new FormData(form);
+  $("repository-list").hidden = data.get("scope") !== "selected";
+  $("scope-all-label").textContent = installed ? `All installed repositories (${installed.length})` : "All installed repositories";
+  const chosen = data.getAll("repositories").length;
+  $("scope-selected-label").textContent = chosen ? `Selected (${chosen})` : "Selected";
 }
 
 /** A blank field sets no limit; an unreadable one sends null, so the API reports it. @param {HTMLFormElement} form */
@@ -234,17 +242,23 @@ async function copySecret() {
 
 renderTokens(start(load).tokens);
 const form = /** @type {HTMLFormElement} */ ($("editor").querySelector("form"));
-$("scoped-permissions").append(
+/** @type {HTMLTableSectionElement} */ ($("scoped-permissions").querySelector("tbody")).append(
   ...SCOPED_KEYS.map((key) => {
-    const label = el("label", SCOPED[key]);
-    label.htmlFor = `f-${key}`;
-    const select = el("select");
-    select.id = `f-${key}`;
-    select.name = key;
-    select.append(new Option("None", "none"), new Option("Own schedules", "own"), new Option("All schedules", "all"));
-    const wrap = el("div");
-    wrap.append(label, select);
-    return wrap;
+    const row = el("tr");
+    row.append(el("th", SCOPED[key]));
+    for (const [value, scope] of [["none", "none"], ["own", "own schedules"], ["all", "all schedules"]]) {
+      const radio = el("input");
+      radio.type = "radio";
+      radio.name = key;
+      radio.value = String(value);
+      radio.setAttribute("aria-label", `${SCOPED[key]}: ${scope}`);
+      radio.setAttribute("data-1p-ignore", "");
+      if (value === "none") radio.checked = true;
+      const td = el("td");
+      td.append(radio);
+      row.append(td);
+    }
+    return row;
   }),
 );
 $("limits").append(
@@ -258,13 +272,15 @@ $("limits").append(
     input.min = "1";
     input.step = "1";
     input.autocomplete = "off";
+    input.placeholder = "No limit";
+    input.inputMode = "numeric";
     input.setAttribute("data-1p-ignore", "");
-    const wrap = el("div");
+    const wrap = el("div", undefined, "field");
     wrap.append(label, input);
     return wrap;
   }),
 );
-$("new-token").addEventListener("click", () => openEditor());
+for (const b of document.querySelectorAll("#new-token, [data-new-token]")) b.addEventListener("click", () => openEditor());
 $("repository-scope").addEventListener("change", () => syncRepositoryScope(form));
 $("copy-secret").addEventListener("click", () => void copySecret());
 $("close-secret").addEventListener("click", () => secretDialog.close());
@@ -278,5 +294,6 @@ void api("GET", "/api/meta")
     if (meta.repositoriesError) return notify(meta.repositoriesError, true);
     installed = meta.repositories;
     renderRepositories(new FormData(form).getAll("repositories").map(String));
+    syncRepositoryScope(form);
   })
   .catch((err) => notify(err.message, true));

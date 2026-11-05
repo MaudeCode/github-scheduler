@@ -8,15 +8,15 @@
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="stylesheet" href="/style.css" />
   </head>
-  <body>
+  <body class="login-page">
     <main class="login">
-      <h1>GitHub Scheduler</h1>
+      <div class="brand"><svg aria-hidden="true"><use href="/icons.svg#calendar-sync"></use></svg><h1>GitHub Scheduler</h1></div>
       <!--oidc-->
       <form method="post" action="/login">
         <label for="token">Operator token</label>
         <input id="token" name="token" type="password" autocomplete="current-password" required autofocus />
         <!--error-->
-        <button type="submit">Sign in</button>
+        <button type="submit" class="primary">Sign in</button>
       </form>
     </main>
   </body>

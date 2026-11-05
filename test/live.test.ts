@@ -96,16 +96,18 @@ test("/tokens arrives with tokens embedded, without secrets or hashes, and store
   expect(login).not.toContain('id="first-view"');
 });
 
-test("every page has the same header, marking itself as the current page", async () => {
+test("every page has the same sidebar, marking itself as the current page", async () => {
   h = harness();
-  const header = async (path: string) => (await h.call("GET", path)).text.match(/<header.*?<\/header>/s)?.[0] ?? "";
-  const links = '<a href="/">Schedules</a><a href="/history">History</a><a href="/tokens">Tokens</a>';
-  const schedules = await header("/");
-  expect(schedules).toContain(links.replace('href="/">', 'href="/" aria-current="page">'));
+  const sidebar = async (path: string) => (await h.call("GET", path)).text.match(/<aside.*?<\/aside>/s)?.[0] ?? "";
+  const link = (path: string, current = false) => `<a href="${path}"${current ? ' aria-current="page"' : ""}><svg aria-hidden="true"><use href="/icons.svg#`;
+  const schedules = await sidebar("/");
+  expect(schedules).toContain(link("/", true));
+  expect(schedules).toContain(link("/history"));
+  expect(schedules).toContain(link("/tokens"));
   expect(schedules).toContain('action="/logout"');
   for (const path of ["/history", "/tokens"]) {
-    const page = await header(path);
-    expect(page).toContain(links.replace(`href="${path}">`, `href="${path}" aria-current="page">`));
+    const page = await sidebar(path);
+    expect(page).toContain(link(path, true));
     expect(page.replace(' aria-current="page"', "")).toBe(schedules.replace(' aria-current="page"', ""));
   }
 });

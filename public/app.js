@@ -1,5 +1,5 @@
 // @ts-check
-import { $, api, badge, button, cell, el, formDialog, groupRepositories, notify, refresh, repositoryName, repositoryOwner, sameName, start, when } from "./common.js";
+import { $, api, badge, button, CRON_SHAPES, describeCron, dispatchItem, el, formDialog, groupRepositories, notify, refresh, relativeEl, repositoryName, repositoryOwner, sameName, showCount, start, when } from "./common.js";
 
 const FIELDS = ["name", "repository", "workflow", "ref", "cron", "timezone", "inputs"];
 
@@ -59,7 +59,7 @@ class Combobox {
     this.options = options;
     this.strict = strict;
     this.input.disabled = false;
-    this.input.placeholder = strict ? "Search" : "";
+    this.input.placeholder = strict ? `Search ${this.list.getAttribute("aria-label")?.toLowerCase()}` : "";
   }
 
   /** Empty and disabled, with `text` as the placeholder. @param {string} text */
@@ -198,7 +198,11 @@ function showStoredRepository() {
   showRepositories(owner, storedRepository);
 }
 
-const workflowPicker = new Combobox("workflow");
+const workflowPicker = new Combobox("workflow", () => {
+  // A blank name takes the workflow's, so most schedules need no typing here.
+  const name = field("f-name");
+  if (!name.value.trim()) name.value = workflowPicker.input.value;
+});
 const refPicker = new Combobox("ref");
 let repositoryLoad = 0;
 
@@ -222,7 +226,7 @@ async function loadRepositoryOptions(workflow, ref) {
     const { workflows: list, filtered } = workflows.value;
     // A stored schedule may name its workflow by file or by ID; keep whichever it uses.
     const stored = list.find((/** @type {any} */ w) => w.file === workflow || String(w.id) === workflow);
-    const options = list.map((/** @type {any} */ w) => ({ value: w === stored ? workflow : w.value, label: `${w.name} (${w.file})` }));
+    const options = list.map((/** @type {any} */ w) => ({ value: w === stored ? workflow : w.value, label: w.name, detail: w.file }));
     workflowPicker.setOptions(keepCurrent(options, workflow), true);
     workflowPicker.value = workflow;
     if (!filtered) $("h-workflow").textContent = "Includes workflows without a workflow_dispatch trigger. Grant the GitHub App Contents: read to list only those it can run.";
@@ -266,13 +270,6 @@ function setTimeZones(zones) {
   timezonePicker.setOptions([...first, ...rest], true);
 }
 
-// The Repeat builder writes one of these cron shapes; anything else is a custom expression.
-const CRON_SHAPES = /** @type {const} */ ({
-  hourly: /^(\d{1,2}) \* \* \* \*$/,
-  daily: /^(\d{1,2}) (\d{1,2}) \* \* \*$/,
-  weekly: /^(\d{1,2}) (\d{1,2}) \* \* ([0-6])$/,
-  monthly: /^(\d{1,2}) (\d{1,2}) (\d{1,2}) \* \*$/,
-});
 const field = (/** @type {string} */ id) => /** @type {HTMLInputElement} */ ($(id));
 
 /** Write the builder's expression into the cron field, and show only the controls the mode uses. */
@@ -283,6 +280,7 @@ function syncCron() {
   }
   const cron = field("f-cron");
   cron.readOnly = mode !== "custom";
+  $("h-cron").hidden = mode !== "custom";
   if (mode !== "custom") {
     const [hour, minute] = (field("f-time").value || "03:00").split(":").map(Number);
     const m = mode === "hourly" ? Math.min(Math.max(Number(field("f-minute").value) || 0, 0), 59) : minute;
@@ -335,7 +333,9 @@ function previewCron() {
       const { next } = await api("GET", `/api/cron-preview?${new URLSearchParams({ cron, timezone: timeZone })}`);
       if (seq !== previewSeq) return;
       const format = new Intl.DateTimeFormat(undefined, { timeZone, weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
-      $("cron-next").textContent = `Next: ${next.map((/** @type {string} */ t) => format.format(new Date(t))).join(" · ")}`;
+      const list = el("ol");
+      list.append(...next.map((/** @type {string} */ t) => el("li", format.format(new Date(t)))));
+      $("cron-next").replaceChildren(`Next runs in ${timeZone}`, list);
     } catch (err) {
       if (seq !== previewSeq) return;
       $("cron-next").textContent = "";
@@ -346,52 +346,202 @@ function previewCron() {
   }, 250);
 }
 
-function renderSchedules() {
-  const body = /** @type {HTMLTableSectionElement} */ ($("schedules").querySelector("tbody"));
-  body.replaceChildren();
+/** The schedule shown in the detail pane. The URL's `?schedule=` keeps it across reloads and shared links. @type {number | null} */
+let selectedId = null;
+let detailLoad = 0;
+
+/** @param {number | null} id @param {boolean} [push] add a history entry, so Back returns to the list on a phone */
+function select(id, push = false) {
+  selectedId = id;
+  const url = new URL(location.href);
+  if (id === null) url.searchParams.delete("schedule");
+  else url.searchParams.set("schedule", String(id));
+  if (url.href !== location.href) history[push ? "pushState" : "replaceState"](null, "", url);
+  renderList();
+  void renderDetail();
+}
+
+/** A text button with an icon. @param {string} label @param {string} icon @param {() => Promise<void>} action @param {string} [className] */
+function textButton(label, icon, action, className = "") {
+  const b = button(label, icon, action, className);
+  b.classList.remove("icon");
+  b.append(label);
+  return b;
+}
+
+/** @param {any} s */
+function scheduleActions(s) {
+  return [
+    textButton("Run now", "zap", async () => {
+      const { occurrence } = await api("POST", `/api/schedules/${s.id}/trigger`);
+      notify(`${s.name}: ${occurrence.summary.label}`, occurrence.summary.tone === "error");
+      await refresh();
+    }),
+    button(s.enabled ? "Pause" : "Resume", s.enabled ? "pause" : "play", async () => {
+      await api("POST", `/api/schedules/${s.id}/${s.enabled ? "pause" : "resume"}`);
+      await refresh();
+    }),
+    button("Edit", "pencil", async () => openEditor(s)),
+    button(
+      "Delete",
+      "trash-2",
+      async () => {
+        if (!confirm(`Delete “${s.name}” and its history?`)) return;
+        await api("DELETE", `/api/schedules/${s.id}`);
+        notify(`Deleted ${s.name}`);
+        select(null);
+        await refresh();
+      },
+      "danger",
+    ),
+  ];
+}
+
+/** Schedules by next run, soonest first; paused ones last. */
+const byNextRun = (/** @type {any} */ a, /** @type {any} */ b) => Number(!a.nextRunAt) - Number(!b.nextRunAt) || (a.nextRunAt ?? "").localeCompare(b.nextRunAt ?? "") || a.name.localeCompare(b.name);
+const sorted = () => [...schedules].sort(byNextRun);
+
+/** The schedules whose name, repository or workflow contains the filter text. */
+function filtered() {
+  const q = /** @type {HTMLInputElement} */ ($("schedule-filter")).value.trim().toLowerCase();
+  return sorted().filter((s) => !q || `${s.name} ${s.repository} ${s.workflow}`.toLowerCase().includes(q));
+}
+
+function renderList() {
+  const list = $("schedule-list");
+  list.replaceChildren();
   $("schedules-empty").hidden = schedules.length > 0;
-  for (const s of schedules) {
-    const row = body.insertRow();
-    const name = cell(row, s.name);
-    if (s.createdByToken) name.append(el("div", `${s.createdByToken.name}${s.createdByToken.revoked ? " (revoked)" : ""}`, "sub"));
-    cell(row, s.repository);
-    cell(row, `${s.workflow} @ ${s.ref}`);
-    cell(row, el("code", s.cron), el("div", s.timezone, "sub keep"));
-    cell(row, s.nextRunLocal ?? "—");
-    cell(row, badge(s.state));
+  showCount("schedules-count", schedules.length);
+  $("split").classList.toggle("has-selection", selectedId !== null);
+  const shown = filtered();
+  $("schedule-none").hidden = !schedules.length || shown.length > 0;
+  for (const s of shown) {
+    const a = el("a");
+    a.href = `/?schedule=${s.id}`;
+    if (s.id === selectedId) a.setAttribute("aria-current", "true");
     const last = s.lastOccurrence;
-    if (last) {
-      const link = el("a");
-      link.href = `/history?schedule=${s.id}`;
-      link.append(badge(last.summary), el("div", when(last.scheduledAt), "sub"));
-      cell(row, link);
-    } else cell(row, "—");
-    const actions = cell(row);
-    actions.className = "row-actions";
-    actions.append(
-      button("Run now", "zap", async () => {
-        const { occurrence } = await api("POST", `/api/schedules/${s.id}/trigger`);
-        notify(`${s.name}: ${occurrence.summary.label}`, occurrence.summary.tone === "error");
-        await refresh();
-      }),
-      button(s.enabled ? "Pause" : "Resume", s.enabled ? "pause" : "play", async () => {
-        await api("POST", `/api/schedules/${s.id}/${s.enabled ? "pause" : "resume"}`);
-        await refresh();
-      }),
-      button("Edit", "pencil", async () => openEditor(s)),
-      button(
-        "Delete",
-        "trash-2",
-        async () => {
-          if (!confirm(`Delete “${s.name}” and its history?`)) return;
-          await api("DELETE", `/api/schedules/${s.id}`);
-          notify(`Deleted ${s.name}`);
-          await refresh();
-        },
-        "danger",
-      ),
+    a.append(
+      el("span", undefined, `dot tone-${last ? last.summary.tone : s.enabled ? "ok" : "neutral"}`),
+      el("span", s.name, "name"),
+      el("span", `${s.repository} · ${describeCron(s.cron) ?? s.cron}`, "sub"),
     );
+    const next = el("span", undefined, `next${s.enabled ? "" : " off"}`);
+    const strong = el("strong");
+    strong.append(s.enabled && s.nextRunAt ? relativeEl(s.nextRunAt) : "Paused");
+    next.append(strong, s.enabled && s.nextRunLocal ? s.nextRunLocal.slice(0, 16) : "");
+    if (last) a.title = `Last dispatch: ${last.summary.label}`;
+    a.append(next);
+    a.addEventListener("click", (e) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+      e.preventDefault();
+      select(s.id, true);
+    });
+    const li = el("li");
+    li.append(a);
+    list.append(li);
   }
+}
+
+/** @param {string} title @param {HTMLElement} [aside] */
+function block(title, aside) {
+  const wrap = el("section", undefined, "block");
+  const head = el("div", undefined, "block-head");
+  head.append(el("h3", title));
+  if (aside) head.append(aside);
+  wrap.append(head);
+  return wrap;
+}
+
+async function renderDetail() {
+  const pane = $("detail");
+  const s = schedules.find((x) => x.id === selectedId);
+  const load = ++detailLoad;
+  if (!s) {
+    document.title = "GitHub Scheduler";
+    pane.className = "detail-pane idle";
+    pane.replaceChildren(el("p", schedules.length ? "Choose a schedule" : ""));
+    return;
+  }
+  pane.className = "detail-pane";
+  document.title = `${s.name} · GitHub Scheduler`;
+  const back = button("Back to schedules", "arrow-left", async () => select(null), "quiet back");
+  const head = el("div", undefined, "detail-head");
+  const title = el("div");
+  title.append(el("h2", s.name), el("span", `${s.repository} · ${s.workflow} @ ${s.ref}`, "sub"));
+  const toolbar = el("div", undefined, "toolbar");
+  toolbar.append(...scheduleActions(s));
+  head.append(title, toolbar);
+
+  const hero = el("div", undefined, "hero");
+  hero.append(el("h3", "Next run"));
+  if (s.enabled && s.nextRunAt) {
+    hero.append(relativeEl(s.nextRunAt, "big"), el("span", `${s.nextRunLocal} · ${when(s.nextRunAt)} local`, "sub"));
+  } else {
+    hero.append(el("div", "Paused", "big off"), el("span", "Resume to schedule the next run.", "sub"));
+  }
+
+  const facts = el("dl", undefined, "facts");
+  const fact = (/** @type {string} */ term, /** @type {(Node | string)[]} */ value, /** @type {string} */ className = "") => {
+    const d = el("div", undefined, className);
+    const dd = el("dd");
+    dd.append(...value);
+    d.append(el("dt", term), dd);
+    facts.append(d);
+  };
+  const phrase = describeCron(s.cron);
+  const cronSub = el("span", undefined, "sub");
+  cronSub.append(el("code", s.cron));
+  fact("Runs", phrase ? [phrase, cronSub] : [el("code", s.cron)]);
+  fact("Time zone", [s.timezone]);
+  fact("State", [badge(s.state)]);
+  if (s.createdByToken) {
+    const tokenLink = el("a", s.createdByToken.name);
+    tokenLink.href = "/tokens";
+    fact("Created by", ["Token ", tokenLink, s.createdByToken.revoked ? " (revoked)" : ""]);
+  }
+  if (Object.keys(s.inputs ?? {}).length) fact("Inputs", [el("pre", JSON.stringify(s.inputs, null, 2))], "wide");
+
+  const upcoming = block("Upcoming");
+  const upcomingList = el("ol", undefined, "upcoming");
+  upcoming.append(upcomingList);
+
+  const all = el("a", "All history");
+  all.href = `/history?schedule=${s.id}`;
+  const recent = block("Recent dispatches", all);
+  const timeline = el("ol", undefined, "timeline compact");
+  recent.append(timeline);
+
+  pane.replaceChildren(back, head, hero, facts, ...(s.enabled ? [upcoming] : []), recent);
+
+  const [next, history] = await Promise.allSettled([
+    s.enabled ? api("GET", `/api/cron-preview?${new URLSearchParams({ cron: s.cron, timezone: s.timezone })}`) : Promise.resolve({ next: [] }),
+    api("GET", `/api/occurrences?scheduleId=${s.id}&limit=8`),
+  ]);
+  if (load !== detailLoad) return; // Another schedule was chosen while loading.
+  if (next.status === "fulfilled") {
+    const format = new Intl.DateTimeFormat(undefined, { timeZone: s.timezone, weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+    upcomingList.replaceChildren(
+      ...next.value.next.map((/** @type {string} */ t) => {
+        const li = el("li");
+        li.append(el("span", format.format(new Date(t))), relativeEl(t));
+        return li;
+      }),
+    );
+  } else upcomingList.replaceChildren(el("li", next.reason.message, "error"));
+  if (history.status === "fulfilled") {
+    const { occurrences } = history.value;
+    timeline.replaceChildren(...occurrences.map((/** @type {any} */ o) => dispatchItem(o, { compact: true })));
+    if (!occurrences.length) recent.append(el("p", "No dispatches yet", "muted small"));
+  } else timeline.replaceChildren(el("li", history.reason.message, "error"));
+}
+
+function renderSchedules() {
+  // A schedule deleted elsewhere falls back to the list.
+  if (selectedId !== null && !schedules.some((s) => s.id === selectedId)) selectedId = null;
+  // Beside the list there is room for a detail, so the soonest schedule shows until one is chosen. A phone shows the list alone.
+  if (selectedId === null && schedules.length && matchMedia("(min-width: 901px)").matches) selectedId = sorted()[0].id;
+  renderList();
+  void renderDetail();
 }
 
 async function load() {
@@ -434,12 +584,20 @@ const editor = formDialog("editor", FIELDS, async (form) => {
   const { schedule } = editingId === null ? await api("POST", "/api/schedules", body) : await api("PUT", `/api/schedules/${editingId}`, body);
   editor.close();
   notify(`Saved ${schedule.name}`);
+  selectedId = schedule.id;
   await refresh();
 });
 
 function init() {
   schedules = start(load).schedules;
+  const fromUrl = Number(new URLSearchParams(location.search).get("schedule"));
+  selectedId = schedules.some((s) => s.id === fromUrl) ? fromUrl : null;
   renderSchedules();
+  window.addEventListener("popstate", () => {
+    const id = Number(new URLSearchParams(location.search).get("schedule"));
+    selectedId = schedules.some((/** @type {any} */ s) => s.id === id) ? id : null;
+    renderSchedules();
+  });
   for (const id of ["f-repeat", "f-weekday", "f-monthday", "f-time", "f-minute"]) $(id).addEventListener("input", syncCron);
   $("f-cron").addEventListener("input", previewCron);
   repositorySelect.addEventListener("change", () => void loadRepositoryOptions("", ""));
@@ -447,7 +605,8 @@ function init() {
     showRepositories(orgSelect.value, "");
     void loadRepositoryOptions("", "");
   });
-  $("new-schedule").addEventListener("click", () => openEditor());
+  for (const b of document.querySelectorAll("#new-schedule, [data-new-schedule]")) b.addEventListener("click", () => openEditor());
+  $("schedule-filter").addEventListener("input", renderList);
   void loadEditorOptions().catch((err) => notify(err.message, true));
 }
 

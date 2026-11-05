@@ -12,33 +12,17 @@
   <body>
     <!--header-->
     <main>
-      <p id="status" role="status" aria-live="polite"></p>
-
-      <section aria-labelledby="history-heading">
-        <div class="section-head">
+      <div class="page">
+        <div class="page-head">
           <h2 id="history-heading">History</h2>
           <label class="inline">Schedule <select id="history-filter"><option value="">All</option></select></label>
         </div>
-        <div class="table-wrap">
-          <table id="history">
-            <thead>
-              <tr>
-                <th scope="col">Scheduled for</th>
-                <th scope="col">Schedule</th>
-                <th scope="col">Trigger</th>
-                <th scope="col">Dispatch</th>
-                <th scope="col">Run</th>
-                <th scope="col">Workflow</th>
-                <th scope="col"><span class="sr-only">Actions</span></th>
-              </tr>
-            </thead>
-            <tbody></tbody>
-          </table>
-        </div>
-        <p id="history-empty" class="empty" hidden>No dispatches yet</p>
-      </section>
+        <p id="status" role="status" aria-live="polite"></p>
+        <div id="history" aria-labelledby="history-heading"></div>
+        <div id="history-empty" class="empty" hidden><p>No dispatches yet</p></div>
+        <p id="history-more" class="more" hidden></p>
+      </div>
     </main>
-    <footer class="foot" id="version"></footer>
     <!--data-->
   </body>
 </html>

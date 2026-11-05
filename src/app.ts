@@ -33,7 +33,7 @@ const SIGNED_IN_PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-
 const HEARTBEAT_MS = 5_000;
 const HISTORY_LIMIT = 100;
 const encoder = new TextEncoder();
-const OIDC_SIGN_IN = `<a class="button" href="/auth/oidc/login">Sign in with Pocket ID</a><p class="divider">or</p>`;
+const OIDC_SIGN_IN = `<a class="button primary" href="/auth/oidc/login">Sign in with Pocket ID</a><p class="divider">or</p>`;
 
 function sessionView(identity: Identity) {
   return identity.method === "oidc" ? { method: "oidc", label: `Signed in as ${identity.name}` } : { method: "token", label: "Signed in with the operator token" };
@@ -255,10 +255,13 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     "/tokens": { file: "tokens.html", label: "Tokens", data: () => ({ tokens: store.listTokens().map(tokenView) }) },
   };
 
-  /** The header of every signed-in page. */
+  const ICONS: Record<string, string> = { "/": "calendar-sync", "/history": "history", "/tokens": "key-round" };
+  /** The sidebar of every signed-in page. */
   function header(current: string): string {
-    const links = Object.entries(PAGES).map(([path, { label }]) => `<a href="${path}"${path === current ? ' aria-current="page"' : ""}>${label}</a>`);
-    return `<header class="top"><h1>GitHub Scheduler</h1><nav aria-label="Pages">${links.join("")}</nav><div class="session"><span id="signed-in-as"></span><form method="post" action="/logout"><button type="submit" class="icon quiet" aria-label="Sign out" title="Sign out"><svg aria-hidden="true"><use href="/icons.svg#log-out"></use></svg></button></form></div></header>`;
+    const links = Object.entries(PAGES).map(
+      ([path, { label }]) => `<a href="${path}"${path === current ? ' aria-current="page"' : ""}><svg aria-hidden="true"><use href="/icons.svg#${ICONS[path]}"></use></svg><span>${label}</span></a>`,
+    );
+    return `<aside class="side"><a class="brand" href="/"><svg aria-hidden="true"><use href="/icons.svg#calendar-sync"></use></svg><h1>GitHub Scheduler</h1></a><nav aria-label="Pages">${links.join("")}</nav><div class="session"><span id="signed-in-as"></span><form method="post" action="/logout"><button type="submit" class="icon quiet" aria-label="Sign out" title="Sign out"><svg aria-hidden="true"><use href="/icons.svg#log-out"></use></svg></button></form><span id="version"></span></div></aside>`;
   }
 
   // Live updates: every open page holds an event stream and reloads its lists when the database changed.
