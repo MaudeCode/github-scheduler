@@ -150,6 +150,10 @@ class Combobox {
     this.close();
     if (!this.strict) return;
     const typed = this.input.value.trim().toLowerCase();
+    // Text matching the current choice keeps it, so another option with the same label (two workflows
+    // both named "Deploy") cannot take its place on blur or save.
+    const current = this.options.find((o) => o.value === this.hidden.value);
+    if (current && current.label.toLowerCase() === typed) return (this.value = this.hidden.value), undefined;
     const exact = this.options.find((o) => o.label.toLowerCase() === typed || o.value.toLowerCase() === typed);
     if (exact && exact.value !== this.hidden.value) this.choose(exact);
     else this.value = this.hidden.value;
