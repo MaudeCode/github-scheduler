@@ -38,7 +38,8 @@ Page width `--page` is 1200 px, left aligned.
 
 ## Shell
 
-- **Sidebar** `.side`: 220 px, sticky, full height, `--bg-side`. Brand on top, the three pages as icon-and-label links with the current one raised, and at the bottom the session label, sign out and version. Under 900 px it becomes a top bar with icon tabs and no wordmark.
+- **Sidebar** `.side`: 220 px, sticky, full height, `--bg-side`. Brand on top, the three pages as icon-and-label links with the current one raised, and at the bottom the session label, sign out and version. Under 1100 px it is a 64 px icon rail. Under 900 px it becomes a top bar whose row sizes to its content (`body` is `grid-template-rows: auto 1fr`); under 520 px only the current page keeps its label.
+- **Widths that must work**: 382 px wide and 368 px tall are the floor (a foldable's outer display), 385 px is a foldable split-view column, and 951 × 585 is an unfolded foldable in landscape. Every phone layout is checked at those before it ships.
 - **Plain page** `.page`: heading row `.page-head` (an `h2` with an optional `.count`, and the page's one primary action or filter on the right), then content. History and Tokens.
 - **Split page** `.split`: a 320 px `.list-pane` beside a `.detail-pane`. Schedules. On a phone one pane shows at a time; `.has-selection` on the split picks the detail, and a `.back` button returns to the list.
 - **Status line** `#status`: one line under the heading, tinted accent-soft or error. Empty means hidden. Errors stay until replaced; confirmations fade after six seconds.
@@ -46,7 +47,7 @@ Page width `--page` is 1200 px, left aligned.
 
 ## Schedules page
 
-- **Pick list** `.pick-list`: a `.list-filter` search box, then one link per schedule, sorted by next run with paused ones last. A dot in the tone of the last dispatch (or the state when there is none), the name, repository and cron sentence under it, and the next run on the right. The chosen one is tinted accent-soft and carries `aria-current`. The URL's `?schedule=` holds the choice, so reloads and shared links keep it; on a wide screen the soonest schedule shows until one is chosen.
+- **Pick list** `.pick-list`: a `.list-filter` search box, then one link per schedule, sorted by next run with paused ones last (under 520 px the next run sits under the name). A dot in the tone of the last dispatch (or the state when there is none), the name, repository and cron sentence under it, and the next run on the right. The chosen one is tinted accent-soft and carries `aria-current`. The URL's `?schedule=` holds the choice, so reloads and shared links keep it; on a wide screen the soonest schedule shows until one is chosen.
 - **Detail pane**: `.detail-head` (name, repository · workflow @ ref, and the `.toolbar` with Run now, Pause or Resume, Edit, Delete), then the `.hero` (the label "Next run", the relative time at `--text-hero`, and the absolute time in the schedule's zone and the browser's), then `.facts` (a `dl` of Runs, Time zone, State, Created by, Inputs), then the `.block`s Upcoming (the next three runs from the cron preview API) and Recent dispatches (a compact timeline with a link to the full history).
 
 ## Timeline
