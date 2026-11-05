@@ -1,7 +1,10 @@
 // @ts-check
-import { $, api, badge, button, cell, el, notify, refresh, runLink, start, when } from "./common.js";
+import { $, api, button, dayLabel, dispatchItem, el, refresh, start } from "./common.js";
 
 const filter = /** @type {HTMLSelectElement} */ ($("history-filter"));
+const PAGE = 100;
+const MAX_LIMIT = 500; // The API's ceiling.
+let limit = PAGE;
 
 /** Keep the URL showing the selected schedule, so a refresh or shared link keeps it. */
 function syncUrl() {
@@ -18,49 +21,26 @@ function renderFilter(schedules, selected) {
   syncUrl();
 }
 
-/** @param {any[]} occurrences */
+/** Dispatches as a timeline, grouped by the day they were scheduled for. @param {any[]} occurrences */
 function renderHistory(occurrences) {
-  const body = /** @type {HTMLTableSectionElement} */ ($("history").querySelector("tbody"));
-  body.replaceChildren();
+  const root = $("history");
+  root.replaceChildren();
   $("history-empty").hidden = occurrences.length > 0;
+  // As many as were asked for means there may be older ones.
+  $("history-more").hidden = occurrences.length < limit || limit >= MAX_LIMIT;
+  /** @type {HTMLOListElement | null} */
+  let list = null;
+  let day = "";
   for (const o of occurrences) {
-    const a = o.latestAttempt;
-    const row = body.insertRow();
-    cell(row, when(o.scheduledAt));
-    cell(row, o.scheduleName);
-    cell(row, o.trigger === "manual" ? "Manual" : "Scheduled");
-    const dispatch = cell(row, badge(o.summary));
-    if (a?.dispatch.error) dispatch.append(el("div", a.dispatch.error, "sub"));
-    if (o.retryAt) dispatch.append(el("div", `Retry after ${when(o.retryAt)}`, "sub"));
-    if (o.attempts.length > 1) dispatch.append(el("div", `${o.attempts.length} attempts`, "sub"));
-    cell(row, runLink(a?.run ?? null));
-    cell(row, a?.workflow ? badge(a.workflow) : "—");
-    const actions = cell(row);
-    actions.className = "row-actions";
-    if (a && (a.needsReview || (a.dispatch.state === "accepted" && !a.run))) {
-      actions.append(
-        button("Check GitHub", "refresh-cw", async () => {
-          const { occurrence } = await api("POST", `/api/attempts/${a.id}/reconcile`);
-          notify(occurrence.latestAttempt.run ? `Linked run #${occurrence.latestAttempt.run.id}` : "No unique matching run found", !occurrence.latestAttempt.run);
-          await refresh();
-        }),
-      );
+    const label = dayLabel(o.scheduledAt);
+    if (!list || label !== day) {
+      day = label;
+      const section = el("section", undefined, "day");
+      list = el("ol", undefined, "timeline");
+      section.append(el("h3", label), list);
+      root.append(section);
     }
-    if (a?.needsReview) {
-      actions.append(
-        button("Link run…", "link", async () => {
-          const value = prompt("GitHub run ID created by this dispatch");
-          if (!value) return;
-          await api("POST", `/api/attempts/${a.id}/resolve`, { outcome: "dispatched", runId: Number(value) });
-          await refresh();
-        }),
-        button("Mark not dispatched", "ban", async () => {
-          if (!confirm("Confirm GitHub has no run for this dispatch. It will not be retried automatically.")) return;
-          await api("POST", `/api/attempts/${a.id}/resolve`, { outcome: "not_dispatched" });
-          await refresh();
-        }),
-      );
-    }
+    list.append(dispatchItem(o));
   }
 }
 
@@ -68,7 +48,7 @@ async function load() {
   const { schedules } = await api("GET", "/api/schedules");
   // Before asking for history, so a schedule deleted elsewhere falls back to All in this same reload.
   renderFilter(schedules, filter.value);
-  const { occurrences } = await api("GET", `/api/occurrences?limit=100${filter.value ? `&scheduleId=${filter.value}` : ""}`);
+  const { occurrences } = await api("GET", `/api/occurrences?limit=${limit}${filter.value ? `&scheduleId=${filter.value}` : ""}`);
   renderHistory(occurrences);
 }
 
@@ -76,6 +56,14 @@ const first = start(load);
 renderFilter(first.schedules, String(first.filter ?? ""));
 renderHistory(first.occurrences);
 filter.addEventListener("change", () => {
+  limit = PAGE;
   syncUrl();
   void refresh();
 });
+const older = button("Show older", "history", async () => {
+  limit = Math.min(limit + 200, MAX_LIMIT);
+  await refresh();
+});
+older.classList.remove("icon");
+older.append("Show older");
+$("history-more").append(older);

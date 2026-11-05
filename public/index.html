@@ -11,115 +11,135 @@
   </head>
   <body>
     <!--header-->
-    <main>
+    <main class="split" id="split">
       <p id="status" role="status" aria-live="polite"></p>
-
-      <section aria-labelledby="schedules-heading">
-        <div class="section-head">
-          <h2 id="schedules-heading">Schedules</h2>
-          <button type="button" id="new-schedule" class="icon" aria-label="New schedule" title="New schedule"><svg aria-hidden="true"><use href="/icons.svg#plus"></use></svg></button>
+      <section class="list-pane" aria-labelledby="schedules-heading">
+        <div class="page-head">
+          <h2 id="schedules-heading">Schedules<span class="count" id="schedules-count"></span></h2>
+          <button type="button" id="new-schedule" class="primary"><svg aria-hidden="true"><use href="/icons.svg#plus"></use></svg>New</button>
         </div>
-        <div class="table-wrap">
-          <table id="schedules">
-            <thead>
-              <tr>
-                <th scope="col">Name</th>
-                <th scope="col">Repository</th>
-                <th scope="col">Workflow</th>
-                <th scope="col">Cron</th>
-                <th scope="col">Next run</th>
-                <th scope="col">State</th>
-                <th scope="col">Last dispatch</th>
-                <th scope="col"><span class="sr-only">Actions</span></th>
-              </tr>
-            </thead>
-            <tbody></tbody>
-          </table>
+        <div class="list-filter"><input id="schedule-filter" type="search" placeholder="Filter schedules" aria-label="Filter schedules" autocomplete="off" data-1p-ignore /></div>
+        <ul id="schedule-list" class="pick-list"></ul>
+        <p id="schedule-none" class="empty small" hidden>No matches</p>
+        <div id="schedules-empty" class="empty" hidden>
+          <p>No schedules yet</p>
+          <button type="button" class="primary" data-new-schedule><svg aria-hidden="true"><use href="/icons.svg#plus"></use></svg>New schedule</button>
         </div>
-        <p id="schedules-empty" class="empty" hidden>No schedules yet</p>
       </section>
+      <section class="detail-pane idle" id="detail" aria-live="polite"></section>
     </main>
-    <footer class="foot" id="version"></footer>
     <!--data-->
 
     <dialog id="editor" aria-labelledby="editor-heading">
       <form novalidate>
-        <h2 id="editor-heading">New schedule</h2>
-        <label for="f-name">Name</label>
-        <input id="f-name" name="name" required maxlength="100" autocomplete="off" data-1p-ignore />
-        <p class="field-error" id="e-name"></p>
-
-        <label for="f-org">Organization</label>
-        <select id="f-org"><option value="" disabled selected>Choose an organization</option></select>
-
-        <label for="f-repository">Repository</label>
-        <select id="f-repository" name="repository" required disabled><option value="" disabled selected>Choose an organization first</option></select>
-        <p class="field-error" id="e-repository"></p>
-
-        <label for="f-workflow">Workflow</label>
-        <div class="combobox">
-          <input id="f-workflow" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="l-workflow" autocomplete="off" spellcheck="false" data-1p-ignore />
-          <ul id="l-workflow" role="listbox" aria-label="Workflows" hidden></ul>
+        <div class="dialog-head">
+          <h2 id="editor-heading">New schedule</h2>
+          <button type="button" class="icon quiet" data-cancel aria-label="Close" title="Close"><svg aria-hidden="true"><use href="/icons.svg#x"></use></svg></button>
         </div>
-        <input type="hidden" id="v-workflow" name="workflow" />
-        <p class="field-hint" id="h-workflow"></p>
-        <p class="field-error" id="e-workflow"></p>
+        <div class="dialog-body">
+          <div class="field">
+            <label for="f-name">Name</label>
+            <input id="f-name" name="name" required maxlength="100" autocomplete="off" autofocus data-1p-ignore />
+            <p class="field-error" id="e-name"></p>
+          </div>
 
-        <label for="f-ref">Ref</label>
-        <div class="combobox">
-          <input id="f-ref" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="l-ref" autocomplete="off" spellcheck="false" data-1p-ignore />
-          <ul id="l-ref" role="listbox" aria-label="Branches and tags" hidden></ul>
+          <div class="form-section">
+            <h3>Workflow</h3>
+            <div class="form-columns">
+              <div class="field">
+                <label for="f-org">Organization</label>
+                <select id="f-org"><option value="" disabled selected>Choose an organization</option></select>
+              </div>
+              <div class="field">
+                <label for="f-repository">Repository</label>
+                <select id="f-repository" name="repository" required disabled><option value="" disabled selected>Choose an organization first</option></select>
+                <p class="field-error" id="e-repository"></p>
+              </div>
+              <div class="field">
+                <label for="f-workflow">Workflow</label>
+                <div class="combobox">
+                  <input id="f-workflow" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="l-workflow" autocomplete="off" spellcheck="false" data-1p-ignore />
+                  <ul id="l-workflow" role="listbox" aria-label="Workflows" hidden></ul>
+                </div>
+                <input type="hidden" id="v-workflow" name="workflow" />
+                <p class="field-hint" id="h-workflow"></p>
+                <p class="field-error" id="e-workflow"></p>
+              </div>
+              <div class="field">
+                <label for="f-ref">Branch or tag</label>
+                <div class="combobox">
+                  <input id="f-ref" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="l-ref" autocomplete="off" spellcheck="false" data-1p-ignore />
+                  <ul id="l-ref" role="listbox" aria-label="Branches and tags" hidden></ul>
+                </div>
+                <input type="hidden" id="v-ref" name="ref" />
+                <p class="field-hint" id="h-ref"></p>
+                <p class="field-error" id="e-ref"></p>
+              </div>
+            </div>
+            <div class="field">
+              <label for="f-inputs">Inputs (JSON)</label>
+              <textarea id="f-inputs" name="inputs" rows="3" class="mono" data-1p-ignore>{}</textarea>
+              <p class="field-error" id="e-inputs"></p>
+            </div>
+          </div>
+
+          <div class="form-section">
+            <h3>Timing</h3>
+            <div class="form-columns">
+              <div>
+                <div class="field">
+                  <label for="f-repeat">Repeat</label>
+                  <select id="f-repeat">
+                    <option value="hourly">Every hour</option>
+                    <option value="daily">Every day</option>
+                    <option value="weekly">Every week</option>
+                    <option value="monthly">Every month</option>
+                    <option value="custom">Custom cron expression</option>
+                  </select>
+                </div>
+                <div class="cron-parts">
+                  <div data-modes="weekly">
+                    <label for="f-weekday">Day</label>
+                    <select id="f-weekday"><option value="0">Sunday</option><option value="1">Monday</option><option value="2">Tuesday</option><option value="3">Wednesday</option><option value="4">Thursday</option><option value="5">Friday</option><option value="6">Saturday</option></select>
+                  </div>
+                  <div data-modes="monthly">
+                    <label for="f-monthday">Day of month</label>
+                    <select id="f-monthday"><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="7">7</option><option value="8">8</option><option value="9">9</option><option value="10">10</option><option value="11">11</option><option value="12">12</option><option value="13">13</option><option value="14">14</option><option value="15">15</option><option value="16">16</option><option value="17">17</option><option value="18">18</option><option value="19">19</option><option value="20">20</option><option value="21">21</option><option value="22">22</option><option value="23">23</option><option value="24">24</option><option value="25">25</option><option value="26">26</option><option value="27">27</option><option value="28">28</option></select>
+                  </div>
+                  <div data-modes="daily weekly monthly">
+                    <label for="f-time">Time</label>
+                    <input id="f-time" type="time" value="03:00" required />
+                  </div>
+                  <div data-modes="hourly">
+                    <label for="f-minute">Minute past the hour</label>
+                    <input id="f-minute" type="number" min="0" max="59" value="0" required />
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="f-cron">Cron expression</label>
+                  <input id="f-cron" name="cron" required class="mono" spellcheck="false" autocomplete="off" data-1p-ignore />
+                  <p class="field-hint" id="h-cron" hidden>minute · hour · day of month · month · day of week</p>
+                  <p class="field-error" id="e-cron"></p>
+                </div>
+              </div>
+              <div>
+                <div class="field">
+                  <label for="f-timezone">Time zone</label>
+                  <div class="combobox">
+                    <input id="f-timezone" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="l-timezone" autocomplete="off" spellcheck="false" data-1p-ignore />
+                    <ul id="l-timezone" role="listbox" aria-label="Time zones" hidden></ul>
+                  </div>
+                  <input type="hidden" id="v-timezone" name="timezone" />
+                  <p class="field-error" id="e-timezone"></p>
+                </div>
+                <div class="cron-preview" id="cron-next" aria-live="polite"></div>
+              </div>
+            </div>
+          </div>
         </div>
-        <input type="hidden" id="v-ref" name="ref" />
-        <p class="field-hint" id="h-ref"></p>
-        <p class="field-error" id="e-ref"></p>
-
-        <label for="f-repeat">Repeat</label>
-        <select id="f-repeat">
-          <option value="hourly">Every hour</option>
-          <option value="daily">Every day</option>
-          <option value="weekly">Every week</option>
-          <option value="monthly">Every month</option>
-          <option value="custom">Custom cron expression</option>
-        </select>
-        <div class="cron-parts">
-          <div data-modes="weekly">
-            <label for="f-weekday">Day</label>
-            <select id="f-weekday"><option value="0">Sunday</option><option value="1">Monday</option><option value="2">Tuesday</option><option value="3">Wednesday</option><option value="4">Thursday</option><option value="5">Friday</option><option value="6">Saturday</option></select>
-          </div>
-          <div data-modes="monthly">
-            <label for="f-monthday">Day of month</label>
-            <select id="f-monthday"><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="7">7</option><option value="8">8</option><option value="9">9</option><option value="10">10</option><option value="11">11</option><option value="12">12</option><option value="13">13</option><option value="14">14</option><option value="15">15</option><option value="16">16</option><option value="17">17</option><option value="18">18</option><option value="19">19</option><option value="20">20</option><option value="21">21</option><option value="22">22</option><option value="23">23</option><option value="24">24</option><option value="25">25</option><option value="26">26</option><option value="27">27</option><option value="28">28</option></select>
-          </div>
-          <div data-modes="daily weekly monthly">
-            <label for="f-time">Time</label>
-            <input id="f-time" type="time" value="03:00" required />
-          </div>
-          <div data-modes="hourly">
-            <label for="f-minute">Minute past the hour</label>
-            <input id="f-minute" type="number" min="0" max="59" value="0" required />
-          </div>
-        </div>
-        <label for="f-cron">Cron expression</label>
-        <input id="f-cron" name="cron" required class="mono" spellcheck="false" autocomplete="off" data-1p-ignore />
-        <p class="field-hint" id="cron-next" aria-live="polite"></p>
-        <p class="field-error" id="e-cron"></p>
-
-        <label for="f-timezone">Time zone</label>
-        <div class="combobox">
-          <input id="f-timezone" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="l-timezone" autocomplete="off" spellcheck="false" data-1p-ignore />
-          <ul id="l-timezone" role="listbox" aria-label="Time zones" hidden></ul>
-        </div>
-        <input type="hidden" id="v-timezone" name="timezone" />
-        <p class="field-error" id="e-timezone"></p>
-
-        <label for="f-inputs">Inputs (JSON)</label>
-        <textarea id="f-inputs" name="inputs" rows="4" class="mono" data-1p-ignore>{}</textarea>
-        <p class="field-error" id="e-inputs"></p>
-
         <div class="actions">
-          <button type="submit" class="icon" aria-label="Save" title="Save"><svg aria-hidden="true"><use href="/icons.svg#save"></use></svg></button>
-          <button type="button" class="icon quiet" data-cancel aria-label="Cancel" title="Cancel"><svg aria-hidden="true"><use href="/icons.svg#x"></use></svg></button>
+          <button type="button" class="quiet" data-cancel>Cancel</button>
+          <button type="submit" class="primary">Save schedule</button>
         </div>
       </form>
     </dialog>

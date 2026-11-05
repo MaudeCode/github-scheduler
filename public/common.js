@@ -35,10 +35,15 @@ export async function api(method, path, body) {
 }
 
 /** @param {string} message @param {boolean} [error] */
+/** @type {ReturnType<typeof setTimeout> | undefined} */
+let notifyTimer;
+/** Show a line at the top of the page. Errors stay until replaced; confirmations fade after a few seconds. @param {string} message @param {boolean} [error] */
 export function notify(message, error = false) {
   const el = $("status");
   el.textContent = message;
   el.className = error ? "error" : "";
+  clearTimeout(notifyTimer);
+  if (message && !error) notifyTimer = setTimeout(() => el.textContent === message && notify(""), 6_000);
 }
 
 /**
@@ -56,8 +61,72 @@ export function el(tag, text, className) {
 /** @param {{label: string, tone: string}} badge */
 export const badge = (badge) => el("span", badge.label, `badge tone-${badge.tone}`);
 
-/** @param {string | null} iso */
-export const when = (iso) => (iso ? new Date(iso).toLocaleString() : "—");
+const DATE_TIME = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+const DATE_TIME_YEAR = new Intl.DateTimeFormat(undefined, { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+/** A moment in the browser's zone: "Nov 4, 03:55 PM", with the year once it differs from this one. @param {string | null} iso */
+export const when = (iso) => (iso ? (new Date(iso).getFullYear() === new Date().getFullYear() ? DATE_TIME : DATE_TIME_YEAR).format(new Date(iso)) : "—");
+
+const RELATIVE = new Intl.RelativeTimeFormat(undefined, { numeric: "auto", style: "long" });
+/** How far `iso` is from now: "in 6 hours", "2 minutes ago", "yesterday". @param {string | null} iso */
+export function relative(iso) {
+  if (!iso) return "—";
+  const seconds = Math.round((new Date(iso).getTime() - Date.now()) / 1000);
+  /** @type {[Intl.RelativeTimeFormatUnit, number][]} */
+  const units = [["year", 31_536_000], ["month", 2_592_000], ["week", 604_800], ["day", 86_400], ["hour", 3600], ["minute", 60]];
+  for (const [unit, size] of units) if (Math.abs(seconds) >= size) return RELATIVE.format(Math.trunc(seconds / size), unit);
+  return seconds < 0 ? "just now" : "in under a minute";
+}
+
+/** An element showing how far `iso` is from now, kept current by `tick()`. @param {string} iso @param {string} [className] */
+export function relativeEl(iso, className) {
+  const node = el("span", relative(iso), className);
+  node.dataset.rel = iso;
+  return node;
+}
+
+/** Re-render every relative time on the page once a minute, so "in 10 minutes" does not go stale between changes. */
+export function tick() {
+  setInterval(() => {
+    for (const node of document.querySelectorAll("[data-rel]")) node.textContent = relative(/** @type {HTMLElement} */ (node).dataset.rel ?? null);
+  }, 60_000);
+}
+
+/** A moment as a table cell: relative first, absolute under it. @param {string | null} iso @param {string} [absolute] what to show under the relative time, defaulting to the browser-zone time */
+export function moment(iso, absolute) {
+  const wrap = el("div", undefined, "when");
+  if (!iso) return wrap.append("—"), wrap;
+  const rel = el("strong");
+  rel.append(relativeEl(iso));
+  wrap.append(rel, el("span", absolute ?? when(iso), "sub"));
+  wrap.title = new Date(iso).toLocaleString();
+  return wrap;
+}
+
+// The Repeat builder in the schedule editor writes one of these cron shapes; anything else is a custom expression.
+export const CRON_SHAPES = /** @type {const} */ ({
+  hourly: /^(\d{1,2}) \* \* \* \*$/,
+  daily: /^(\d{1,2}) (\d{1,2}) \* \* \*$/,
+  weekly: /^(\d{1,2}) (\d{1,2}) \* \* ([0-6])$/,
+  monthly: /^(\d{1,2}) (\d{1,2}) (\d{1,2}) \* \*$/,
+});
+const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const pad = (/** @type {number} */ n) => String(n).padStart(2, "0");
+/** The builder shapes in words: "Daily at 03:00". Anything else is null. @param {string} cron */
+export function describeCron(cron) {
+  for (const [name, shape] of Object.entries(CRON_SHAPES)) {
+    const m = cron.trim().match(shape);
+    if (!m) continue;
+    const [minute = 0, hour = 0, day = 0] = m.slice(1).map(Number);
+    if (minute > 59 || (name !== "hourly" && hour > 23) || (name === "monthly" && (day < 1 || day > 28))) continue;
+    const at = `${pad(hour)}:${pad(minute)}`;
+    if (name === "hourly") return `Hourly at :${pad(minute)}`;
+    if (name === "daily") return `Daily at ${at}`;
+    if (name === "weekly") return `${WEEKDAYS[day]}s at ${at}`;
+    const ordinal = day === 1 ? "1st" : day === 2 ? "2nd" : day === 3 ? "3rd" : day === 21 ? "21st" : day === 22 ? "22nd" : day === 23 ? "23rd" : `${day}th`;
+    return `Monthly on the ${ordinal} at ${at}`;
+  }
+  return null;
+}
 
 /** GitHub spells owners and repositories case-insensitively. @param {string} a @param {string} b */
 export const sameName = (a, b) => a.toLowerCase() === b.toLowerCase();
@@ -119,7 +188,7 @@ export function formDialog(id, fields, submit) {
   const clearErrors = () => {
     for (const f of fields) $(`e-${f}`).textContent = "";
   };
-  dialog.querySelector("[data-cancel]")?.addEventListener("click", () => dialog.close());
+  for (const cancel of dialog.querySelectorAll("[data-cancel]")) cancel.addEventListener("click", () => dialog.close());
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     clearErrors();
@@ -149,6 +218,92 @@ export function cell(row, ...content) {
   td.append(...content);
   return td;
 }
+
+/** The buttons of a row, grouped so they stay together. @param {HTMLTableRowElement} row @param {...HTMLElement} buttons */
+export function rowActions(row, ...buttons) {
+  const td = cell(row, Object.assign(el("div", undefined, "row-action-group"), { role: "group" }));
+  td.className = "row-actions";
+  td.firstElementChild?.append(...buttons);
+  return td;
+}
+
+/**
+ * One dispatch on a timeline: a dot in its tone, when, which schedule, the dispatch state, the run and its result,
+ * and the review actions an unresolved attempt needs. `compact` leaves out the schedule name (the pane already says it).
+ * @param {any} o an occurrence view @param {{ compact?: boolean }} [options]
+ */
+export function dispatchItem(o, { compact = false } = {}) {
+  const a = o.latestAttempt;
+  const li = el("li");
+  const t = el("span", undefined, "t");
+  t.append(el("strong", TIME.format(new Date(o.scheduledAt))), o.trigger === "manual" ? "Manual" : "Scheduled");
+  t.title = when(o.scheduledAt);
+  const what = el("span", undefined, "what");
+  what.append(badge(o.summary));
+  if (a?.dispatch.error) what.append(el("span", a.dispatch.error, "sub"));
+  if (o.retryAt) what.append(el("span", `Retry after ${when(o.retryAt)}`, "sub"));
+  if (o.attempts.length > 1) what.append(el("span", `${o.attempts.length} attempts`, "sub"));
+  const run = el("span", undefined, "run");
+  if (a?.run || !compact) run.append(runLink(a?.run ?? null));
+  const result = el("span", undefined, "result");
+  if (a?.workflow) result.append(badge(a.workflow));
+  const actions = el("span", undefined, "row-action-group");
+  if (a && (a.needsReview || (a.dispatch.state === "accepted" && !a.run))) {
+    actions.append(
+      button("Check GitHub", "refresh-cw", async () => {
+        const { occurrence } = await api("POST", `/api/attempts/${a.id}/reconcile`);
+        notify(occurrence.latestAttempt.run ? `Linked run #${occurrence.latestAttempt.run.id}` : "No unique matching run found", !occurrence.latestAttempt.run);
+        await refresh();
+      }),
+    );
+  }
+  if (a?.needsReview) {
+    actions.append(
+      button("Link run…", "link", async () => {
+        const value = prompt("GitHub run ID created by this dispatch");
+        if (!value) return;
+        await api("POST", `/api/attempts/${a.id}/resolve`, { outcome: "dispatched", runId: Number(value) });
+        await refresh();
+      }),
+      button("Mark not dispatched", "ban", async () => {
+        if (!confirm("Confirm GitHub has no run for this dispatch. It will not be retried automatically.")) return;
+        await api("POST", `/api/attempts/${a.id}/resolve`, { outcome: "not_dispatched" });
+        await refresh();
+      }),
+    );
+  }
+  const dot = el("span", undefined, `dot tone-${o.summary.tone}`);
+  if (compact) {
+    const who = el("span", undefined, "who");
+    who.append(what, result.childElementCount ? result : "");
+    const rel = el("strong");
+    rel.append(relativeEl(o.scheduledAt));
+    t.replaceChildren(rel, `${DATE_TIME.format(new Date(o.scheduledAt))} · ${o.trigger === "manual" ? "Manual" : "Scheduled"}`);
+    const tail = el("span", undefined, "tail");
+    tail.append(run, actions);
+    li.append(dot, who, t, tail);
+  } else {
+    const who = el("span", undefined, "who");
+    const name = el("a", o.scheduleName, "name");
+    name.href = `/?schedule=${o.scheduleId}`;
+    who.append(name);
+    li.append(t, dot, who, what, run, result, actions);
+  }
+  return li;
+}
+
+const TIME = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
+const DAY = new Intl.DateTimeFormat(undefined, { weekday: "long", month: "long", day: "numeric" });
+/** "Today", "Yesterday" or the date, for grouping a timeline by day. @param {string} iso */
+export function dayLabel(iso) {
+  const d = new Date(iso);
+  const today = new Date();
+  const days = Math.round((Date.UTC(today.getFullYear(), today.getMonth(), today.getDate()) - Date.UTC(d.getFullYear(), d.getMonth(), d.getDate())) / 86_400_000);
+  return days === 0 ? "Today" : days === 1 ? "Yesterday" : `${DAY.format(d)}${d.getFullYear() === today.getFullYear() ? "" : ` ${d.getFullYear()}`}`;
+}
+
+/** "3 schedules" beside a page heading. @param {string} id @param {number} n */
+export const showCount = (id, n) => (($(id).textContent = n ? String(n) : ""), undefined);
 
 /** @param {{id: number, url: string | null} | null} run */
 export function runLink(run) {
@@ -218,5 +373,6 @@ export function start(load) {
   const release = /^\d+\.\d+\.\d+$/.test(first.version) ? `https://github.com/MaudeCode/github-scheduler/releases/tag/v${first.version}` : null;
   $("version").replaceChildren(release ? Object.assign(document.createElement("a"), { href: release, textContent: `v${first.version}` }) : `v${first.version}`);
   listen();
+  tick();
   return first;
 }

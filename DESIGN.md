@@ -1,0 +1,100 @@
+# Design system
+
+The rules behind `public/style.css`. Every page uses the tokens and components below and nothing else. A new element starts by finding its sibling here; a new component is added to this file and to the stylesheet in the same change.
+
+## Principles
+
+- **When is the product.** A schedule's next run is the biggest thing on the screen, as a relative time. The cron is shown as a sentence first and an expression second.
+- **Tables, not cards.** Repeated content is rows with hairline separators. No boxed items, no tiles, no grids of panels. Dialogs, menus and listboxes are the only enclosed surfaces.
+- **One accent.** Ink teal is for primary actions, the current page, links and focus. Status uses the five tones and nothing else.
+- **Text labels on primary actions, icons on the rest.** A button that creates, saves or runs says what it does. Secondary actions are icon buttons with a tooltip and accessible name, always visible beside what they act on.
+- **Nothing decorative.** No eyebrow labels, no subtitles that repeat the heading, no empty-state prose beyond the fact and the action.
+- **System fonts.** The CSP is `default-src 'self'`, so nothing is loaded from elsewhere.
+
+## Tokens
+
+Defined on `:root`, redefined under `prefers-color-scheme: dark`.
+
+| Token | Light | Dark | Use |
+|---|---|---|---|
+| `--bg` | `#fbfbfa` | `#131619` | page |
+| `--bg-raised` | `#ffffff` | `#1a1e23` | inputs, buttons, dialogs, listboxes |
+| `--bg-sunken` | `#f1f2f0` | `#0e1114` | hover, read-only and disabled fields |
+| `--fg` | `#1a1d21` | `#e7e9ec` | text |
+| `--fg-muted` | `#626b76` | `#9aa3ad` | secondary text, column headings, nav |
+| `--fg-faint` | `#9aa2ab` | `#6a737d` | footer, placeholders |
+| `--line` | `#e1e4e8` | `#272d34` | separators |
+| `--line-strong` | `#c9ced5` | `#39414a` | input and button borders |
+| `--accent` | `#0f6e78` | `#4fb8c2` | primary action, current nav, links, focus |
+| `--accent-fg` | `#ffffff` | `#0b1517` | text on accent |
+| `--accent-soft` | 12 % accent | 12 % accent | selected listbox row, info status line |
+| `--ok` `--pending` `--warn` `--error` `--neutral` | green, amber, orange, red, grey | brighter versions | status badges only |
+
+Type: `--font` (system sans) for everything, `--mono` for cron expressions, inputs JSON and secrets. Scale `--text-xs` 12 px, `--text-sm` 13 px, `--text-md` 15 px (body), `--text-lg` 17 px, `--text-xl` 22 px, `--text-2xl` 28 px (page heading). Numbers are tabular everywhere.
+
+Space: `--space-1` 4 px to `--space-7` 48 px, doubling-ish. Radius: `--radius-sm` 4, `--radius` 6, `--radius-lg` 10 (dialogs only). Controls are `--control` tall: 36 px, 44 px on touch.
+
+Page width `--page` is 1200 px, left aligned.
+
+## Shell
+
+- **Sidebar** `.side`: 220 px, sticky, full height, `--bg-side`. Brand on top, the three pages as icon-and-label links with the current one raised, and at the bottom the session label, sign out and version. Under 900 px it becomes a top bar with icon tabs and no wordmark.
+- **Plain page** `.page`: heading row `.page-head` (an `h2` with an optional `.count`, and the page's one primary action or filter on the right), then content. History and Tokens.
+- **Split page** `.split`: a 320 px `.list-pane` beside a `.detail-pane`. Schedules. On a phone one pane shows at a time; `.has-selection` on the split picks the detail, and a `.back` button returns to the list.
+- **Status line** `#status`: one line under the heading, tinted accent-soft or error. Empty means hidden. Errors stay until replaced; confirmations fade after six seconds.
+- **Relative times** are rendered by `relativeEl()` and re-rendered every minute by `tick()`, so "in 10 minutes" never goes stale between server changes.
+
+## Schedules page
+
+- **Pick list** `.pick-list`: a `.list-filter` search box, then one link per schedule, sorted by next run with paused ones last. A dot in the tone of the last dispatch (or the state when there is none), the name, repository and cron sentence under it, and the next run on the right. The chosen one is tinted accent-soft and carries `aria-current`. The URL's `?schedule=` holds the choice, so reloads and shared links keep it; on a wide screen the soonest schedule shows until one is chosen.
+- **Detail pane**: `.detail-head` (name, repository · workflow @ ref, and the `.toolbar` with Run now, Pause or Resume, Edit, Delete), then the `.hero` (the label "Next run", the relative time at `--text-hero`, and the absolute time in the schedule's zone and the browser's), then `.facts` (a `dl` of Runs, Time zone, State, Created by, Inputs), then the `.block`s Upcoming (the next three runs from the cron preview API) and Recent dispatches (a compact timeline with a link to the full history).
+
+## Timeline
+
+`.timeline` is an `ol` of dispatches, newest first, with a 2 px rail through a dot per item in the tone of its summary. Each item: time and trigger, the schedule name, the dispatch badge with its error or retry under it, the run link, the workflow result badge, and the review actions an unresolved attempt needs. `dispatchItem()` in `common.js` builds it; `{ compact: true }` drops the schedule name and stacks the badges for the detail pane. History groups items under `.day` headings (Today, Yesterday, then the date) that stick while scrolling, links each schedule name to its detail, and offers "Show older" while the page is full.
+
+## Components
+
+### Table
+`.table-wrap > table`, for Tokens. Column headings are `--text-xs` muted, not uppercase. Rows separate with `--line`. First column has no left padding so text aligns with the heading. Cell helpers:
+
+- `.lead` first line of a cell at weight 500; `.sub` a muted second line.
+- `.when` a moment: relative time bold, absolute time under it, full timestamp as the title. Built by `moment()` in `common.js`.
+- `.wrap` for free text that must wrap (names, errors); `.nowrap` for times and identifiers.
+- `td.row-actions > .row-action-group` holds quiet icon buttons, built by `rowActions()`.
+- `.empty` the empty state: the fact in one line and the primary action.
+
+### Badge
+`.badge.tone-*`: dot, label, tinted pill. The tone comes from the server (`ok`, `pending`, `warn`, `error`, `neutral`). A badge inside a link gets no underline and darkens on hover.
+
+### Chip
+`.chips > .chip`: outlined, unstyled, for lists of grants and limits. `<b>` inside a chip is the scope.
+
+### Buttons
+- `button.primary` the page's one main action, text with an optional leading icon.
+- `button` (default) bordered, raised, for secondary actions in dialogs.
+- `button.quiet` borderless; `button.icon` square; `button.danger` red text and tint on hover.
+- Disabled is 55 % opacity with a progress cursor while the action runs.
+
+### Forms
+`.field` wraps one label, control and its `.field-hint` or `.field-error`. `.form-columns` is two columns on wide screens, one on phones. `.form-section` has a hairline above and an `h3`. `fieldset` and `legend` group checkboxes, radios and limit fields. `.field-grid` auto-fits 160 px columns. `label.check` is a checkbox or radio with its text; `.check-row` lays those out inline.
+
+Selects use a drawn chevron, so they look the same in every browser. `.combobox` is a text input with a filtered `[role=listbox]` below, following the WAI-ARIA 1.2 pattern. `#repository-list` is the scrolling tree of organizations and repositories in the token editor.
+
+### Permission matrix
+`.matrix`: a table with one row per permission and a radio per scope (None, Own schedules, All schedules). Every grant is visible at once and changes in one click. Booleans that are not scoped (Create schedules) are a checkbox under it.
+
+### Repository scope
+Radios for "All installed repositories (n)" or "Selected (n)", with the counts live. Selected opens `#repository-list`: a filter box, then one `details` per organization with a tri-state checkbox and tally in its summary and a checkbox per repository inside.
+
+### Dialog
+`dialog > form` or `dialog > .dialog-body-wrap`, three parts: `.dialog-head` (title, close icon), `.dialog-body` (scrolls), `.actions` (Cancel, then the primary action, right aligned). Width 720 px, `--radius-lg`, `--shadow-modal`.
+
+### Schedule editor
+Name, then a **Workflow** section (organization, repository, workflow, branch or tag, inputs) and a **Timing** section (repeat builder and cron on the left, time zone and the next three runs on the right). The cron expression is read-only unless Repeat is Custom. `describeCron()` in `common.js` turns the four builder shapes into a sentence; anything else shows as code.
+
+## Icons
+`public/icons.svg` sprite (Lucide). Referenced as `<svg><use href="/icons.svg#name"/></svg>`; size and stroke come from the button or brand style. Add an icon to the sprite, never inline.
+
+## Accessibility floor
+Focus ring 2 px accent on every control. Row action buttons have `aria-label` and `title`. Tables have `aria-labelledby`. Status line is `role=status` and `aria-live`. Dialogs are native `<dialog>` with `aria-labelledby`. `prefers-reduced-motion` disables transitions. Touch targets are 44 px.
