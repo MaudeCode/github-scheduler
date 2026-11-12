@@ -78,7 +78,7 @@ export class Auth {
   }
 
   private cookie(value: string, maxAgeSeconds: number): string {
-    return cookieHeader(COOKIE, value, { maxAgeSeconds, secure: this.cookieSecure, sameSite: "Strict" });
+    return cookieHeader(COOKIE, value, { maxAgeSeconds, secure: this.cookieSecure, sameSite: "Lax" });
   }
 
   startSession(identity: Identity): string {

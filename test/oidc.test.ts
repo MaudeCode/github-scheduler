@@ -70,7 +70,7 @@ describe("OIDC sign-in", () => {
     expect(callback.status).toBe(200);
     expect(await callback.text()).toContain('<meta http-equiv="refresh" content="0;url=/">');
     const session = setCookie(callback, "gs_session");
-    expect(session).toContain("HttpOnly; SameSite=Strict");
+    expect(session).toContain("HttpOnly; SameSite=Lax; Max-Age=43200");
     expect(setCookie(callback, "gs_oidc")).toContain("Max-Age=0");
 
     const cookie = `gs_session=${cookieValue(session)}`;

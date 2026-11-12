@@ -571,8 +571,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         res.headers.append("Set-Cookie", oidc.clearLoginCookie());
         return res;
       }
-      // A meta refresh is a same-site navigation, so the SameSite=Strict session cookie is sent with
-      // it; a redirect would still count as the provider's cross-site navigation.
+      // Finish on a same-site navigation after the provider's callback.
       const headers = new Headers({ "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
       headers.append("Set-Cookie", auth.startSession(result.identity));
       headers.append("Set-Cookie", oidc.clearLoginCookie());
