@@ -32,7 +32,8 @@ describe("authentication", () => {
     const signedIn = await form(OPERATOR_TOKEN);
     expect(signedIn.status).toBe(303);
     const cookie = signedIn.headers.get("set-cookie")!.split(";")[0]!;
-    expect(signedIn.headers.get("set-cookie")).toContain("HttpOnly; SameSite=Strict");
+    // Lax sends the valid session when returning through an external top-level link.
+    expect(signedIn.headers.get("set-cookie")).toContain("HttpOnly; SameSite=Lax; Max-Age=43200");
 
     const session = { authorization: "", cookie };
     expect((await h.call("GET", "/", undefined, session)).text).toContain("/app.js");
