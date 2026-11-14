@@ -97,6 +97,8 @@ The UI offers up to two ways to sign in, and both create the same 12-hour sessio
 - **Operator token.** Always available. It also works as an API credential (`Authorization: Bearer`), and is the break-glass sign-in when the identity provider is down.
 - **Pocket ID (OIDC).** Shown when `OIDC_ISSUER_URL` is set. The service uses the authorization code flow with PKCE (S256), state and nonce, and verifies the ID token's signature against the provider's JWKS, plus its issuer, audience and expiry. Login state is single-use and expires after 10 minutes. A user outside `OIDC_ALLOWED_GROUPS` is refused. Provider tokens are not stored and are not accepted by the API. Sign-out ends the local session only.
 
+After an OIDC sign-in, Scheduler remembers that sign-in method in a separate HttpOnly cookie. If its local session expires, opening a page checks the provider with `prompt=none`: an active provider session restores access to that page without another sign-in click. Fresh ID-token and group checks still apply. If the provider requires sign-in or consent, refuses access, or is unavailable, Scheduler shows the sign-in page once and stops automatic recovery. Sign-out and operator-token sign-in clear the remembered SSO method. The hint lasts up to a year, grants no access by itself, and does not extend either the local session or the provider's session. An already-valid local session keeps its existing expiry; this is not provider logout synchronization.
+
 [API tokens](#api-tokens) can't sign in: they are refused at the sign-in form and get the sign-in page.
 
 If the provider is unreachable, "Sign in with Pocket ID" shows an error while token sign-in and `/readyz` keep working.

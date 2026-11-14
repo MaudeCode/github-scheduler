@@ -84,7 +84,16 @@ export class FakeOidc {
       });
     }
     if (path === "/jwks") return Response.json({ keys: [this.jwk] });
-    if (path === "/authorize" && this.autoApproveAs) return Response.redirect(this.approve(req.url, this.autoApproveAs), 302);
+    if (path === "/authorize") {
+      if (this.autoApproveAs) return Response.redirect(this.approve(req.url, this.autoApproveAs), 302);
+      const params = new URL(req.url).searchParams;
+      if (params.get("prompt") === "none" && params.get("client_id") === this.clientId) {
+        const back = new URL(params.get("redirect_uri")!);
+        back.searchParams.set("error", "login_required");
+        back.searchParams.set("state", params.get("state")!);
+        return Response.redirect(back, 302);
+      }
+    }
     if (path === "/token" && req.method === "POST") return this.token(req);
     return new Response("not found", { status: 404 });
   }

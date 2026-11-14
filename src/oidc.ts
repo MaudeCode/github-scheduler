@@ -10,11 +10,11 @@ const LOGIN_TTL_MS = 10 * 60_000;
 const MAX_PENDING = 1000;
 export const CALLBACK_PATH = "/auth/oidc/callback";
 
-type Pending = { state: string; nonce: string; verifier: string; createdAt: number };
+type Pending = { state: string; nonce: string; verifier: string; createdAt: number; returnTo: string; silent: boolean };
 
 export type OidcResult =
-  | { ok: true; identity: Extract<Identity, { method: "oidc" }> }
-  | { ok: false; status: 401 | 403; message: string };
+  | { ok: true; identity: Extract<Identity, { method: "oidc" }>; returnTo: string }
+  | { ok: false; status: 401 | 403; message: string; silent: boolean };
 
 /**
  * OpenID Connect sign-in (authorization code with PKCE) through openid-client, which owns
@@ -69,7 +69,7 @@ export class Oidc {
   }
 
   /** Start a sign-in: returns the authorization URL and the cookie that ties the callback to it. */
-  async begin(): Promise<{ location: string; cookie: string }> {
+  async begin(options: { returnTo?: string; silent?: boolean } = {}): Promise<{ location: string; cookie: string }> {
     const config = await this.config();
     const now = this.now();
     for (const [id, p] of this.pending) if (now - p.createdAt > LOGIN_TTL_MS) this.pending.delete(id);
@@ -80,6 +80,8 @@ export class Oidc {
       nonce: client.randomNonce(),
       verifier: client.randomPKCECodeVerifier(),
       createdAt: now,
+      returnTo: options.returnTo ?? "/",
+      silent: options.silent ?? false,
     };
     const id = randomBytes(32).toString("base64url");
     this.pending.set(id, pending);
@@ -90,6 +92,7 @@ export class Oidc {
       nonce: pending.nonce,
       code_challenge: await client.calculatePKCECodeChallenge(pending.verifier),
       code_challenge_method: "S256",
+      ...(pending.silent ? { prompt: "none" } : {}),
     });
     return { location: url.href, cookie: this.loginCookie(id, LOGIN_TTL_MS / 1000) };
   }
@@ -101,7 +104,7 @@ export class Oidc {
     if (id) this.pending.delete(id);
     const fail = (reason: string, status: 401 | 403 = 401, message = "Sign-in failed. Start again."): OidcResult => {
       this.log.warn("Sign-in", { method: "oidc", outcome: "rejected", reason });
-      return { ok: false, status, message };
+      return { ok: false, status, message, silent: pending?.silent ?? false };
     };
     if (!pending) return fail("missing or used login state");
     if (this.now() - pending.createdAt > LOGIN_TTL_MS) return fail("login state expired", 401, "Sign-in expired. Start again.");
@@ -129,10 +132,10 @@ export class Oidc {
     const groups = Array.isArray(claims.groups) ? claims.groups.filter((g): g is string => typeof g === "string") : [];
     if (!groups.some((g) => this.settings.allowedGroups.includes(g))) {
       this.log.warn("Sign-in", { method: "oidc", outcome: "not allowed", subject: claims.sub });
-      return { ok: false, status: 403, message: "Your account is not allowed to use GitHub Scheduler." };
+      return { ok: false, status: 403, message: "Your account is not allowed to use GitHub Scheduler.", silent: pending.silent };
     }
     const label = [claims.name, claims.preferred_username, claims.email].find((v): v is string => typeof v === "string" && v.length > 0);
     this.log.info("Sign-in", { method: "oidc", outcome: "accepted", subject: claims.sub });
-    return { ok: true, identity: { method: "oidc", subject: claims.sub, name: label ?? claims.sub } };
+    return { ok: true, identity: { method: "oidc", subject: claims.sub, name: label ?? claims.sub }, returnTo: pending.returnTo };
   }
 }

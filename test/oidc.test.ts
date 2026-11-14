@@ -84,6 +84,87 @@ describe("OIDC sign-in", () => {
     expect((await (await browser("/api/meta", { cookie: tokenCookie })).json()).session.method).toBe("token");
   });
 
+  test.each(["expired", "missing", "legacy"])("an %s local session is restored through the still-valid provider session", async (local) => {
+    await setup();
+    const { callback } = await signIn(ADA);
+    const oldSession = `gs_session=${cookieValue(setCookie(callback, "gs_session"))}`;
+    const upgraded = local === "legacy" ? await browser("/", { cookie: oldSession }) : callback;
+    const hint = `gs_sso=${cookieValue(setCookie(upgraded, "gs_sso"))}`;
+    h.clock.advance(12 * 60 * MINUTE);
+    h.restart();
+    const cookie = local === "missing" ? hint : `${hint}; ${oldSession}`;
+    const returning = await browser("/history?schedule=7&limit=25", { cookie });
+    expect(returning.status).toBe(302);
+    const authorize = new URL(returning.headers.get("location")!);
+    expect(authorize.searchParams.get("prompt")).toBe("none");
+    const back = new URL(idp.approve(authorize.href, ADA));
+    const restored = await browser(back.pathname + back.search, { cookie: `gs_oidc=${cookieValue(setCookie(returning, "gs_oidc"))}` });
+    expect(restored.status).toBe(200);
+    expect(await restored.text()).toContain('content="0;url=/history?schedule=7&amp;limit=25"');
+    const fresh = `gs_session=${cookieValue(setCookie(restored, "gs_session"))}`;
+    expect((await browser("/api/meta", { cookie: fresh })).status).toBe(200);
+    expect(setCookie(restored, "gs_session")).toContain("Max-Age=43200");
+    expect(setCookie(restored, "gs_sso")).toContain("HttpOnly; SameSite=Lax");
+  });
+
+  test.each(["login_required", "interaction_required", "consent_required", "access_denied"])("silent %s returns to login once and clears automatic recovery", async (error) => {
+    await setup();
+    const returning = await browser("/tokens", { cookie: "gs_sso=1" });
+    expect(returning.status).toBe(302);
+    const authorize = new URL(returning.headers.get("location")!);
+    const callback = await browser(`/auth/oidc/callback?${new URLSearchParams({ error, state: authorize.searchParams.get("state")! })}`, {
+      cookie: `gs_oidc=${cookieValue(setCookie(returning, "gs_oidc"))}`,
+    });
+    expect(callback.status).toBe(401);
+    expect(await callback.text()).toContain('action="/login"');
+    expect(setCookie(callback, "gs_session")).toBeUndefined();
+    expect(setCookie(callback, "gs_sso")).toContain("Max-Age=0");
+    expect((await browser("/tokens")).status).toBe(200);
+    expect((await browser("/tokens")).headers.get("location")).toBeNull();
+  });
+
+  test("silent recovery still enforces current groups and consumes state", async () => {
+    await setup();
+    const start = await browser("/", { cookie: "gs_sso=1" });
+    expect(start.status).toBe(302);
+    const back = new URL(idp.approve(start.headers.get("location")!, { ...ADA, groups: ["viewers"] }));
+    const cookie = `gs_oidc=${cookieValue(setCookie(start, "gs_oidc"))}`;
+    const denied = await browser(back.pathname + back.search, { cookie });
+    expect(denied.status).toBe(403);
+    expect(setCookie(denied, "gs_session")).toBeUndefined();
+    expect(setCookie(denied, "gs_sso")).toContain("Max-Age=0");
+    expect((await browser(back.pathname + back.search, { cookie })).status).toBe(401);
+  });
+
+  test.each(["/logout", "/login"])("%s clears SSO recovery while preserving the operator path", async (path) => {
+    await setup();
+    const { callback } = await signIn(ADA);
+    const res = await browser(path, { method: "POST", cookie: `gs_session=${cookieValue(setCookie(callback, "gs_session"))}; gs_sso=1`,
+      ...(path === "/login" ? { body: new URLSearchParams({ token: OPERATOR_TOKEN }) } : {}),
+    });
+    expect(res.status).toBe(303);
+    expect(setCookie(res, "gs_sso")).toContain("Max-Age=0");
+    expect(setCookie(res, "gs_oidc")).toContain("Max-Age=0");
+    const cookie = `gs_session=${cookieValue(setCookie(res, "gs_session"))}`;
+    h.clock.advance(12 * 60 * MINUTE);
+    expect(await (await browser("/", { cookie })).text()).toContain('action="/login"');
+  });
+
+  test("an SSO hint grants no API or MCP access, and a provider outage remains recoverable", async () => {
+    await setup();
+    for (const path of ["/api/meta", "/api/schedules", "/mcp"]) {
+      const res = await browser(path, { cookie: "gs_sso=1" });
+      expect(res.status).toBe(401);
+      expect(res.headers.get("location")).toBeNull();
+    }
+    idp.stop();
+    const unavailable = await browser("/history", { cookie: "gs_sso=1" });
+    expect(unavailable.status).toBe(502);
+    expect(setCookie(unavailable, "gs_sso")).toContain("Max-Age=0");
+    expect(await unavailable.text()).toContain('action="/login"');
+    expect((await browser("/login", { method: "POST", body: new URLSearchParams({ token: OPERATOR_TOKEN }) })).status).toBe(303);
+  });
+
   test.each([
     { name: "a mismatched state", opts: { tamper: (u: URL) => u.searchParams.set("state", "forged") } },
     { name: "missing login state", opts: { withoutCookie: true } },
