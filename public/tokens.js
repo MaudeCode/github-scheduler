@@ -255,7 +255,9 @@ const form = /** @type {HTMLFormElement} */ ($("editor").querySelector("form"));
       radio.setAttribute("data-1p-ignore", "");
       if (value === "none") radio.defaultChecked = true; // Survives the form.reset() that opening the dialog does.
       const td = el("td");
-      td.append(radio);
+      const label = el("label");
+      label.append(radio);
+      td.append(label);
       row.append(td);
     }
     return row;

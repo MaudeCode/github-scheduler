@@ -21,6 +21,9 @@ const STATIC: Record<string, string> = {
   "/icons.svg": "image/svg+xml",
   "/favicon.png": "image/png",
   "/apple-touch-icon.png": "image/png",
+  "/icon-192.png": "image/png",
+  "/icon-512.png": "image/png",
+  "/manifest.webmanifest": "application/manifest+json",
 };
 const SECURITY_HEADERS = {
   "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'",
@@ -34,6 +37,12 @@ const HEARTBEAT_MS = 5_000;
 const HISTORY_LIMIT = 100;
 const encoder = new TextEncoder();
 const OIDC_SIGN_IN = `<a class="button primary" href="/auth/oidc/login">Sign in with Pocket ID</a><p class="divider">or</p>`;
+const APP_HEAD = `<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Scheduler" />
+    <meta name="theme-color" content="#f4f4f2" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0f1214" media="(prefers-color-scheme: dark)" />
+    <link rel="manifest" href="/manifest.webmanifest" />`;
 
 function sessionView(identity: Identity) {
   return identity.method === "oidc" ? { method: "oidc", label: `Signed in as ${identity.name}` } : { method: "token", label: "Signed in with the operator token" };
@@ -609,6 +618,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   /** Serve a static page; `error` must be fixed server text, never request data. `data` is embedded as inert JSON. */
   async function page(file: string, status = 200, error?: string, data?: unknown, top?: string): Promise<Response> {
     let html = await Bun.file(join(PUBLIC_DIR, file)).text();
+    html = html.replace("<!--app-head-->", APP_HEAD);
     // "<" is escaped so no stored text (a schedule name) can close the script element, and the
     // replacement is a function so "$`" in that text is not expanded into the page around it.
     if (data) html = html.replace("<!--data-->", () => `<script id="first-view" type="application/json">${JSON.stringify(data).replace(/</g, "\\u003c")}</script>`);

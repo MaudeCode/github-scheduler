@@ -96,6 +96,37 @@ test("/tokens arrives with tokens embedded, without secrets or hashes, and store
   expect(login).not.toContain('id="first-view"');
 });
 
+test("every entry page advertises the same installable app, whose launch URL and icons work without a session", async () => {
+  h = harness();
+  const signedOut = await h.app.fetch(new Request("http://scheduler.test/"));
+  const pages = [await signedOut.text()];
+  for (const path of ["/", "/history", "/tokens"]) pages.push((await h.call("GET", path)).text);
+  for (const html of pages) {
+    expect(html).toContain('content="width=device-width, initial-scale=1, viewport-fit=cover"');
+    expect(html).toContain('name="apple-mobile-web-app-capable" content="yes"');
+    expect(html).toContain('rel="manifest" href="/manifest.webmanifest"');
+  }
+  const response = await h.app.fetch(new Request("http://scheduler.test/manifest.webmanifest"));
+  expect(response.status).toBe(200);
+  expect(response.headers.get("content-type")).toBe("application/manifest+json");
+  const manifest = await response.json();
+  expect(manifest.display).toBe("standalone");
+  expect(manifest.scope).toBe("/");
+  expect(manifest.id).toBe("/");
+  const launch = await h.app.fetch(new Request(new URL(manifest.start_url, "http://scheduler.test")));
+  expect(await launch.text()).toContain('action="/login"');
+  for (const size of [192, 512]) {
+    const icon = manifest.icons.find((icon: { sizes: string }) => icon.sizes === `${size}x${size}`);
+    expect(icon).toBeDefined();
+    const asset = await h.app.fetch(new Request(new URL(icon.src, "http://scheduler.test")));
+    expect(asset.status).toBe(200);
+    expect(asset.headers.get("content-type")).toBe("image/png");
+    const png = new DataView(await asset.arrayBuffer());
+    expect(png.getUint32(16)).toBe(size);
+    expect(png.getUint32(20)).toBe(size);
+  }
+});
+
 test("every page has the same sidebar, marking itself as the current page", async () => {
   h = harness();
   const sidebar = async (path: string) => (await h.call("GET", path)).text.match(/<aside.*?<\/aside>/s)?.[0] ?? "";

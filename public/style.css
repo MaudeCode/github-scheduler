@@ -84,7 +84,7 @@
 /* 2. Base ------------------------------------------------------------------------------------- */
 *, *::before, *::after { box-sizing: border-box; }
 html { font: 400 var(--text-md) / 1.45 var(--font); -webkit-text-size-adjust: 100%; height: 100%; }
-body { margin: 0; min-height: 100dvh; display: grid; grid-template-columns: var(--side) 1fr; background: var(--bg); color: var(--fg); font-variant-numeric: tabular-nums; }
+body { margin: 0; min-height: 100dvh; display: grid; grid-template-columns: var(--side) minmax(0, 1fr); padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); background: var(--bg); color: var(--fg); font-variant-numeric: tabular-nums; }
 h1, h2, h3 { margin: 0; font-weight: 600; line-height: 1.2; letter-spacing: -0.01em; }
 h1 { font-size: var(--text-md); }
 h2 { font-size: var(--text-xl); }
@@ -102,7 +102,7 @@ svg.i { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor;
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; animation: none !important; } }
 
 /* 3. Shell: sidebar and main ------------------------------------------------------------------ */
-.side { position: sticky; top: 0; height: 100dvh; display: flex; flex-direction: column; padding: var(--space-4) var(--space-3); background: var(--bg-side); border-right: 1px solid var(--line); }
+.side { position: sticky; top: 0; align-self: start; height: calc(100dvh - env(safe-area-inset-bottom)); display: flex; flex-direction: column; padding: calc(var(--space-4) + env(safe-area-inset-top)) var(--space-3) var(--space-4); background: var(--bg-side); border-right: 1px solid var(--line); }
 .brand { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-2) var(--space-5); text-decoration: none; color: inherit; white-space: nowrap; }
 .brand svg { width: 20px; height: 20px; flex: none; fill: none; stroke: var(--accent); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .side nav { display: flex; flex-direction: column; gap: 2px; }
@@ -116,7 +116,7 @@ svg.i { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor;
 .session #version { grid-column: 1 / -1; color: var(--fg-faint); font-size: var(--text-xs); }
 .session #version a { color: inherit; }
 
-main { min-width: 0; display: flex; flex-direction: column; }
+main { min-width: 0; display: flex; flex-direction: column; padding-top: env(safe-area-inset-top); }
 .page { padding: var(--space-5) var(--space-6) var(--space-7); max-width: 1200px; width: 100%; }
 .page-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); flex-wrap: wrap; margin-bottom: var(--space-5); }
 .page-head h2 { font-size: var(--text-2xl); }
@@ -129,7 +129,7 @@ main { min-width: 0; display: flex; flex-direction: column; }
 .error { color: var(--error); }
 
 /* 4. Split: a pick list beside a detail pane -------------------------------------------------- */
-.split { flex: 1; display: grid; grid-template-columns: var(--list) 1fr; grid-template-rows: auto 1fr; min-height: 100dvh; }
+.split { flex: 1; display: grid; grid-template-columns: var(--list) minmax(0, 1fr); grid-template-rows: auto 1fr; }
 .split > #status { grid-column: 1 / -1; margin: var(--space-3) var(--space-4) 0; }
 .list-pane { border-right: 1px solid var(--line); display: flex; flex-direction: column; min-width: 0; }
 .list-pane .page-head { padding: var(--space-5) var(--space-4) var(--space-3); margin: 0; }
@@ -254,7 +254,7 @@ td.row-actions button.danger:hover, .timeline button.danger:hover { background: 
 a:has(> .badge) { text-decoration: none; color: inherit; }
 a:has(> .badge):hover .badge { background: color-mix(in srgb, var(--tone) 20%, transparent); }
 .chips { display: flex; flex-wrap: wrap; gap: var(--space-1); max-width: 44ch; }
-.chip { display: inline-flex; gap: 4px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); font-size: var(--text-xs); white-space: nowrap; }
+.chip { display: inline-flex; flex-wrap: wrap; gap: 4px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); font-size: var(--text-xs); overflow-wrap: anywhere; }
 .chip b { font-weight: 600; }
 
 /* Permission matrix: one row per permission, one radio per scope. */
@@ -263,6 +263,7 @@ a:has(> .badge):hover .badge { background: color-mix(in srgb, var(--tone) 20%, t
 .matrix thead th { padding-top: 0; text-align: center; font-size: var(--text-xs); font-weight: 500; color: var(--fg-muted); }
 .matrix tbody th { padding-left: 0; text-align: left; font-weight: 400; font-size: var(--text-md); color: var(--fg); white-space: nowrap; }
 .matrix td { text-align: center; vertical-align: middle; }
+.matrix label { display: flex; align-items: center; justify-content: center; min-width: var(--control); min-height: var(--control); margin: 0; }
 .matrix tbody tr:hover { background: color-mix(in srgb, var(--fg) 4%, transparent); }
 
 /* 9. Forms ------------------------------------------------------------------------------------ */
@@ -317,14 +318,14 @@ label.check { display: flex; align-items: center; gap: var(--space-2); margin: v
 .combobox .detail { color: var(--fg-muted); font-size: var(--text-xs); white-space: nowrap; }
 
 /* 10. Dialogs --------------------------------------------------------------------------------- */
-dialog { padding: 0; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--bg-raised); color: var(--fg); width: min(720px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); box-shadow: var(--shadow-modal); }
+dialog { padding: 0; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--bg-raised); color: var(--fg); width: min(720px, calc(100% - 32px - env(safe-area-inset-left) - env(safe-area-inset-right))); max-height: calc(100dvh - 32px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); box-shadow: var(--shadow-modal); }
 dialog::backdrop { background: rgb(10 12 14 / 0.45); }
-dialog form, dialog .dialog-body-wrap { display: flex; flex-direction: column; max-height: calc(100dvh - 34px); }
-.dialog-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); padding: var(--space-4) var(--space-5); border-bottom: 1px solid var(--line); }
+dialog form, dialog .dialog-body-wrap { display: flex; flex-direction: column; max-height: calc(100dvh - var(--dialog-gap, 32px) - 2px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); }
+.dialog-head { display: flex; flex: none; align-items: center; justify-content: space-between; gap: var(--space-4); padding: var(--space-4) var(--space-5); border-bottom: 1px solid var(--line); }
 .dialog-head h2 { font-size: var(--text-lg); }
-.dialog-body { padding: var(--space-2) var(--space-5) var(--space-5); overflow-y: auto; }
+.dialog-body { min-height: 0; padding: var(--space-2) var(--space-5) var(--space-5); overflow-y: auto; overscroll-behavior-y: contain; }
 .dialog-body > .field:first-child, .dialog-body > fieldset:first-child { margin-top: var(--space-3); }
-.actions { display: flex; justify-content: flex-end; gap: var(--space-2); padding: var(--space-3) var(--space-5); border-top: 1px solid var(--line); background: var(--bg-raised); }
+.actions { display: flex; flex: none; justify-content: flex-end; gap: var(--space-2); padding: var(--space-3) var(--space-5); border-top: 1px solid var(--line); background: var(--bg-raised); }
 .form-section { margin-top: var(--space-5); padding-top: var(--space-4); border-top: 1px solid var(--line); }
 .form-section > h3 { font-size: var(--text-md); font-weight: 600; color: var(--fg); margin-bottom: var(--space-1); }
 .form-columns { display: grid; grid-template-columns: 1fr 1fr; gap: 0 var(--space-4); }
@@ -334,8 +335,8 @@ dialog form, dialog .dialog-body-wrap { display: flex; flex-direction: column; m
 .cron-preview ol { margin: var(--space-1) 0 0; padding-left: 20px; color: var(--fg); font-size: var(--text-md); line-height: 1.7; }
 
 /* 11. Login ----------------------------------------------------------------------------------- */
-body.login-page { display: block; }
-.login { max-width: 360px; margin: 16vh auto 0; padding: 0 var(--space-4); }
+body.login-page { display: block; padding-top: env(safe-area-inset-top); }
+.login { max-width: 360px; margin: clamp(24px, 12svh, 96px) auto; padding: 0 var(--space-4); }
 .login .brand { padding: 0; margin-bottom: var(--space-5); }
 .login .brand h1 { font-size: var(--text-xl); }
 .login .button { width: 100%; }
@@ -345,24 +346,18 @@ body.login-page { display: block; }
 .login .error { margin-top: var(--space-2); font-size: var(--text-sm); }
 
 /* 12. Smaller screens ------------------------------------------------------------------------- */
-/* Between a laptop and a phone (an unfolded foldable in landscape is 951 px) the sidebar is an icon rail. */
+/* A content-sized flex bar cannot inherit spare grid height after a viewport change or resume. */
 @media (max-width: 1100px) {
-  :root { --side: 64px; }
-  .side { padding: var(--space-4) var(--space-2); }
-  .brand { justify-content: center; padding-left: 0; padding-right: 0; }
-  .brand h1, .side nav a span, .session > span { display: none; }
-  .side nav a { justify-content: center; padding: 0; }
-  .session { grid-template-columns: 1fr; justify-items: center; padding: 0; }
-}
-@media (max-width: 900px) {
-  /* The bar takes only its own height and main gets the rest; otherwise both grid rows share the spare height. */
-  body { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }
-  .side { position: sticky; height: auto; flex-direction: row; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-right: 0; border-bottom: 1px solid var(--line); z-index: 2; }
-  .brand { display: none; }
+  body { display: flex; flex-direction: column; }
+  body > main { flex: 1; padding-top: 0; }
+  .side { align-self: stretch; flex: none; height: auto; flex-direction: row; align-items: center; gap: var(--space-2); padding: calc(var(--space-2) + env(safe-area-inset-top)) var(--space-3) var(--space-2); border-right: 0; border-bottom: 1px solid var(--line); z-index: 2; }
+  .side .brand { display: none; }
   .side nav { flex-direction: row; flex: 1; min-width: 0; gap: var(--space-1); }
   .side nav a { min-height: var(--control); padding: 0 var(--space-3); flex: none; }
   .session { margin: 0; display: flex; flex: none; }
-  .session > span { display: none; }
+  .session > span, .session #version { display: none; }
+}
+@media (max-width: 900px) {
   .split { grid-template-columns: 1fr; min-height: 0; }
   .list-pane { border-right: 0; }
   .split.has-selection .list-pane, .split:not(.has-selection) .detail-pane { display: none; }
@@ -370,6 +365,15 @@ body.login-page { display: block; }
   .back { display: inline-flex; margin: 0 0 var(--space-3) calc(-1 * var(--space-2)); }
   .page { padding: var(--space-4) var(--space-4) var(--space-6); }
   .page-head h2 { font-size: var(--text-xl); }
+  #tokens thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  #tokens, #tokens tbody { display: block; }
+  #tokens tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-3); padding: var(--space-4) 0; border-bottom: 1px solid var(--line); }
+  #tokens td { display: block; min-width: 0; max-width: none; padding: 0; border: 0; }
+  #tokens td:first-child { grid-column: 1; }
+  #tokens td:not(:first-child):not(.row-actions) { grid-column: 1 / -1; }
+  #tokens td:not(:first-child):not(.row-actions)::before { content: attr(data-label); display: block; color: var(--fg-muted); font-size: var(--text-xs); margin-bottom: var(--space-1); }
+  #tokens td.row-actions { grid-column: 2; grid-row: 1; }
+  #tokens .wrap { min-width: 0; }
   .timeline li { grid-template-columns: 16px 1fr auto; row-gap: var(--space-1); }
   .timeline li::before { left: 7px; }
   .timeline .t { grid-column: 2; grid-row: 1; }
@@ -379,8 +383,15 @@ body.login-page { display: block; }
   .timeline .row-action-group { grid-column: 3; grid-row: 2 / span 3; }
   .timeline .dot { grid-row: 1; }
   .form-columns, .cron-parts { grid-template-columns: 1fr; }
-  dialog { width: calc(100vw - 16px); max-height: calc(100dvh - 16px); }
+  dialog { --dialog-gap: 16px; width: calc(100% - var(--dialog-gap) - env(safe-area-inset-left) - env(safe-area-inset-right)); max-height: calc(100dvh - var(--dialog-gap) - env(safe-area-inset-top) - env(safe-area-inset-bottom)); }
   .dialog-head, .dialog-body, .actions { padding-left: var(--space-4); padding-right: var(--space-4); }
+}
+@media (pointer: coarse) {
+  input, select, textarea, .list-filter input { font-size: max(16px, 1rem); }
+  .list-filter input { min-height: var(--control); }
+  label.check { min-height: var(--control); }
+  .matrix td { padding: 0; }
+  .combobox li { min-height: var(--control); }
 }
 @media (max-width: 520px) {
   /* Narrow phones and foldable split view (around 382 to 400 px): only the current page keeps its label. */
@@ -393,6 +404,9 @@ body.login-page { display: block; }
   .pick-list .next strong::after { content: " · "; font-weight: 400; color: var(--fg-muted); }
   .pick-list .next.off strong::after { content: ""; }
   .page-head { gap: var(--space-2); }
+  .matrix { width: 100%; table-layout: fixed; }
+  .matrix th { white-space: normal; padding-left: var(--space-1); padding-right: var(--space-1); }
+  .matrix th:first-child { width: 40%; }
 }
 
 /* Compact timeline (a schedule's own dispatches): badges left, time and run right. Last, so it wins on every screen. */
