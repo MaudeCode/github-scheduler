@@ -29,7 +29,7 @@ Checks: `bun test`, `bun run typecheck`. CI runs both, builds native amd64 and a
 
 ### Installed web app
 
-Use Safari's Share → Add to Home Screen to install Scheduler. Its manifest launches `/` in a standalone window, and every entry page, including sign-in, supplies the same install metadata. The layout supports Duo's outer display, inner display, and split view. Safe-area padding follows the browser's insets, and returning to the app refreshes the current page without discarding an open editor.
+Use Safari's Share → Add to Home Screen to install Scheduler. Its manifest launches `/` in a standalone window, and every entry page, including sign-in, supplies the same install metadata. The layout supports Duo's outer display, inner display, and split view. Safari supplies the safe content viewport with `viewport-fit=contain`; the shell does not add system insets a second time, and returning to the app refreshes the current page without discarding an open editor.
 
 Browser validation uses the disposable fake-GitHub harness. With an existing Playwright installation and its Chromium and WebKit binaries:
 
@@ -37,7 +37,7 @@ Browser validation uses the disposable fake-GitHub harness. With an existing Pla
 PLAYWRIGHT_CORE=/path/to/node_modules/playwright-core bun scripts/check-web-app.mjs /tmp/scheduler-web-app
 ```
 
-Set `CHROME` to a Chromium executable if it is outside Playwright's usual cache. The check covers the five Duo viewport sizes plus desktop, navigation, populated pages, short-screen editor actions, and visibility/page restoration with a pending event stream. It saves screenshots for visual inspection. Native installed-app backgrounding and folding still need a device check.
+Set `CHROME` to a Chromium executable if it is outside Playwright's usual cache. The check covers the five Duo viewport sizes plus desktop, navigation, populated pages, short-screen editor actions, changes in reported safe-area insets, and visibility/page restoration with a pending event stream. It saves screenshots for visual inspection. Native installed-app backgrounding and folding still need a device check.
 
 ## Container
 

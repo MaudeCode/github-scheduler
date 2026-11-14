@@ -21,6 +21,7 @@ try {
     try {
       const context = await browser.newContext({ isMobile: true, hasTouch: true, colorScheme: "dark" });
       const page = await context.newPage();
+      const cdp = engine === "chromium" ? await context.newCDPSession(page) : null;
       const errors = [];
       page.on("pageerror", error => errors.push(error.message));
       // Hold the real event stream pending: return must refresh even before it reconnects.
@@ -42,6 +43,14 @@ try {
           }));
           assert(geometry.width <= geometry.viewport, `${engine} ${width} ${path}: horizontal overflow`);
           if (width <= 1100) assert(geometry.bar <= geometry.control + 20, `${engine} ${width} ${path}: enlarged top bar`);
+          if (cdp && width <= 1100) {
+            // The browser owns the safe content viewport. Raw insets must not pad it a second time.
+            await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 80, right: 84, bottom: 34, left: 0 } });
+            const insetBar = await page.locator(".side").boundingBox();
+            assert.equal(insetBar?.height, geometry.bar, `${width} ${path}: reported insets enlarged navigation`);
+            assert.equal(insetBar?.y, 0, `${width} ${path}: reported insets moved navigation`);
+            await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 0, right: 0, bottom: 0, left: 0 } });
+          }
           await page.screenshot({ path: `${out}/${engine}-${width}-${path.slice(1) || "schedules"}.png`, fullPage: true });
           if (path === "/history") continue;
           await page.locator(path === "/" ? "#new-schedule" : "#new-token").click();

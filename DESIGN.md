@@ -38,7 +38,7 @@ Page width `--page` is 1200 px, left aligned.
 
 ## Shell
 
-- **Sidebar** `.side`: 220 px, sticky, full height, `--bg-side`. Brand on top, the three pages as icon-and-label links with the current one raised, and at the bottom the session label, sign out and version. Under 1100 px it becomes a content-sized top bar in a column flex shell, including unfolded landscape. Under 520 px only the current page keeps its label. The shell owns safe-area padding; the bar never stretches to fill spare height. Session metadata stays in the desktop sidebar.
+- **Sidebar** `.side`: 220 px, sticky, full height, `--bg-side`. Brand on top, the three pages as icon-and-label links with the current one raised, and at the bottom the session label, sign out and version. Under 1100 px it becomes a content-sized top bar in a column flex shell, including unfolded landscape. Under 520 px only the current page keeps its label. The shared viewport uses `viewport-fit=contain`, so Safari owns the safe content rectangle. The shell does not add system insets again; the bar never stretches to fill spare height. Session metadata stays in the desktop sidebar.
 - **Widths that must work**: 382 px wide and 368 px tall are the floor (a foldable's outer display), 385 px is a foldable split-view column, and 951 × 585 is an unfolded foldable in landscape. Every phone layout is checked at those before it ships.
 - **Plain page** `.page`: heading row `.page-head` (an `h2` with an optional `.count`, and the page's one primary action or filter on the right), then content. History and Tokens.
 - **Split page** `.split`: a 320 px `.list-pane` beside a `.detail-pane`. Schedules. On a phone one pane shows at a time; `.has-selection` on the split picks the detail, and a `.back` button returns to the list.
@@ -93,7 +93,7 @@ Radios for "All installed repositories (n)" or "Selected (n)", with the counts l
 ### Dialog
 `dialog > form` or `dialog > .dialog-body-wrap`, three parts: `.dialog-head` (title, close icon), `.dialog-body` (scrolls), `.actions` (Cancel, then the primary action, right aligned). Width 720 px, `--radius-lg`, `--shadow-modal`.
 
-The header and actions do not shrink. The body scrolls within the dynamic viewport after safe-area insets are removed. Touch inputs are at least 16 px to prevent focus zoom; permission radios use a 44 px label target.
+The header and actions do not shrink. The body scrolls within the dynamic safe content viewport. Touch inputs are at least 16 px to prevent focus zoom; permission radios use a 44 px label target.
 
 ### Schedule editor
 Name, then a **Workflow** section (organization, repository, workflow, branch or tag, inputs) and a **Timing** section (repeat builder and cron on the left, time zone and the next three runs on the right). The cron expression is read-only unless Repeat is Custom. `describeCron()` in `common.js` turns the four builder shapes into a sentence; anything else shows as code.
