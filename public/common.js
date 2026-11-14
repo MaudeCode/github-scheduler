@@ -215,6 +215,8 @@ export function formDialog(id, fields, submit) {
 /** @param {HTMLTableRowElement} row @param {...(Node | string)} content */
 export function cell(row, ...content) {
   const td = row.insertCell();
+  const table = row.closest("table");
+  td.dataset.label = table?.tHead?.rows[0]?.cells[td.cellIndex]?.textContent ?? "";
   td.append(...content);
   return td;
 }
@@ -373,6 +375,13 @@ export function start(load) {
   const release = /^\d+\.\d+\.\d+$/.test(first.version) ? `https://github.com/MaudeCode/github-scheduler/releases/tag/v${first.version}` : null;
   $("version").replaceChildren(release ? Object.assign(document.createElement("a"), { href: release, textContent: `v${first.version}` }) : `v${first.version}`);
   listen();
+  // A suspended home-screen app can return before its event stream reconnects.
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) void refresh();
+  });
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) void refresh();
+  });
   tick();
   return first;
 }
