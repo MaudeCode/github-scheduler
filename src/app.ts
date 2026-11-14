@@ -31,7 +31,10 @@ const SECURITY_HEADERS = {
   "Referrer-Policy": "no-referrer",
 };
 
-const SIGNED_IN_PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=/"><title>GitHub Scheduler</title></head><body><a href="/">Continue</a></body></html>`;
+function signedInDocument(returnTo: string): string {
+  const href = returnTo.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=${href}"><title>GitHub Scheduler</title></head><body><a href="${href}">Continue</a></body></html>`;
+}
 /** Comment lines on the event stream, so neither Bun's idle timeout nor a proxy closes a quiet stream. */
 const HEARTBEAT_MS = 5_000;
 const HISTORY_LIMIT = 100;
@@ -534,6 +537,19 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     throw new HttpError(404, { error: "Not found" });
   }
 
+  async function beginOidc(options: Parameters<Oidc["begin"]>[0] = {}): Promise<Response> {
+    try {
+      const { location, cookie } = await oidc!.begin(options);
+      return new Response(null, { status: 302, headers: { Location: location, "Set-Cookie": cookie, "Cache-Control": "no-store" } });
+    } catch (err) {
+      const code = (err as { code?: unknown }).code;
+      log.warn("OIDC provider unavailable", { error: typeof code === "string" ? code : (err as Error).name });
+      const res = await page("login.html", 502, "Pocket ID is unavailable. Sign in with the operator token.");
+      if (options.silent) res.headers.append("Set-Cookie", auth.ssoCookie(false));
+      return res;
+    }
+  }
+
   async function route(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const path = url.pathname;
@@ -558,43 +574,51 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       const token = form?.get("token");
       if (typeof token === "string" && auth.checkToken(token)) {
         log.info("Sign-in", { method: "token", outcome: "accepted" });
-        return new Response(null, { status: 303, headers: { Location: "/", "Set-Cookie": auth.startSession({ method: "token" }) } });
+        const headers = auth.startSession({ method: "token" });
+        if (oidc) headers.append("Set-Cookie", oidc.clearLoginCookie());
+        headers.set("Location", "/");
+        return new Response(null, { status: 303, headers });
       }
       log.warn("Sign-in", { method: "token", outcome: "rejected" });
       return page("login.html", 401, "Invalid token");
     }
     if (method === "GET" && path === "/auth/oidc/login" && oidc) {
-      try {
-        const { location, cookie } = await oidc.begin();
-        return new Response(null, { status: 302, headers: { Location: location, "Set-Cookie": cookie, "Cache-Control": "no-store" } });
-      } catch (err) {
-        const code = (err as { code?: unknown }).code;
-        log.warn("OIDC provider unavailable", { error: typeof code === "string" ? code : (err as Error).name });
-        return page("login.html", 502, "Pocket ID is unavailable. Sign in with the operator token.");
-      }
+      return beginOidc();
     }
     if (method === "GET" && path === CALLBACK_PATH && oidc) {
       const result = await oidc.complete(req);
       if (!result.ok) {
         const res = await page("login.html", result.status, result.message);
         res.headers.append("Set-Cookie", oidc.clearLoginCookie());
+        if (result.silent) res.headers.append("Set-Cookie", auth.ssoCookie(false));
         return res;
       }
       // Finish on a same-site navigation after the provider's callback.
-      const headers = new Headers({ "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
-      headers.append("Set-Cookie", auth.startSession(result.identity));
+      const headers = auth.startSession(result.identity);
+      headers.set("Content-Type", "text/html; charset=utf-8");
+      headers.set("Cache-Control", "no-store");
       headers.append("Set-Cookie", oidc.clearLoginCookie());
-      return new Response(SIGNED_IN_PAGE, { status: 200, headers });
+      return new Response(signedInDocument(result.returnTo), { status: 200, headers });
     }
     if (method === "POST" && path === "/logout") {
-      return new Response(null, { status: 303, headers: { Location: "/", "Set-Cookie": auth.endSession(req) } });
+      const headers = auth.endSession(req);
+      if (oidc) headers.append("Set-Cookie", oidc.clearLoginCookie());
+      headers.set("Location", "/");
+      return new Response(null, { status: 303, headers });
     }
     const signedInPage = method === "GET" ? PAGES[path] : undefined;
     if (signedInPage) {
       // An API token can't load a page, only the operator can.
-      if (auth.authenticate(req)?.kind !== "operator") return page("login.html");
-      const firstView = { session: sessionView(auth.identity(req) ?? { method: "token" }), version: config.version, ...signedInPage.data(url) };
-      return page(signedInPage.file, 200, undefined, firstView, header(path));
+      if (auth.authenticate(req)?.kind !== "operator") {
+        if (oidc && auth.prefersSso(req)) return beginOidc({ silent: true, returnTo: url.pathname + url.search });
+        return page("login.html");
+      }
+      const identity = auth.identity(req) ?? { method: "token" };
+      const firstView = { session: sessionView(identity), version: config.version, ...signedInPage.data(url) };
+      const res = await page(signedInPage.file, 200, undefined, firstView, header(path));
+      // Existing OIDC sessions acquire the recovery hint without another sign-in after an upgrade.
+      if (identity.method === "oidc" && !auth.prefersSso(req)) res.headers.append("Set-Cookie", auth.ssoCookie(true));
+      return res;
     }
     if (path === "/mcp") {
       const principal = auth.authenticate(req);

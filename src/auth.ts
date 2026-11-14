@@ -3,6 +3,9 @@ import type { Store, TokenRow } from "./store";
 
 const COOKIE = "gs_session";
 const SESSION_MS = 12 * 60 * 60_000;
+const SSO_COOKIE = "gs_sso";
+// This remembers a sign-in method, never an authorization or provider-session lifetime.
+const SSO_HINT_SECONDS = 365 * 24 * 60 * 60;
 
 const TOKEN_TOUCH_MS = 60_000;
 
@@ -81,15 +84,30 @@ export class Auth {
     return cookieHeader(COOKIE, value, { maxAgeSeconds, secure: this.cookieSecure, sameSite: "Lax" });
   }
 
-  startSession(identity: Identity): string {
-    const id = randomBytes(32).toString("base64url");
-    this.store.insertSession(digestHex(id), JSON.stringify(identity), this.now() + SESSION_MS, this.now());
-    return this.cookie(id, SESSION_MS / 1000);
+  prefersSso(req: Request): boolean {
+    return readCookie(req, SSO_COOKIE) === "1";
   }
 
-  endSession(req: Request): string {
+  ssoCookie(remember: boolean): string {
+    return cookieHeader(SSO_COOKIE, remember ? "1" : "", { maxAgeSeconds: remember ? SSO_HINT_SECONDS : 0, secure: this.cookieSecure, sameSite: "Lax" });
+  }
+
+  private sessionHeaders(cookie: string, rememberSso: boolean): Headers {
+    const headers = new Headers();
+    headers.append("Set-Cookie", cookie);
+    headers.append("Set-Cookie", this.ssoCookie(rememberSso));
+    return headers;
+  }
+
+  startSession(identity: Identity): Headers {
+    const id = randomBytes(32).toString("base64url");
+    this.store.insertSession(digestHex(id), JSON.stringify(identity), this.now() + SESSION_MS, this.now());
+    return this.sessionHeaders(this.cookie(id, SESSION_MS / 1000), identity.method === "oidc");
+  }
+
+  endSession(req: Request): Headers {
     const id = readCookie(req, COOKIE);
     if (id) this.store.deleteSession(digestHex(id));
-    return this.cookie("", 0);
+    return this.sessionHeaders(this.cookie("", 0), false);
   }
 }

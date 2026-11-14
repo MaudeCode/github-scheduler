@@ -3,14 +3,20 @@ import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { harness, OPERATOR_TOKEN } from "../test/harness.ts";
+import { FakeOidc } from "../test/fake-oidc.ts";
 
 if (!process.env.PLAYWRIGHT_CORE) throw new Error("Set PLAYWRIGHT_CORE to an installed playwright-core package directory");
 const { chromium, webkit } = await import(pathToFileURL(`${process.env.PLAYWRIGHT_CORE}/index.mjs`).href);
 const out = process.argv[2] ?? "/tmp/github-scheduler-web-app";
 mkdirSync(out, { recursive: true });
-const h = harness({ realTime: true });
-const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: h.app.fetch });
-const origin = `http://127.0.0.1:${server.port}`;
+let h;
+const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: req => h.app.fetch(req) });
+const origin = `http://localhost:${server.port}`;
+const idp = await FakeOidc.start();
+h = harness({ realTime: true, env: {
+  OIDC_ISSUER_URL: idp.issuer, OIDC_CLIENT_ID: idp.clientId, OIDC_CLIENT_SECRET: idp.clientSecret,
+  PUBLIC_URL: origin, OIDC_ALLOWED_GROUPS: "admins",
+} });
 const schedule = await h.createSchedule({ name: "Talaria Nightly" });
 await h.call("POST", `/api/schedules/${schedule.id}/trigger`);
 await h.call("POST", "/api/tokens", { name: "Factory integration agent", permissions: { read: "all", edit: "all", pause: "all", trigger: "all", delete: "all", attempts: "all", create: true }, repositories: ["example-org/api", "example-org/web"] });
@@ -81,6 +87,46 @@ try {
       assert(await page.locator("#editor").isVisible(), "Return must preserve the dialog");
       assert.deepEqual(errors, [], "No browser errors");
       console.log(`${engine}: visible return and page restoration refresh without an event connection`);
+      await page.locator("#editor [data-cancel]").first().click();
+      await page.goto("about:blank");
+      await context.clearCookies();
+      idp.autoApproveAs = { sub: "user-ada", name: "Ada", groups: ["admins"] };
+      await page.goto(origin + "/auth/oidc/login");
+      await page.locator("#first-view").waitFor({ state: "attached" });
+      for (const [width, height] of [[1280, 800], [382, 580]]) {
+        await page.setViewportSize({ width, height });
+        await page.goto("about:blank");
+        await context.clearCookies({ name: "gs_session" });
+        await page.goto(origin + "/history?next=https%3A%2F%2Foutside.example%2F&probe=%22%3E%3Cscript%3E");
+        await page.locator("#first-view").waitFor({ state: "attached" });
+        assert.equal(page.url(), origin + "/history?next=https%3A%2F%2Foutside.example%2F&probe=%22%3E%3Cscript%3E", "SSO must restore the local return target verbatim");
+        await page.screenshot({ path: `${out}/${engine}-${width}-sso-restored.png` });
+      }
+      idp.autoApproveAs = undefined;
+      await page.goto("about:blank");
+      await context.clearCookies({ name: "gs_session" });
+      await page.goto(origin + "/history");
+      await page.locator('form[action="/login"]').waitFor();
+      assert(!(await context.cookies(origin)).some(cookie => cookie.name === "gs_sso"), "Provider denial must clear automatic recovery");
+      await page.reload();
+      await page.locator('form[action="/login"]').waitFor();
+      assert.equal(new URL(page.url()).origin, origin, "Provider denial must not loop back to the provider");
+      await page.screenshot({ path: `${out}/${engine}-sso-login-required.png` });
+      idp.autoApproveAs = { sub: "user-ada", name: "Ada", groups: ["admins"] };
+      await page.getByRole("link", { name: "Sign in with Pocket ID" }).click();
+      await page.locator("#first-view").waitFor({ state: "attached" });
+      await page.goto("about:blank");
+      await context.clearCookies({ name: "gs_session" });
+      const pending = await context.request.get(origin + "/history", { maxRedirects: 0 });
+      const delayedCallback = idp.approve(pending.headers().location, idp.autoApproveAs);
+      await context.request.post(origin + "/logout", { maxRedirects: 0 });
+      await page.goto(delayedCallback);
+      await page.locator('#first-view, form[action="/login"]').first().waitFor({ state: "attached" });
+      assert.equal(await page.locator('form[action="/login"]').count(), 1, "Sign-out must invalidate an in-flight SSO callback");
+      await page.goto(origin + "/");
+      await page.locator('form[action="/login"]').waitFor();
+      assert.deepEqual(errors, [], "No browser errors during SSO recovery");
+      console.log(`${engine}: active provider restores the page; expired provider and explicit logout stay signed out`);
     } finally {
       await browser.close();
     }
@@ -88,4 +134,5 @@ try {
 } finally {
   server.stop(true);
   h.cleanup();
+  idp.stop();
 }
