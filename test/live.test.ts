@@ -102,7 +102,7 @@ test("every entry page advertises the same installable app, whose launch URL and
   const pages = [await signedOut.text()];
   for (const path of ["/", "/history", "/tokens"]) pages.push((await h.call("GET", path)).text);
   for (const html of pages) {
-    expect(html).toContain('content="width=device-width, initial-scale=1, viewport-fit=cover"');
+    expect(html).toContain('content="width=device-width, initial-scale=1, viewport-fit=contain"');
     expect(html).toContain('name="apple-mobile-web-app-capable" content="yes"');
     expect(html).toContain('rel="manifest" href="/manifest.webmanifest"');
   }

@@ -37,7 +37,7 @@ const HEARTBEAT_MS = 5_000;
 const HISTORY_LIMIT = 100;
 const encoder = new TextEncoder();
 const OIDC_SIGN_IN = `<a class="button primary" href="/auth/oidc/login">Sign in with Pocket ID</a><p class="divider">or</p>`;
-const APP_HEAD = `<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+const APP_HEAD = `<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=contain" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-title" content="Scheduler" />
     <meta name="theme-color" content="#f4f4f2" media="(prefers-color-scheme: light)" />
