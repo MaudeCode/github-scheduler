@@ -83,6 +83,15 @@ try {
           if (path === "/releases") await page.locator("#release-list strong", { hasText: "v1.4" }).waitFor();
           await page.screenshot({ path: `${out}/${engine}-${width}-${path.slice(1) || "schedules"}.png`, fullPage: true });
           if (path === "/history") {
+            // The same filter button as Runs: a schedule picker and a search box, in a popup.
+            const rows = await page.locator("#history .timeline li").count();
+            await page.locator("#history-filter-button").click();
+            await page.locator("#history-search").fill("needs review");
+            assert.equal(await page.locator("#history .timeline li").count(), 1, `${engine} ${width}: the search box narrows the history`);
+            assert(await page.locator("#history-filter-button.active").count(), `${engine} ${width}: the history filter button shows a filter is on`);
+            await page.locator("#history-search").fill("");
+            assert.equal(await page.locator("#history .timeline li").count(), rows, `${engine} ${width}: clearing the search shows everything again`);
+            await page.keyboard.press("Escape");
             assert.match(await page.locator("#history .run a").first().getAttribute("href"), /^\/runs\?repository=/, "History opens runs in the site");
             continue;
           }
@@ -195,6 +204,22 @@ try {
         console.log(`${engine}: a repository is added, a release is cut from the page and its run is followed`);
       }
       await page.goto(origin + "/");
+      {
+        // A page in the background gives up its event stream, so tabs behind the front one hold no connection
+        // (a browser allows a site six over HTTP/1.1), and takes one again when it is shown.
+        let streams = 0;
+        const count = request => void (new URL(request.url()).pathname === "/api/events" && streams++);
+        page.on("request", count);
+        await page.evaluate(() => {
+          for (const hidden of [true, false]) {
+            Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+            document.dispatchEvent(new Event("visibilitychange"));
+          }
+        });
+        for (let i = 0; i < 20 && !streams; i++) await page.waitForTimeout(50);
+        assert.equal(streams, 1, `${engine}: a page shown again opens a new event stream, having closed its old one`);
+        page.off("request", count);
+      }
       await page.locator("#new-schedule").click();
       await page.locator("#f-name").fill("Unfinished edit");
       const renamed = `${engine} resumed`;

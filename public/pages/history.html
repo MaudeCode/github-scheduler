@@ -2,11 +2,22 @@
   <div class="page">
     <div class="page-head">
       <h2 id="history-heading">History</h2>
-      <label class="inline">Schedule <select id="history-filter"><option value="">All</option></select></label>
+      <button type="button" id="history-filter-button" class="icon quiet" aria-label="Filter history" title="Filter history"><svg aria-hidden="true"><use href="/icons.svg#list-filter"></use></svg></button>
+    </div>
+    <div id="history-filters" class="popover-panel">
+      <div class="field">
+        <label for="history-filter">Schedule</label>
+        <select id="history-filter"><option value="">All schedules</option></select>
+      </div>
+      <div class="field">
+        <label for="history-search">Search</label>
+        <input id="history-search" type="search" placeholder="Schedule, status or error" autocomplete="off" data-1p-ignore />
+      </div>
     </div>
     <p id="status" role="status" aria-live="polite"></p>
     <div id="history" aria-labelledby="history-heading"></div>
     <div id="history-empty" class="empty" hidden><p>No dispatches yet</p></div>
+    <p id="history-none" class="empty small" hidden>No matches</p>
     <p id="history-more" class="more" hidden></p>
   </div>
 </main>

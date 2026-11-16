@@ -1,6 +1,6 @@
 // @ts-check
 // Workflow runs of one repository, and the chosen run's jobs, steps and logs, read from GitHub through /api.
-import { attachPopover } from "./ui/popover.js";
+import { attachPopover, markFilter } from "./ui/popover.js";
 import { api, following, keep, keepAnswer, paintKept, recall, recallAnswer, refresh, start } from "./lib/api.js";
 import { duration, plural, repositoryName, when } from "./lib/format.js";
 import { block, detailHead, factList } from "./ui/detail.js";
@@ -66,9 +66,7 @@ function render() {
   $("runs-unavailable").hidden = !unavailable.length;
   $("runs-unavailable").textContent = `GitHub did not answer for ${plural(unavailable.length, "repository", "repositories")}`;
   // The button says whether the list is narrowed, and by what.
-  const narrowing = [repository, filter.value.trim()].filter(Boolean);
-  filterButton.classList.toggle("active", narrowing.length > 0);
-  filterButton.title = narrowing.length ? `Filter runs: ${narrowing.join(", ")}` : "Filter runs";
+  markFilter(filterButton, [repository, filter.value.trim()].filter(Boolean));
   const list = $("run-list");
   list.ariaBusy = String(!runs);
   show(list, [repository, shown, split.selected, Boolean(runs)], () => (!runs ? skeletonItems(6) : shown.map((r) => (split.link(runItem(r, !repository).a, r.id).parentElement ?? ""))));

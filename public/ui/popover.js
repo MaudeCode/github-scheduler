@@ -7,6 +7,7 @@
  * @param {HTMLButtonElement} button @param {HTMLElement} panel a `.popover-panel`
  */
 export function attachPopover(button, panel) {
+  if (!button.dataset.label) button.dataset.label = button.title;
   panel.popover = "auto";
   button.popoverTargetElement = panel;
   panel.addEventListener("toggle", (event) => {
@@ -17,4 +18,16 @@ export function attachPopover(button, panel) {
     // Its right edge under the button's, as far as the screen allows.
     panel.style.left = `${Math.min(Math.max(anchor.right - panel.offsetWidth, edge), innerWidth - panel.offsetWidth - edge)}px`;
   });
+}
+
+/**
+ * Show on a filter button whether its filters are narrowing the list, and by what: it is tinted, and its tooltip
+ * and accessible name list them.
+ * @param {HTMLButtonElement} button one given to `attachPopover` @param {string[]} narrowing what each active filter is set to
+ */
+export function markFilter(button, narrowing) {
+  const label = narrowing.length ? `${button.dataset.label}: ${narrowing.join(", ")}` : (button.dataset.label ?? "");
+  button.classList.toggle("active", narrowing.length > 0);
+  button.title = label;
+  button.setAttribute("aria-label", label);
 }

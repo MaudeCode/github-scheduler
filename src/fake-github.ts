@@ -109,7 +109,10 @@ export class FakeGitHub {
    * start move to in progress after five seconds and succeed after a minute.
    */
   static demo(now: () => number = Date.now): FakeGitHub {
-    return FakeGitHub.start(DEMO_REPOSITORIES, now, 60_000);
+    const fake = FakeGitHub.start(DEMO_REPOSITORIES, now, 60_000);
+    // Reachable from any machine looking at the demo, unlike this process's own port. The pages there do not exist.
+    fake.htmlBase = "https://github.com";
+    return fake;
   }
 
   /**
@@ -213,6 +216,12 @@ export class FakeGitHub {
     return fake;
   }
 
+  /** Where links meant for a person point, when that is not this server: the demo names github.com, as real answers do. */
+  htmlBase: string | null = null;
+  private get web(): string {
+    return this.htmlBase ?? this.url;
+  }
+
   get url(): string {
     return `http://127.0.0.1:${this.server.port}`;
   }
@@ -274,7 +283,7 @@ export class FakeGitHub {
       name: workflow?.name ?? run.workflow,
       display_title: `${workflow?.name ?? run.workflow} on ${run.ref}`,
       url: `${this.url}/repos/${run.repository}/actions/runs/${run.id}`,
-      html_url: `${this.url}/${run.repository}/actions/runs/${run.id}`,
+      html_url: `${this.web}/${run.repository}/actions/runs/${run.id}`,
       status: run.status,
       conclusion: run.conclusion,
       event: run.event ?? "workflow_dispatch",
@@ -301,7 +310,7 @@ export class FakeGitHub {
             step(3, "Complete job", done ? "completed" : "queued", done ? "success" : null),
           ];
     const id = run.id * 10 + 1;
-    return { id, run_id: run.id, name: "build", status, conclusion, started_at: status === "queued" ? null : at(0), completed_at: done ? at(60_000) : null, html_url: `${this.url}/${run.repository}/actions/runs/${run.id}/job/${id}`, steps };
+    return { id, run_id: run.id, name: "build", status, conclusion, started_at: status === "queued" ? null : at(0), completed_at: done ? at(60_000) : null, html_url: `${this.web}/${run.repository}/actions/runs/${run.id}/job/${id}`, steps };
   }
 
   private jobRun(repository: string, jobId: number): FakeRun | undefined {
@@ -394,7 +403,7 @@ export class FakeGitHub {
     const workflows = this.workflows.get(repository) ?? [];
     const blobSha = (content: string) => createHash("sha1").update(content).digest("hex");
 
-    if (rest === "" && req.method === "GET") return Response.json({ full_name: repository, default_branch: refs.defaultBranch, html_url: `${this.url}/${repository}` });
+    if (rest === "" && req.method === "GET") return Response.json({ full_name: repository, default_branch: refs.defaultBranch, html_url: `${this.web}/${repository}` });
 
     if (rest === "actions/workflows" && req.method === "GET") {
       if (!token.permissions.actions) return denied();
@@ -420,7 +429,7 @@ export class FakeGitHub {
         const wanted = decodeURIComponent(m[1]!);
         const c = wanted === refs.defaultBranch ? head : commits.find((x) => x.sha === wanted);
         if (!c) return notFound();
-        return Response.json({ sha: c.sha, html_url: `${this.url}/${repository}/commit/${c.sha}`, commit: { message: c.message, committer: { date: new Date(c.date).toISOString() } } });
+        return Response.json({ sha: c.sha, html_url: `${this.web}/${repository}/commit/${c.sha}`, commit: { message: c.message, committer: { date: new Date(c.date).toISOString() } } });
       }
       if ((m = rest.match(/^compare\/(.+)\.\.\.(.+)$/)) && req.method === "GET") {
         const all = this.history.get(repository)!;
@@ -428,7 +437,7 @@ export class FakeGitHub {
         const resolve = (x: string) => commits.indexOf(this.taggedCommit(repository, decodeURIComponent(x)) ?? decodeURIComponent(x));
         const [base, tip] = [resolve(m[1]!), resolve(m[2]!)];
         if (base < 0 || tip < 0) return notFound();
-        const ahead = all.slice(base + 1, tip + 1).map((c) => ({ sha: c.sha, html_url: `${this.url}/${repository}/commit/${c.sha}`, commit: { message: c.message, author: { name: "Ada", date: new Date(c.date).toISOString() } } }));
+        const ahead = all.slice(base + 1, tip + 1).map((c) => ({ sha: c.sha, html_url: `${this.web}/${repository}/commit/${c.sha}`, commit: { message: c.message, author: { name: "Ada", date: new Date(c.date).toISOString() } } }));
         return Response.json({ ahead_by: Math.max(tip - base, 0), behind_by: Math.max(base - tip, 0), commits: ahead });
       }
       if ((m = rest.match(/^git\/matching-refs\/tags\/(.*)$/)) && req.method === "GET") {

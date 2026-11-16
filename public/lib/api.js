@@ -18,6 +18,8 @@ export async function api(method, path, body) {
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch {
+    // Leaving the page cuts its requests off; that is not an outage, and there is no one left to tell.
+    if (leaving) return new Promise(() => {});
     throw unavailable("no connection");
   }
   if (res.status === 401) {
@@ -83,17 +85,31 @@ export function paintKept(paint, forget) {
 
 /** Reload the lists whenever the server reports a change, and after every (re)connect to catch up on missed ones. */
 function listen() {
-  const events = new EventSource("/api/events");
-  events.addEventListener("open", () => void refresh());
-  events.addEventListener("change", () => void refresh());
-  events.addEventListener("error", () => {
+  if (events || document.hidden) return;
+  const stream = (events = new EventSource("/api/events"));
+  stream.addEventListener("open", () => void refresh());
+  stream.addEventListener("change", () => void refresh());
+  stream.addEventListener("error", () => {
     // The browser retries a dropped stream by itself. It gives up on an error response
     // (signed out, or the proxy's 503 during a rollout): refresh() shows why, then listen again.
-    if (events.readyState !== EventSource.CLOSED) return;
+    if (stream.readyState !== EventSource.CLOSED) return;
+    if (events === stream) events = null;
     void refresh();
     setTimeout(listen, 5_000);
   });
 }
+
+/**
+ * The page's one event stream. Only a visible page holds it: a browser allows a site a handful of connections
+ * over HTTP/1.1, so a stream kept by every background tab would leave none for the tab in front.
+ * @type {EventSource | null}
+ */
+let events = null;
+
+/** Set once the page is being left, when requests in flight are cut off by the browser, not by a fault. */
+let leaving = false;
+addEventListener("pagehide", () => (leaving = true));
+addEventListener("pageshow", () => (leaving = false));
 
 /** @type {() => Promise<void>} */
 let loadPage;
@@ -140,7 +156,13 @@ export function start(load) {
   listen();
   // A suspended home-screen app can return before its event stream reconnects.
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) void refresh();
+    if (document.hidden) {
+      events?.close();
+      events = null;
+    } else {
+      listen();
+      void refresh();
+    }
   });
   window.addEventListener("pageshow", (event) => {
     if (event.persisted) void refresh();
