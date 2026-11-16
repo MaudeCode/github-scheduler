@@ -3,7 +3,7 @@ import type { Store, TokenRow } from "./store";
 
 export const SESSION_COOKIE = "gs_session";
 const COOKIE = SESSION_COOKIE;
-/** A session is renewed at most this often, so loading a page is rarely a database write. */
+/** A session is renewed at most this often, so a request is rarely a database write; a short session renews by its half-life. */
 const RENEW_EVERY_MS = 24 * 60 * 60_000;
 const SSO_COOKIE = "gs_sso";
 // This remembers a sign-in method, never an authorization or provider-session lifetime.
@@ -116,7 +116,8 @@ export class Auth {
   renewSession(req: Request): string | null {
     const id = readCookie(req, COOKIE);
     const now = this.now();
-    if (!id || !this.store.renewSession(digestHex(id), now, now + this.sessionMs, now + this.sessionMs - RENEW_EVERY_MS)) return null;
+    const every = Math.min(RENEW_EVERY_MS, this.sessionMs / 2);
+    if (!id || !this.store.renewSession(digestHex(id), now, now + this.sessionMs, now + this.sessionMs - every)) return null;
     return this.cookie(id, this.sessionMs / 1000);
   }
 

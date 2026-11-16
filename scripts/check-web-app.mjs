@@ -128,6 +128,18 @@ try {
             continue;
           }
           if (path === "/runs") {
+            // Forward across entries can land on a run in another repository than the one listed; it is restored, not dropped.
+            await page.locator("#run-list a").filter({ hasText: "CI on main" }).first().click();
+            const restored = page.url();
+            await page.evaluate(() => history.back());
+            await page.waitForFunction((url) => location.href !== url, restored);
+            await page.locator(".filter-chips .chip", { hasText: "api" }).click();
+            await page.waitForFunction(() => !new URLSearchParams(location.search).has("repository"));
+            await page.evaluate(() => history.forward());
+            await page.waitForFunction((url) => location.href === url, restored);
+            await page.locator("#detail h2", { hasText: "CI" }).waitFor();
+            assert.equal(new URL(page.url()).searchParams.get("repository"), "example-org/api", `${engine} ${width}: Forward restores the repository filter with its run`);
+            if (width <= 900) await page.locator(".back").click();
             await page.locator("#run-list a").filter({ hasText: "CI" }).click();
             await page.getByRole("button", { name: "Show log" }).click();
             const log = page.locator("pre.log");

@@ -47,10 +47,12 @@ const filters = listFilters({
   ],
   // The repository is asked of the server; status and search narrow what it sent.
   sync: () => split.syncUrl(),
-  onChange(values, key) {
-    if (key !== "repository") return split.render();
-    setRepository(values.repository ?? "");
-    split.choose(null, false, false);
+  onChange(values, key, fromHistory) {
+    if (key === "repository") setRepository(values.repository ?? "");
+    // From Back or Forward the entry says which run, and the split restores it; a change made here starts the list afresh.
+    if (fromHistory) return;
+    if (key === "repository") split.choose(null, false, false);
+    else split.render();
   },
 });
 
@@ -59,10 +61,7 @@ const split = splitPage({
   back: "Back to runs",
   params: () => filters.params(),
   render,
-  changed(id, fromHistory) {
-    // Back or Forward can land on another repository's run.
-    const wanted = new URLSearchParams(location.search).get("repository") ?? "";
-    if (fromHistory && wanted !== repository) filters.set("repository", wanted);
+  changed(id) {
     known(id);
     logs.clear();
     void refresh();

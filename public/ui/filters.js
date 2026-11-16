@@ -22,7 +22,7 @@ import { attachPopover, markFilter } from "./popover.js";
  * @param {string} options.label the button's name, such as "Filter runs"
  * @param {HTMLElement} options.mount where the button goes: an element in the page's `.page-head`
  * @param {Field[]} options.fields
- * @param {(values: Record<string, string>, key: string) => void} options.onChange a filter changed (`key` says which)
+ * @param {(values: Record<string, string>, key: string, fromHistory: boolean) => void} options.onChange a filter changed (`key` says which). From Back or Forward the URL already says so and the page's own history handling follows, so only what depends on the filter is to be updated.
  * @param {() => void} [options.sync] writes the URL; by default the filters replace their own parameters in it
  */
 export function listFilters({ name, label, mount, fields, onChange, sync }) {
@@ -130,8 +130,21 @@ export function listFilters({ name, label, mount, fields, onChange, sync }) {
       writeParams(url.searchParams);
       history.replaceState(null, "", url);
     }
-    onChange(values, key);
+    onChange(values, key, false);
   }
+
+  // Back and Forward bring the filters of the entry they land on.
+  window.addEventListener("popstate", () => {
+    const landed = new URLSearchParams(location.search);
+    const moved = fields.filter((f) => (landed.get(f.key) ?? "") !== values[f.key]);
+    for (const f of moved) {
+      values[f.key] = landed.get(f.key) ?? "";
+      const control = controls[f.key];
+      if (control) control.value = values[f.key] ?? "";
+    }
+    show();
+    for (const f of moved) onChange(values, f.key, true);
+  });
 
   mount.append(button);
   document.body.append(panel);

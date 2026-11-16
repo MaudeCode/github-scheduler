@@ -160,8 +160,15 @@ test("a session lasts while it is used: each visit starts its 30 days again, and
   expect((await h.call("GET", "/api/schedules", undefined, session)).status).toBe(401);
 });
 
-test("SESSION_DAYS sets how long an unused session lasts", async () => {
+test("SESSION_DAYS sets how long an unused session lasts, and a session of a day or less still renews with use", async () => {
   h = harness({ env: { SESSION_DAYS: "1" } });
+  const HOUR = 60 * 60_000;
   const signedIn = await h.app.fetch(new Request("http://scheduler.test/login", { method: "POST", body: new URLSearchParams({ token: OPERATOR_TOKEN }) }));
   expect(signedIn.headers.get("set-cookie")).toContain("Max-Age=86400");
+  const session = { authorization: "", cookie: signedIn.headers.get("set-cookie")!.split(";")[0]! };
+  // Used at hour 13, it runs to hour 37, so it is still good at hour 30, past its first expiry.
+  h.clock.advance(13 * HOUR);
+  expect((await h.call("GET", "/api/schedules", undefined, session)).headers.get("set-cookie")).toContain("Max-Age=86400");
+  h.clock.advance(17 * HOUR);
+  expect((await h.call("GET", "/api/schedules", undefined, session)).status).toBe(200);
 });
