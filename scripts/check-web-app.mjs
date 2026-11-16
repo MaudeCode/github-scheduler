@@ -207,13 +207,18 @@ try {
         await page.locator("#run-list a").first().waitFor();
         assert(await page.locator("#detail h2").isVisible(), `${engine}: the newest run shows from the list while its jobs load`);
         await page.locator("#detail .job").first().waitFor();
-        // A return visit: both pages have their content before GitHub has answered anything.
+        // A return visit: both pages have their content before GitHub has answered anything. GitHub is held back for
+        // seconds, so content that shows within them cannot have come from it, however slow the machine running this.
+        const settled = () => page.waitForFunction(() => !document.querySelector(".bone, .skeleton"), null, { timeout: 15_000 });
+        await settled();
+        h.fake.latencyMs = 4_000;
         for (const [path, content] of [["/releases?repository=example-org/api", "#d-runs a"], ["/runs?repository=example-org/api", "#run-list a"]]) {
-          const asked = h.fake.requests.length;
+          const answered = h.fake.requests.length;
           await page.goto(origin + path, { waitUntil: "commit" });
-          await page.locator(content).first().waitFor({ timeout: 100 });
-          assert.equal(h.fake.requests.length, asked, `${engine} ${path}: the return visit painted before GitHub answered`);
+          await page.locator(content).first().waitFor({ timeout: 3_000 });
+          assert.equal(h.fake.requests.length, answered, `${engine} ${path}: the return visit painted before GitHub answered`);
         }
+        h.fake.latencyMs = 150;
         // A poll that brings nothing new leaves the page's elements alone.
         await page.locator("#detail .job").first().waitFor();
         await page.evaluate(() => (document.querySelector("#run-list a").dataset.kept = "1"));
