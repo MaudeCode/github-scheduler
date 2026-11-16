@@ -73,7 +73,12 @@ const TOOLS: Record<string, Tool> = {
   list_occurrences: {
     route: "GET /api/occurrences",
     description: "Dispatch history, newest first.",
-    properties: { scheduleId: ID, limit: { type: "integer", minimum: 1, maximum: 500, description: "Defaults to 100" } },
+    properties: {
+      scheduleId: ID,
+      repository: REPOSITORY,
+      outcome: { type: "string", enum: ["attention", "pending", "ok"], description: "attention: rejected, missed, unknown or the workflow failed; pending: still going; ok: went fine" },
+      limit: { type: "integer", minimum: 1, maximum: 500, description: "Defaults to 100" },
+    },
     readOnly: true,
   },
   reconcile_attempt: { route: "POST /api/attempts/:id/reconcile", description: "Look for the run of an unknown or unlinked accepted attempt.", ...byId },
@@ -85,7 +90,7 @@ const TOOLS: Record<string, Tool> = {
   },
   list_runs: {
     route: "GET /api/runs",
-    description: "Recent workflow runs in a repository, newest first, of every workflow and event unless filtered. Needs the runs permission.",
+    description: "Recent workflow runs, newest first: of one repository (every workflow and event unless filtered), or with no repository the newest across every repository this token can reach, where the filters do not apply. Needs the runs permission.",
     properties: {
       repository: REPOSITORY,
       workflow: { type: "string", description: "Only this workflow: its file name or ID" },
@@ -93,7 +98,6 @@ const TOOLS: Record<string, Tool> = {
       event: { type: "string", description: "Only runs started by this event, such as push or workflow_dispatch" },
       limit: { type: "integer", minimum: 1, maximum: 100, description: "Defaults to 30" },
     },
-    required: ["repository"],
     readOnly: true,
   },
   get_run: { route: "GET /api/runs/:id", description: "One workflow run with its jobs and their steps. Needs the runs permission.", ...inRepository },
@@ -121,7 +125,11 @@ const textResult = (text: string, isError?: true) => ({ content: [{ type: "text"
  * The /mcp handler. Tools hold no logic: each becomes an internal request carrying the caller's own
  * Authorization header, so permissions, repository rules and limits apply once, in the API.
  */
-export function createMcp(respond: (req: Request) => Promise<Response>, version: string, log: Logger) {
+export function createMcp(respond: (req: Request) => Promise<Response>, version: string, log: Logger, tokenRoutes: ReadonlySet<string>) {
+  // A tool for a route no API token can reach would be refused for every token: fail at startup, not at the first call.
+  for (const [name, { route }] of Object.entries(TOOLS)) {
+    if (!tokenRoutes.has(route.replace("/api/", ""))) throw new Error(`MCP tool ${name} uses ${route}, which API tokens cannot reach`);
+  }
   const { fetch } = createMcpHandler(
     ({ requestInfo }) => {
       const server = new McpServer({ name: "github-scheduler", version }, { instructions: INSTRUCTIONS });

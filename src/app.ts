@@ -1,60 +1,77 @@
-import { join } from "node:path";
-import { Auth, mintTokenSecret, type Identity, type Principal } from "./auth";
+import { readdirSync } from "node:fs";
+import { extname, join } from "node:path";
+import { Auth, SESSION_COOKIE, mintTokenSecret, type Identity, type Principal } from "./auth";
 import type { Config } from "./config";
-import { GitHubClient, GitHubError, LOG_LIMIT_BYTES } from "./github";
+import { GitHubClient, GitHubError, LOG_LIMIT_BYTES, type WorkflowRun } from "./github";
 import { Logger } from "./log";
 import { createMcp } from "./mcp";
 import { CALLBACK_PATH, Oidc } from "./oidc";
-import { jobView, occurrenceViews, runView, scheduleView, tokenView } from "./projection";
-import { occurrences, parseCron, runsCloserThan } from "./cron";
+import { OUTCOMES, jobView, occurrenceViews, runView, scheduleView, tokenView, type Outcome } from "./projection";
+import { TIME_ZONES, occurrences, parseCron, runsCloserThan } from "./cron";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
 import { Store, type Permissions, type ScheduleFields, type ScheduleRow, type TokenRow } from "./store";
 import { compareVersions, latestRelease, nextReleases, parseVersion, validateRelease, validateSchedule, validateTiming, validateToken, workflowReference, type ReleaseFields, type Validation } from "./validation";
 
 const PUBLIC_DIR = join(import.meta.dir, "..", "public");
-const STATIC: Record<string, string> = {
-  "/app.js": "text/javascript",
-  "/common.js": "text/javascript",
-  "/history.js": "text/javascript",
-  "/runs.js": "text/javascript",
-  "/releases.js": "text/javascript",
-  "/tokens.js": "text/javascript",
-  "/style.css": "text/css",
-  "/icons.svg": "image/svg+xml",
-  "/favicon.png": "image/png",
-  "/apple-touch-icon.png": "image/png",
-  "/icon-192.png": "image/png",
-  "/icon-512.png": "image/png",
-  "/manifest.webmanifest": "application/manifest+json",
-};
+/**
+ * Everything in `public/` a browser may fetch, found once at startup, so a new script or image needs no entry here.
+ * Page templates (.html) are not in it: they are rendered by `page`, never served as files.
+ */
+const TYPES: Record<string, string> = { ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png", ".webmanifest": "application/manifest+json" };
+const STATIC = new Map<string, string>(
+  (readdirSync(PUBLIC_DIR, { recursive: true }) as string[]).flatMap((file) => {
+    const type = TYPES[extname(file)];
+    return type ? [[`/${file.replaceAll("\\", "/")}`, type] as [string, string]] : [];
+  }),
+);
+/** Scripts and styles are linked under this prefix plus the version, so a release's files can be cached for good. */
+const VERSIONED = /^\/v\/[^/]+(\/.+)$/;
+const TITLE = "GitHub Scheduler";
 const SECURITY_HEADERS = {
-  "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'",
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "no-referrer",
 };
 
+/** A template in `public/`, read once: the files of a running build do not change. */
+const templates = new Map<string, Promise<string>>();
+function template(file: string): Promise<string> {
+  if (!templates.has(file)) templates.set(file, Bun.file(join(PUBLIC_DIR, file)).text());
+  return templates.get(file)!;
+}
+
+const escapeHtml = (text: string) => text.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+/** A release build's version, which links to its release notes; a dev build has none. */
+const RELEASE = /^\d+\.\d+\.\d+$/;
+
 function signedInDocument(returnTo: string): string {
-  const href = returnTo.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  const href = escapeHtml(returnTo);
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=${href}"><title>GitHub Scheduler</title></head><body><a href="${href}">Continue</a></body></html>`;
 }
 /** Comment lines on the event stream, so neither Bun's idle timeout nor a proxy closes a quiet stream. */
 const HEARTBEAT_MS = 5_000;
 const HISTORY_LIMIT = 100;
+/** How far back a history filtered by outcome looks. */
+const HISTORY_SCAN = 500;
 const RUNS_LIMIT = 30;
+/** Across every repository: how many runs are listed, and how many of each repository's newest are considered. */
+const ALL_RUNS_LIMIT = 50;
+const RUNS_PER_REPOSITORY = 10;
+/** How long a repository's recent runs are reused for the all-repositories list: briefly while one is running, a minute otherwise. */
+const RECENT_RUNS_MS = 60_000;
+const ACTIVE_RUNS_MS = 8_000;
 /** Job logs downloading at once. Each holds up to LOG_LIMIT_BYTES, so this bounds their memory. */
 const LOG_DOWNLOADS = 4;
 const encoder = new TextEncoder();
 const OIDC_SIGN_IN = `<a class="button primary" href="/auth/oidc/login">Sign in with Pocket ID</a><p class="divider">or</p>`;
-const APP_HEAD = `<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=contain" />
-    <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-title" content="Scheduler" />
-    <meta name="theme-color" content="#f4f4f2" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#0f1214" media="(prefers-color-scheme: dark)" />
-    <link rel="manifest" href="/manifest.webmanifest" />`;
-
+/** Who is signed in, for the sidebar: a name, a line under it, and a picture when the provider gave one. */
 function sessionView(identity: Identity) {
-  return identity.method === "oidc" ? { method: "oidc", label: `Signed in as ${identity.name}` } : { method: "token", label: "Signed in with the operator token" };
+  return identity.method === "oidc"
+    ? { method: "oidc", label: `Signed in as ${identity.name}`, name: identity.name, detail: identity.email ?? "Single sign-on", picture: identity.picture ?? null }
+    : { method: "token", label: "Signed in with the operator token", name: "Operator", detail: "Token sign-in", picture: null };
 }
+
+/** The first letters of up to two words of a name, for someone with no picture. */
+const initials = (name: string) => (name.match(/\p{L}+/gu) ?? []).slice(0, 2).map((w) => w[0]!.toUpperCase()).join("");
 
 export type AppOptions = { config: Config; now?: () => number; log?: Logger };
 export type App = ReturnType<typeof createApp>;
@@ -74,11 +91,13 @@ const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 /** A schedule's fields, for comparing with a validated body. */
 const fieldsOf = ({ name, repository, workflow, ref, inputs, cron, timezone }: ScheduleRow): ScheduleFields => ({ name, repository, workflow, ref, inputs, cron, timezone });
 
-async function readJson(req: Request): Promise<unknown> {
+/** The request's JSON object; anything else that parses (a list, a number) reads as an empty one. */
+async function readJson(req: Request): Promise<Record<string, unknown>> {
   const text = await req.text();
   if (!text) return {};
   try {
-    return JSON.parse(text);
+    const body: unknown = JSON.parse(text);
+    return body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
   } catch {
     throw new HttpError(400, { error: "Request body is not valid JSON" });
   }
@@ -91,7 +110,7 @@ function id(raw: string | undefined): number {
 }
 
 /** The only API routes an API token can reach; `authorize` then decides what it may do there. */
-const TOKEN_ROUTES = new Set([
+export const TOKEN_ROUTES = new Set([
   "GET meta",
   "GET cron-preview",
   "GET workflows",
@@ -116,6 +135,14 @@ const TOKEN_ROUTES = new Set([
 ]);
 
 type Action = keyof Permissions;
+
+/** Routes for the operator alone say so themselves; `TOKEN_ROUTES` leaving them out is the second lock, not the only one. */
+function operatorOnly(principal: Principal): void {
+  if (principal.kind !== "operator") throw new HttpError(403, { error: "API tokens cannot use this route" });
+}
+
+/** The `limit` query parameter, between 1 and `max`. */
+const limitParam = (url: URL, fallback: number, max: number) => Math.min(Math.max(Number(url.searchParams.get("limit")) || fallback, 1), max);
 
 const inRepositories = (token: TokenRow, repository: string) => token.repositories === null || token.repositories.some((r) => r.toLowerCase() === repository.toLowerCase());
 const covers = (scope: Permissions[Action], token: TokenRow, schedule: ScheduleRow) => scope === true || scope === "all" || (scope === "own" && schedule.createdByTokenId === token.id);
@@ -143,9 +170,11 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   const store = new Store(config.dbPath);
   const github = new GitHubClient({ ...config.github, timeoutMs: config.dispatchTimeoutMs, now, log });
   const scheduler = new Scheduler(store, github, now, log);
-  const auth = new Auth(config.operatorToken, config.cookieSecure, now, store);
+  const auth = new Auth(config.operatorToken, config.cookieSecure, now, store, config.sessionMs);
   const oidc = config.oidc && new Oidc(config.oidc, config.cookieSecure, now, log);
   if (config.oidc) log.addSecret(config.oidc.clientSecret);
+  // Everything comes from this server, except profile pictures, which the identity provider serves.
+  const CONTENT_SECURITY_POLICY = `default-src 'self'; img-src 'self'${oidc ? ` ${oidc.origin}` : ""}; frame-ancestors 'none'; form-action 'self'; base-uri 'none'`;
   const REPOSITORIES_UNAVAILABLE = "Could not load repositories from GitHub";
 
   /** GitHub's spelling of an installed repository, or null. 503 when the installed list can't be loaded. */
@@ -164,8 +193,13 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return repository && principal.kind === "token" && !inRepositories(principal.token, repository) ? null : repository;
   }
 
-  /** The `repository` query parameter as GitHub spells it; 404 when this caller can't reach it. */
-  async function repositoryParam(principal: Principal, url: URL): Promise<string> {
+  /**
+   * The repository a GitHub-backed route is about: the `repository` query parameter as GitHub spells it. The
+   * permission is checked first, so a token without it gets 403 whether or not the repository exists; one it
+   * can't reach is 404.
+   */
+  async function repositoryFor(principal: Principal, actions: Action | Action[], url: URL): Promise<string> {
+    authorize(principal, actions);
     const repository = url.searchParams.get("repository")?.trim() ?? "";
     const installed = repository ? await reachableRepository(principal, repository) : null;
     if (!installed) throw new HttpError(404, { error: `GitHub App is not installed on ${repository || "that repository"}` });
@@ -183,24 +217,55 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     }
   }
 
+  const recent = new Map<string, { at: number; runs: WorkflowRun[] }>();
+  /** A repository's newest runs for the all-repositories list, reused briefly so that list costs GitHub about one call per repository a minute. */
+  // ponytail: a fixed TTL per repository; conditional requests (a 304 costs no rate limit) if the App covers many more repositories.
+  async function recentRuns(repository: string): Promise<WorkflowRun[]> {
+    const kept = recent.get(repository);
+    const ttl = kept?.runs.some((r) => r.status !== "completed") ? ACTIVE_RUNS_MS : RECENT_RUNS_MS;
+    if (kept && now() - kept.at < ttl) return kept.runs;
+    const runs = await github.listRuns(repository, { limit: RUNS_PER_REPOSITORY });
+    recent.set(repository, { at: now(), runs });
+    return runs;
+  }
+
+  /** The newest runs across every repository this caller can reach. A repository GitHub would not answer for is named, not fatal. */
+  async function allRuns(principal: Principal, limit: number) {
+    let repositories: string[];
+    try {
+      repositories = await github.installedRepositories();
+    } catch (err) {
+      log.warn(REPOSITORIES_UNAVAILABLE, { error: err });
+      throw new HttpError(503, { error: REPOSITORIES_UNAVAILABLE });
+    }
+    if (principal.kind === "token") repositories = repositories.filter((r) => inRepositories(principal.token, r));
+    const lists = await Promise.all(repositories.map((r) => recentRuns(r).then((runs) => runs.map((run) => runView(run, r)), () => null)));
+    const unavailable = repositories.filter((_, i) => lists[i] === null);
+    if (repositories.length && unavailable.length === repositories.length) throw new HttpError(502, { error: "Could not load workflow runs from GitHub" });
+    const runs = lists.flatMap((l) => l ?? []).sort((a, b) => (b.createdAt ?? "").localeCompare(a.createdAt ?? "") || b.id - a.id);
+    return { repository: null, runs: runs.slice(0, limit), unavailable };
+  }
+
   /** What releasing a repository would start from: its head, latest release, what is unreleased, and that release's runs. */
   async function releaseView(repository: string) {
     const state = await fromGitHub("the repository's releases", () => github.releaseState(repository));
     const latest = latestRelease(state.tags);
     const [unreleased, runs] = await Promise.all([
-      latest ? fromGitHub("unreleased commits", () => github.aheadBy(repository, latest, state.head.sha)) : null,
+      latest ? fromGitHub("unreleased commits", () => github.unreleased(repository, latest, state.head.sha)) : null,
       latest ? fromGitHub("the release's runs", () => github.listRuns(repository, { branch: latest, event: "push", limit: 10 })) : [],
     ]);
-    return {
+    return remember("release", repository, {
       repository,
+      htmlUrl: state.htmlUrl,
       defaultBranch: state.defaultBranch,
       head: state.head,
       latest: latest && { tag: latest, url: `${state.htmlUrl}/releases/tag/${encodeURIComponent(latest)}` },
-      unreleased,
+      unreleased: unreleased && unreleased.count,
+      commits: unreleased?.commits ?? [],
       compareUrl: latest && `${state.htmlUrl}/compare/${encodeURIComponent(latest)}...${state.head.sha}`,
       next: nextReleases(latest),
-      runs: runs.map(runView),
-    };
+      runs: runs.map((r) => runView(r, repository)),
+    });
   }
 
   /**
@@ -240,6 +305,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       if (commit !== sha) throw alreadyAt(commit ?? "an unknown commit");
       return json({ release });
     }
+    recent.delete(repository); // Its release run should show in the all-repositories list at once.
     log.info("Release tag created", { repository, tag, sha, by: principal.kind === "token" ? `token ${principal.token.name}` : "operator" });
     return json({ release }, 201);
   }
@@ -287,15 +353,29 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   }
   let lastTickAt: number | null = null;
   let logDownloads = 0;
+  /**
+   * The last answer given per repository for its runs list and its release state. A page embeds it, so its first
+   * paint shows something while GitHub is asked again; it is never the answer to an API call.
+   */
+  // ponytail: in memory, one entry per repository and kind; lost on restart, when the browser's own copy still paints.
+  const lastKnown = new Map<string, unknown>();
+  const known = (kind: "runs" | "release", repository: string) => lastKnown.get(`${kind}:${repository.toLowerCase()}`);
+  const remember = <T>(kind: "runs" | "release", repository: string, answer: T): T => (lastKnown.set(`${kind}:${repository.toLowerCase()}`, answer), answer);
 
   scheduler.recover();
 
+  let ticking = false;
+  /** One scheduler pass. A pass still waiting on GitHub when the next is due is left to finish; the next is skipped. */
   async function tick(): Promise<void> {
+    if (ticking) return;
+    ticking = true;
     try {
       await scheduler.tick();
       lastTickAt = now();
     } catch (err) {
       log.error("Scheduler tick failed", { error: err });
+    } finally {
+      ticking = false;
     }
     publish();
   }
@@ -336,39 +416,69 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return principal.kind === "token" ? all.filter((s) => canRead(principal.token, s)) : all;
   };
   const schedulesView = (rows = store.listSchedules()) => rows.map((s) => scheduleView(store, s));
-  const historyView = (scheduleIds?: number[], limit = HISTORY_LIMIT) => occurrenceViews(store, store.listOccurrences({ scheduleIds, limit }));
+  /**
+   * Dispatch history, newest first, of the given schedules (all of them when undefined), narrowed to a repository
+   * and to how the dispatch turned out. An outcome is not a stored column, so that filter looks through the newest
+   * `HISTORY_SCAN` dispatches.
+   */
+  function historyView(scheduleIds?: number[], limit = HISTORY_LIMIT, filter: { repository?: string; outcome?: Outcome } = {}) {
+    const { repository, outcome } = filter;
+    if (repository) {
+      const inRepository = store.listSchedules().filter((s) => s.repository.toLowerCase() === repository.toLowerCase()).map((s) => s.id);
+      scheduleIds = scheduleIds ? scheduleIds.filter((i) => inRepository.includes(i)) : inRepository;
+    }
+    const views = occurrenceViews(store, store.listOccurrences({ scheduleIds, limit: outcome ? HISTORY_SCAN : limit }));
+    return outcome ? views.filter((o) => o.outcome === outcome).slice(0, limit) : views;
+  }
 
-  /** The schedule a /history URL selects; anything that names no schedule selects all of them. */
-  function historyFilter(url: URL): number | null {
-    const scheduleId = Number(url.searchParams.get("schedule"));
-    return Number.isSafeInteger(scheduleId) && scheduleId > 0 && store.getSchedule(scheduleId) ? scheduleId : null;
+  /** The filters a history request carries: `schedule` on the page, `scheduleId` in the API, and `repository` and `outcome` in both. */
+  function historyFilter(params: URLSearchParams, scheduleKey: "schedule" | "scheduleId") {
+    const scheduleId = Number(params.get(scheduleKey));
+    const outcome = params.get("outcome");
+    return {
+      scheduleId: Number.isSafeInteger(scheduleId) && scheduleId > 0 && store.getSchedule(scheduleId) ? scheduleId : null,
+      repository: params.get("repository")?.trim() || undefined,
+      outcome: OUTCOMES.find((o) => o === outcome),
+    };
   }
 
   /** The signed-in pages in navigation order. `data` is what the page shows, so its first paint needs no request. */
-  const PAGES: Record<string, { file: string; label: string; data(url: URL): object }> = {
-    "/": { file: "index.html", label: "Schedules", data: () => ({ schedules: schedulesView() }) },
+  const PAGES: Record<string, { name: string; label: string; icon: string; data(url: URL): object }> = {
+    "/": { name: "schedules", label: "Schedules", icon: "calendar-sync", data: () => ({ schedules: schedulesView() }) },
     "/history": {
-      file: "history.html",
+      name: "history",
       label: "History",
+      icon: "history",
       data(url) {
-        const filter = historyFilter(url);
-        return { schedules: schedulesView(), filter, occurrences: historyView(filter === null ? undefined : [filter]) };
+        const { scheduleId, ...filter } = historyFilter(url.searchParams, "schedule");
+        return { schedules: schedulesView(), occurrences: historyView(scheduleId === null ? undefined : [scheduleId], HISTORY_LIMIT, filter) };
       },
     },
     // Runs come from GitHub, so the page asks for them after its first paint.
-    "/runs": { file: "runs.html", label: "Runs", data: () => ({}) },
-    "/releases": { file: "releases.html", label: "Releases", data: () => ({}) },
-    "/tokens": { file: "tokens.html", label: "Tokens", data: () => ({ tokens: store.listTokens().map(tokenView) }) },
+    "/runs": { name: "runs", label: "Runs", icon: "activity", data: (url) => ({ known: known("runs", url.searchParams.get("repository") ?? "") ?? null }) },
+    "/releases": { name: "releases", label: "Releases", icon: "tag", data() {
+        const repositories = store.listReleaseRepositories();
+        return { repositories, known: Object.fromEntries(repositories.flatMap((r) => (known("release", r) ? [[r, known("release", r)]] : []))) };
+      },
+    },
+    "/tokens": { name: "tokens", label: "Tokens", icon: "key-round", data: () => ({ tokens: store.listTokens().map(tokenView) }) },
   };
 
-  const ICONS: Record<string, string> = { "/": "calendar-sync", "/history": "history", "/runs": "activity", "/releases": "tag", "/tokens": "key-round" };
   /** The sidebar of every signed-in page. */
-  function header(current: string): string {
+  function header(current: string, session: ReturnType<typeof sessionView>): string {
+    // A picture comes from the provider; without one, a person's initials, and for the operator token a figure.
+    const avatar = session.picture
+      ? `<img src="${escapeHtml(session.picture)}" alt="" data-initials="${escapeHtml(initials(session.name))}" />`
+      : session.method === "oidc"
+        ? escapeHtml(initials(session.name))
+        : `<svg aria-hidden="true"><use href="#i-user"></use></svg>`;
+    // What is waiting for a person is counted on the page that deals with it.
+    const waiting: Record<string, number> = { "/history": store.countAttemptsNeedingReview() };
     const links = Object.entries(PAGES).map(
       // The name is on the link itself, so it survives the narrow widths where the stylesheet hides the label.
-      ([path, { label }]) => `<a href="${path}" aria-label="${label}" title="${label}"${path === current ? ' aria-current="page"' : ""}><svg aria-hidden="true"><use href="/icons.svg#${ICONS[path]}"></use></svg><span>${label}</span></a>`,
+      ([path, { label, icon }]) => `<a href="${path}" aria-label="${label}" title="${label}"${path === current ? ' aria-current="page"' : ""}><svg aria-hidden="true"><use href="#i-${icon}"></use></svg><span>${label}</span>${waiting[path] ? `<b class="nav-count" title="${waiting[path]} waiting for review">${waiting[path]}</b>` : ""}</a>`,
     );
-    return `<aside class="side"><a class="brand" href="/"><svg aria-hidden="true"><use href="/icons.svg#calendar-sync"></use></svg><h1>GitHub Scheduler</h1></a><nav aria-label="Pages">${links.join("")}</nav><div class="session"><span id="signed-in-as"></span><form method="post" action="/logout"><button type="submit" class="icon quiet" aria-label="Sign out" title="Sign out"><svg aria-hidden="true"><use href="/icons.svg#log-out"></use></svg></button></form><span id="version"></span></div></aside>`;
+    return `<aside class="side"><a class="brand" href="/"><svg aria-hidden="true"><use href="#i-calendar-sync"></use></svg><h1>${TITLE}</h1></a><nav aria-label="Pages">${links.join("")}</nav><div class="session" title="${escapeHtml(session.label)}"><span class="avatar">${avatar}</span><span class="who"><b>${escapeHtml(session.name)}</b><span>${escapeHtml(session.detail)}</span></span><form method="post" action="/logout"><button type="submit" class="icon quiet" aria-label="Sign out" title="Sign out"><svg aria-hidden="true"><use href="#i-log-out"></use></svg></button></form><span id="version">${RELEASE.test(config.version) ? `<a href="https://github.com/MaudeCode/github-scheduler/releases/tag/v${config.version}">v${config.version}</a>` : `v${escapeHtml(config.version)}`}</span></div></aside>`;
   }
 
   // Live updates: every open page holds an event stream and reloads its lists when the database changed.
@@ -449,7 +559,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       return json({
         repositories,
         repositoriesError,
-        timeZones: ["UTC", ...Intl.supportedValuesOf("timeZone")],
+        timeZones: TIME_ZONES,
         catchUpMinutes: CATCH_UP_MS / 60_000,
         session: principal.kind === "token" ? { method: "apiToken", label: `Token ${principal.token.name}` } : sessionView(auth.identity(req) ?? { method: "token" }),
         version: config.version,
@@ -473,33 +583,36 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     }
 
     if ((resource === "workflows" || resource === "refs") && parts.length === 1 && method === "GET") {
-      authorize(principal, ["create", "edit"]);
-      const installed = await repositoryParam(principal, url);
+      const installed = await repositoryFor(principal, ["create", "edit"], url);
       if (resource === "refs") return json(await fromGitHub("branches and tags", () => github.listRefs(installed)));
       const { workflows, filtered } = await fromGitHub("workflows", () => github.listWorkflows(installed));
       return json({ workflows: workflows.map((w) => ({ ...w, value: workflowReference(w.file, w.id) })), filtered });
     }
 
-    if (resource === "runs" && parts.length === 1 && method === "GET") {
+    if (resource === "runs" && parts.length === 1 && method === "GET" && !url.searchParams.get("repository")?.trim()) {
       authorize(principal, "runs");
-      const repository = await repositoryParam(principal, url);
+      return json(remember("runs", "", await allRuns(principal, limitParam(url, ALL_RUNS_LIMIT, 100))));
+    }
+
+    if (resource === "runs" && parts.length === 1 && method === "GET") {
+      const repository = await repositoryFor(principal, "runs", url);
       const filter = Object.fromEntries(["workflow", "branch", "event"].map((k) => [k, url.searchParams.get(k)?.trim() || undefined]));
-      const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || RUNS_LIMIT, 1), 100);
+      const limit = limitParam(url, RUNS_LIMIT, 100);
       const runs = await fromGitHub("workflow runs", () => github.listRuns(repository, { ...filter, limit }));
-      return json({ repository, runs: runs.map(runView) });
+      const answer = { repository, runs: runs.map((r) => runView(r, repository)) };
+      // Only the plain list is what the page opens on.
+      return json(url.searchParams.size === 1 ? remember("runs", repository, answer) : answer);
     }
 
     if (resource === "runs" && parts.length === 2 && method === "GET") {
-      authorize(principal, "runs");
-      const repository = await repositoryParam(principal, url);
+      const repository = await repositoryFor(principal, "runs", url);
       const runId = id(rawId);
       const [run, jobs] = await fromGitHub("the run", () => Promise.all([github.getRun(repository, runId), github.listJobs(repository, runId)]), "Run not found");
-      return json({ repository, run: runView(run), jobs: jobs.map(jobView) });
+      return json({ repository, run: runView(run, repository), jobs: jobs.map(jobView) });
     }
 
     if (resource === "jobs" && parts.length === 3 && action === "log" && method === "GET") {
-      authorize(principal, "runs");
-      const repository = await repositoryParam(principal, url);
+      const repository = await repositoryFor(principal, "runs", url);
       const jobId = id(rawId);
       const job = await fromGitHub("the job", () => github.getJob(repository, jobId), "Job not found");
       // GitHub keeps a job's log only once it has finished.
@@ -517,9 +630,28 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       return new Response(head + text, { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
     }
 
+    // The Releases page's list. It is the operator's shortlist, not a limit: what a token may release is its permission and repositories.
+    if (resource === "release-repositories" && parts.length === 1) {
+      operatorOnly(principal);
+      if (method === "GET") return json({ repositories: store.listReleaseRepositories() });
+      const name = method === "POST" ? ((await readJson(req)) as { repository?: unknown })?.repository : url.searchParams.get("repository");
+      const repository = typeof name === "string" ? name.trim() : "";
+      if (method === "POST") {
+        const installed = repository ? await installedRepository(repository) : null;
+        if (!installed) return json({ error: "Invalid repository", fields: { repository: "Choose a repository the GitHub App is installed on" } }, 400);
+        store.addReleaseRepository(installed, now());
+        return json({ repositories: store.listReleaseRepositories() }, 201);
+      }
+      if (method === "DELETE") {
+        // By stored name, so a repository the App was removed from can still be taken off the list.
+        if (!store.removeReleaseRepository(repository)) throw new HttpError(404, { error: "That repository is not on the list" });
+        return json({ repositories: store.listReleaseRepositories() });
+      }
+    }
+
     if (resource === "releases" && parts.length === 1 && (method === "GET" || method === "POST")) {
+      if (method === "GET") return json(await releaseView(await repositoryFor(principal, "release", url)));
       authorize(principal, "release");
-      if (method === "GET") return json(await releaseView(await repositoryParam(principal, url)));
       const body = await readJson(req);
       const name = (body as { repository?: unknown })?.repository;
       const repository = typeof name === "string" && name.trim() ? await reachableRepository(principal, name.trim()) : null;
@@ -594,12 +726,13 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
 
     if (resource === "occurrences" && parts.length === 1 && method === "GET") {
       const scheduleParam = url.searchParams.get("scheduleId");
-      const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || HISTORY_LIMIT, 1), 500);
+      const limit = limitParam(url, HISTORY_LIMIT, 500);
       authorize(principal, "read");
       const requested = scheduleParam ? [id(scheduleParam)] : undefined;
-      if (principal.kind === "operator") return json({ occurrences: historyView(requested, limit) });
+      const { scheduleId: _, ...filter } = historyFilter(url.searchParams, "scheduleId");
+      if (principal.kind === "operator") return json({ occurrences: historyView(requested, limit, filter) });
       const readable = readableSchedules(principal).map((s) => s.id);
-      return json({ occurrences: historyView(requested?.filter((i) => readable.includes(i)) ?? readable, limit) });
+      return json({ occurrences: historyView(requested?.filter((i) => readable.includes(i)) ?? readable, limit, filter) });
     }
 
     if (resource === "attempts" && parts.length === 3 && method === "POST") {
@@ -613,9 +746,11 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       }
       if (action === "resolve") {
         if (attempt.state !== "unknown") throw new HttpError(409, { error: "Only unknown attempts can be resolved" });
-        const body = (await readJson(req)) as { outcome?: unknown; runId?: unknown };
+        const body = await readJson(req);
+        // The attempt may have been resolved or linked while this request waited; then nothing is written.
+        const changed = new HttpError(409, { error: "This attempt was resolved by someone else" });
         if (body.outcome === "not_dispatched") {
-          store.resolveAttempt(attempt.id, now(), null);
+          if (!store.resolveAttempt(attempt.id, now(), null)) throw changed;
         } else if (body.outcome === "dispatched" && Number.isSafeInteger(body.runId) && (body.runId as number) > 0) {
           let run;
           try {
@@ -624,14 +759,18 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
             const status = err instanceof GitHubError && err.status === 404 ? 400 : 502;
             throw new HttpError(status, { error: `Could not read run ${body.runId}: ${(err as Error).message}` });
           }
-          if (store.linkedRunIds().has(run.id)) throw new HttpError(409, { error: `Run ${run.id} is already linked to another attempt` });
-          store.resolveAttempt(attempt.id, now(), { runId: run.id, runUrl: run.url, htmlUrl: run.htmlUrl });
+          store.locked(() => {
+            if (store.linkedRunIds().has(run.id)) throw new HttpError(409, { error: `Run ${run.id} is already linked to another attempt` });
+            if (!store.resolveAttempt(attempt.id, now(), { runId: run.id, runUrl: run.url, htmlUrl: run.htmlUrl })) throw changed;
+          });
         } else {
           throw new HttpError(400, { error: 'Send {"outcome":"not_dispatched"} or {"outcome":"dispatched","runId":<id>}' });
         }
         return occurrenceResponse(attempt.occurrenceId);
       }
     }
+
+    if (resource === "tokens") operatorOnly(principal);
 
     if (resource === "tokens" && parts.length === 1) {
       if (method === "GET") return json({ tokens: store.listTokens().map(tokenView) });
@@ -678,7 +817,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     } catch (err) {
       const code = (err as { code?: unknown }).code;
       log.warn("OIDC provider unavailable", { error: typeof code === "string" ? code : (err as Error).name });
-      const res = await page("login.html", 502, "Pocket ID is unavailable. Sign in with the operator token.");
+      const res = await page("login", 502, "Pocket ID is unavailable. Sign in with the operator token.");
       if (options.silent) res.headers.append("Set-Cookie", auth.ssoCookie(false));
       return res;
     }
@@ -700,8 +839,12 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         ready ? 200 : 503,
       );
     }
-    if (method === "GET" && STATIC[path]) {
-      return new Response(Bun.file(join(PUBLIC_DIR, path.slice(1))), { headers: { "Content-Type": STATIC[path]! } });
+    const file = path.match(VERSIONED)?.[1] ?? path;
+    const type = method === "GET" ? STATIC.get(file) : undefined;
+    if (type) {
+      // A release never changes, so its versioned files are kept; anything else is checked with the server each time.
+      const keep = file !== path && RELEASE.test(config.version);
+      return new Response(Bun.file(join(PUBLIC_DIR, file.slice(1))), { headers: { "Content-Type": type, "Cache-Control": keep ? "public, max-age=31536000, immutable" : "no-cache" } });
     }
     if (method === "POST" && path === "/login") {
       const form = await req.formData().catch(() => null);
@@ -714,7 +857,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         return new Response(null, { status: 303, headers });
       }
       log.warn("Sign-in", { method: "token", outcome: "rejected" });
-      return page("login.html", 401, "Invalid token");
+      return page("login", 401, "Invalid token");
     }
     if (method === "GET" && path === "/auth/oidc/login" && oidc) {
       return beginOidc();
@@ -722,7 +865,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     if (method === "GET" && path === CALLBACK_PATH && oidc) {
       const result = await oidc.complete(req);
       if (!result.ok) {
-        const res = await page("login.html", result.status, result.message);
+        const res = await page("login", result.status, result.message);
         res.headers.append("Set-Cookie", oidc.clearLoginCookie());
         if (result.silent) res.headers.append("Set-Cookie", auth.ssoCookie(false));
         return res;
@@ -745,11 +888,11 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       // An API token can't load a page, only the operator can.
       if (auth.authenticate(req)?.kind !== "operator") {
         if (oidc && auth.prefersSso(req)) return beginOidc({ silent: true, returnTo: url.pathname + url.search });
-        return page("login.html");
+        return page("login");
       }
       const identity = auth.identity(req) ?? { method: "token" };
       const firstView = { session: sessionView(identity), version: config.version, ...signedInPage.data(url) };
-      const res = await page(signedInPage.file, 200, undefined, firstView, header(path));
+      const res = await page(signedInPage.name, 200, undefined, firstView, header(path, firstView.session));
       // Existing OIDC sessions acquire the recovery hint without another sign-in after an upgrade.
       if (identity.method === "oidc" && !auth.prefersSso(req)) res.headers.append("Set-Cookie", auth.ssoCookie(true));
       return res;
@@ -773,16 +916,31 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return json({ error: "Not found" }, 404);
   }
 
-  /** Serve a static page; `error` must be fixed server text, never request data. `data` is embedded as inert JSON. */
-  async function page(file: string, status = 200, error?: string, data?: unknown, top?: string): Promise<Response> {
-    let html = await Bun.file(join(PUBLIC_DIR, file)).text();
-    html = html.replace("<!--app-head-->", APP_HEAD);
-    // "<" is escaped so no stored text (a schedule name) can close the script element, and the
-    // replacement is a function so "$`" in that text is not expanded into the page around it.
-    if (data) html = html.replace("<!--data-->", () => `<script id="first-view" type="application/json">${JSON.stringify(data).replace(/</g, "\\u003c")}</script>`);
-    if (top) html = html.replace("<!--header-->", top);
-    if (error) html = html.replace("<!--error-->", `<p class="error" role="alert">${error}</p>`);
-    if (oidc) html = html.replace("<!--oidc-->", OIDC_SIGN_IN);
+  /**
+   * Render a page: its fragment from `public/pages` inside the one layout. `error` must be fixed server text, never
+   * request data. `data` is embedded as inert JSON, and `top` is the sidebar of a signed-in page.
+   */
+  async function page(name: string, status = 200, error?: string, data?: unknown, top = ""): Promise<Response> {
+    const [layout, fragment, icons] = await Promise.all([template("layout.html"), template(`pages/${name}.html`), template("icons.svg")]);
+    const signedIn = Object.values(PAGES).find((p) => p.name === name);
+    // Linked under the version, so a release's script, what it imports and the stylesheet are downloaded once.
+    const versioned = `/v/${encodeURIComponent(config.version)}`;
+    const parts: Record<string, string> = {
+      title: signedIn ? (signedIn.name === "schedules" ? TITLE : `${signedIn.label} · ${TITLE}`) : `Sign in · ${TITLE}`,
+      script: signedIn ? `<script type="module" src="${versioned}/${name}.js"></script>` : "",
+      body: signedIn ? "" : ' class="login-page"',
+      // Icons are part of the page, so they are there at its first paint. The prefix keeps their names apart from element IDs.
+      sprite: icons.replace("<svg ", '<svg class="sprite" aria-hidden="true" ').replaceAll('<symbol id="', '<symbol id="i-'),
+      header: top,
+      page: fragment.replaceAll('href="/icons.svg#', 'href="#i-'),
+      // "<" is escaped so no stored text (a schedule name) can close the script element.
+      data: data ? `<script id="first-view" type="application/json">${JSON.stringify(data).replace(/</g, "\\u003c")}</script>` : "",
+      error: error ? `<p class="error" role="alert">${error}</p>` : "",
+      oidc: oidc ? OIDC_SIGN_IN : "",
+    };
+    // One pass, with a function, so text put in (a name with "$&" in it) is never read as a pattern, and nothing put in is itself filled in.
+    const fill = (html: string) => html.replace(/<!--([a-z]+)-->/g, (marker, key: string) => parts[key] ?? marker);
+    const html = fill(layout.replace("<!--page-->", () => fill(parts.page!))).replace('href="/style.css"', `href="${versioned}/style.css"`);
     return new Response(html, { status, headers: { "Content-Type": "text/html; charset=utf-8" } });
   }
 
@@ -805,13 +963,20 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     if (req.method !== "GET") publish();
     return res;
   }
-  const mcp = createMcp(respond, config.version, log);
+  const mcp = createMcp(respond, config.version, log, TOKEN_ROUTES);
 
   async function fetch(req: Request): Promise<Response> {
     const started = performance.now();
     const path = new URL(req.url).pathname;
     const res = await respond(req);
+    // Anything a signed-in browser asks for keeps its session going: a page, or the requests an open page makes.
+    // Not when this response already sets the session (signing in or out), which must stand.
+    if (!STATIC.has(path.match(VERSIONED)?.[1] ?? path) && !res.headers.getSetCookie().some((c) => c.startsWith(`${SESSION_COOKIE}=`))) {
+      const renewed = auth.renewSession(req);
+      if (renewed) res.headers.append("Set-Cookie", renewed);
+    }
     for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.headers.set(k, v);
+    res.headers.set("Content-Security-Policy", CONTENT_SECURITY_POLICY);
     if (path !== "/healthz" && path !== "/readyz") {
       log.info("request", { method: req.method, path, status: res.status, ms: Math.round(performance.now() - started) });
     }

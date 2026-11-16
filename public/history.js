@@ -1,37 +1,68 @@
 // @ts-check
-import { $, api, button, dayLabel, dispatchItem, el, refresh, start } from "./common.js";
+// Every dispatch, newest first, by day. The server narrows it by schedule, repository and outcome; the search box narrows what was read.
+import { api, refresh, start } from "./lib/api.js";
+import { dayLabel } from "./lib/format.js";
+import { $, button, el } from "./ui/elements.js";
+import { listFilters } from "./ui/filters.js";
+import { repositoryChoices } from "./ui/repositories.js";
+import { dispatchItem } from "./ui/timeline.js";
 
-const filter = /** @type {HTMLSelectElement} */ ($("history-filter"));
 const PAGE = 100;
 const MAX_LIMIT = 500; // The API's ceiling.
 let limit = PAGE;
+/** The dispatches last read, which the search box narrows without asking again. @type {any[]} */
+let occurrences = [];
 
-/** Keep the URL showing the selected schedule, so a refresh or shared link keeps it. */
-function syncUrl() {
-  const url = new URL(location.href);
-  if (filter.value) url.searchParams.set("schedule", filter.value);
-  else url.searchParams.delete("schedule");
-  if (url.href !== location.href) history.replaceState(null, "", url);
+const filters = listFilters({
+  name: "history",
+  label: "Filter history",
+  mount: $("history-filter-mount"),
+  fields: [
+    { key: "repository", label: "Repository", kind: "select", any: "All repositories" },
+    { key: "schedule", label: "Schedule", kind: "select", any: "All schedules" },
+    {
+      key: "outcome",
+      label: "Outcome",
+      kind: "select",
+      any: "Any outcome",
+      options: [
+        { value: "attention", label: "Needs attention" },
+        { value: "pending", label: "In progress" },
+        { value: "ok", label: "Went fine" },
+      ],
+    },
+    { key: "q", label: "Search", kind: "search", placeholder: "Schedule, status or error" },
+  ],
+  onChange(_, key) {
+    if (key === "q") return renderHistory();
+    limit = PAGE;
+    void refresh();
+  },
+});
+
+/** The schedule and repository choices are what the schedules are. @param {any[]} schedules */
+function renderChoices(schedules) {
+  filters.setOptions("repository", repositoryChoices([...new Set(schedules.map((s) => s.repository))]));
+  filters.setOptions("schedule", schedules.map((s) => ({ value: String(s.id), label: s.name })));
+  // A schedule deleted elsewhere is no longer something to filter by.
+  if (filters.values.schedule && !schedules.some((s) => String(s.id) === filters.values.schedule)) filters.set("schedule", "");
 }
 
-/** @param {any[]} schedules @param {string} selected falls back to All once that schedule is gone */
-function renderFilter(schedules, selected) {
-  filter.replaceChildren(new Option("All", ""), ...schedules.map((s) => new Option(s.name, String(s.id))));
-  filter.value = schedules.some((s) => String(s.id) === selected) ? selected : "";
-  syncUrl();
-}
-
-/** Dispatches as a timeline, grouped by the day they were scheduled for. @param {any[]} occurrences */
-function renderHistory(occurrences) {
+/** Dispatches as a timeline, grouped by the day they were scheduled for. */
+function renderHistory() {
+  const text = (/** @type {any} */ o) => `${o.scheduleName} ${o.repository} ${o.trigger} ${o.summary.label} ${o.latestAttempt?.dispatch.error ?? ""} ${o.latestAttempt?.workflow?.label ?? ""}`;
+  const matching = occurrences.filter((o) => filters.matches(text(o)));
   const root = $("history");
   root.replaceChildren();
-  $("history-empty").hidden = occurrences.length > 0;
+  const narrowed = Object.values(filters.values).some(Boolean);
+  $("history-empty").hidden = occurrences.length > 0 || narrowed;
+  $("history-none").hidden = matching.length > 0 || (!occurrences.length && !narrowed);
   // As many as were asked for means there may be older ones.
   $("history-more").hidden = occurrences.length < limit || limit >= MAX_LIMIT;
   /** @type {HTMLOListElement | null} */
   let list = null;
   let day = "";
-  for (const o of occurrences) {
+  for (const o of matching) {
     const label = dayLabel(o.scheduledAt);
     if (!list || label !== day) {
       day = label;
@@ -46,24 +77,21 @@ function renderHistory(occurrences) {
 
 async function load() {
   const { schedules } = await api("GET", "/api/schedules");
-  // Before asking for history, so a schedule deleted elsewhere falls back to All in this same reload.
-  renderFilter(schedules, filter.value);
-  const { occurrences } = await api("GET", `/api/occurrences?limit=${limit}${filter.value ? `&scheduleId=${filter.value}` : ""}`);
-  renderHistory(occurrences);
+  // Before asking for history, so a schedule deleted elsewhere stops filtering in this same reload.
+  renderChoices(schedules);
+  const { schedule, repository, outcome } = filters.values;
+  const query = new URLSearchParams({ limit: String(limit), ...(schedule && { scheduleId: schedule }), ...(repository && { repository }), ...(outcome && { outcome }) });
+  ({ occurrences } = await api("GET", `/api/occurrences?${query}`));
+  renderHistory();
 }
 
 const first = start(load);
-renderFilter(first.schedules, String(first.filter ?? ""));
-renderHistory(first.occurrences);
-filter.addEventListener("change", () => {
-  limit = PAGE;
-  syncUrl();
-  void refresh();
-});
-const older = button("Show older", "history", async () => {
-  limit = Math.min(limit + 200, MAX_LIMIT);
-  await refresh();
-});
-older.classList.remove("icon");
-older.append("Show older");
-$("history-more").append(older);
+occurrences = first.occurrences;
+renderChoices(first.schedules);
+renderHistory();
+$("history-more").append(
+  button("Show older dispatches", "chevrons-down", async () => {
+    limit = Math.min(limit + 200, MAX_LIMIT);
+    await refresh();
+  }),
+);

@@ -19,7 +19,7 @@ describe("authentication", () => {
       const ui = await h.call("GET", path, undefined, { authorization: "" });
       expect(ui.text).toContain('action="/login"');
       expect(ui.text).toContain('href="/favicon.png"');
-      expect(ui.text).not.toContain("/app.js");
+      expect(ui.text).not.toContain("/schedules.js");
       expect(ui.text).not.toContain('id="first-view"');
     }
     const icon = await h.app.fetch(new Request("http://scheduler.test/favicon.png"));
@@ -33,10 +33,10 @@ describe("authentication", () => {
     expect(signedIn.status).toBe(303);
     const cookie = signedIn.headers.get("set-cookie")!.split(";")[0]!;
     // Lax sends the valid session when returning through an external top-level link.
-    expect(signedIn.headers.get("set-cookie")).toContain("HttpOnly; SameSite=Lax; Max-Age=43200");
+    expect(signedIn.headers.get("set-cookie")).toContain("HttpOnly; SameSite=Lax; Max-Age=2592000");
 
     const session = { authorization: "", cookie };
-    expect((await h.call("GET", "/", undefined, session)).text).toContain("/app.js");
+    expect((await h.call("GET", "/", undefined, session)).text).toContain("/schedules.js");
     expect((await h.call("POST", "/api/schedules", VALID, { ...session, "content-type": "text/plain" })).status).toBe(415);
     expect((await h.call("POST", "/api/schedules", VALID, session)).status).toBe(201);
     h.restart(); // an image update keeps the session
@@ -46,7 +46,7 @@ describe("authentication", () => {
     expect((await h.call("GET", "/api/schedules", undefined, session)).status).toBe(401);
 
     const fresh = { authorization: "", cookie: (await form(OPERATOR_TOKEN)).headers.get("set-cookie")!.split(";")[0]! };
-    h.clock.advance(12 * 60 * MINUTE);
+    h.clock.advance(30 * 24 * 60 * MINUTE);
     expect((await h.call("GET", "/api/schedules", undefined, fresh)).status).toBe(401);
   });
 });
@@ -130,4 +130,45 @@ describe("secret handling", () => {
     log.error("failed", { error: new Error("token ghs_secretvalue123 rejected"), authorization: "Bearer abc", nested: { privateKey: "pem" }, detail: `sent gsch_${"A-z_9".repeat(8)}abc twice` });
     expect(JSON.parse(lines[0]!)).toMatchObject({ error: "token [redacted] rejected", authorization: "[redacted]", nested: { privateKey: "[redacted]" }, detail: "sent [redacted] twice" });
   });
+});
+
+test("a session lasts while it is used: each visit starts its 30 days again, and one left unused ends", async () => {
+  h = harness();
+  const DAY = 24 * 60 * 60_000;
+  const signedIn = await h.app.fetch(new Request("http://scheduler.test/login", { method: "POST", body: new URLSearchParams({ token: OPERATOR_TOKEN }) }));
+  const session = { authorization: "", cookie: signedIn.headers.get("set-cookie")!.split(";")[0]! };
+  const visit = () => h.call("GET", "/", undefined, session);
+
+  // Within a day of signing in there is nothing to renew, so the visit writes nothing and sends no cookie.
+  expect((await visit()).headers.get("set-cookie")).toBeNull();
+
+  // Twenty days on, a visit moves the expiry out and sends the cookie again at its full length.
+  h.clock.advance(20 * DAY);
+  expect((await visit()).headers.get("set-cookie")).toContain(`${session.cookie}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`);
+
+  // So twenty days after that, past the first expiry, the session still stands. A page left open loads nothing
+  // new, so the requests it makes renew the session as well.
+  h.clock.advance(20 * DAY);
+  const background = await h.call("GET", "/api/schedules", undefined, session);
+  expect([background.status, background.headers.get("set-cookie")]).toEqual([200, expect.stringContaining("Max-Age=2592000")]);
+  h.clock.advance(20 * DAY);
+  expect((await visit()).text).toContain("/schedules.js");
+
+  // Left alone for longer than the window, it is over.
+  h.clock.advance(31 * DAY);
+  expect((await visit()).text).toContain('action="/login"');
+  expect((await h.call("GET", "/api/schedules", undefined, session)).status).toBe(401);
+});
+
+test("SESSION_DAYS sets how long an unused session lasts, and a session of a day or less still renews with use", async () => {
+  h = harness({ env: { SESSION_DAYS: "1" } });
+  const HOUR = 60 * 60_000;
+  const signedIn = await h.app.fetch(new Request("http://scheduler.test/login", { method: "POST", body: new URLSearchParams({ token: OPERATOR_TOKEN }) }));
+  expect(signedIn.headers.get("set-cookie")).toContain("Max-Age=86400");
+  const session = { authorization: "", cookie: signedIn.headers.get("set-cookie")!.split(";")[0]! };
+  // Used at hour 13, it runs to hour 37, so it is still good at hour 30, past its first expiry.
+  h.clock.advance(13 * HOUR);
+  expect((await h.call("GET", "/api/schedules", undefined, session)).headers.get("set-cookie")).toContain("Max-Age=86400");
+  h.clock.advance(17 * HOUR);
+  expect((await h.call("GET", "/api/schedules", undefined, session)).status).toBe(200);
 });

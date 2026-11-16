@@ -11,8 +11,12 @@ export type Config = {
   operatorToken: string;
   cookieSecure: boolean;
   tickSeconds: number;
+  /** How long a UI session lasts without a visit. Each visit starts the count again. */
+  sessionMs: number;
   dispatchTimeoutMs: number;
   fakeGitHub: boolean;
+  /** How long the fake GitHub takes to answer, so loading states show as they do against the real one. */
+  fakeGitHubLatencyMs: number;
   /** Pocket ID (or any OIDC provider) sign-in; null when OIDC_ISSUER_URL is unset. */
   oidc: OidcConfig | null;
   github: {
@@ -128,8 +132,10 @@ export function loadConfig(env: Env = process.env): Config {
     operatorToken,
     cookieSecure: env.COOKIE_SECURE !== "false",
     tickSeconds: positive(env, "TICK_SECONDS", 15, errors),
+    sessionMs: positive(env, "SESSION_DAYS", 30, errors) * 24 * 60 * 60_000,
     dispatchTimeoutMs: positive(env, "DISPATCH_TIMEOUT_SECONDS", 15, errors) * 1000,
     fakeGitHub,
+    fakeGitHubLatencyMs: Math.max(Number(env.FAKE_GITHUB_LATENCY_MS) || 0, 0),
     oidc: loadOidc(env, errors),
     github: {
       apiUrl: (env.GITHUB_API_URL ?? "https://api.github.com").replace(/\/$/, ""),

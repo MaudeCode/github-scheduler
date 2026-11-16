@@ -52,7 +52,10 @@ export type ReleaseState = {
   /** Every tag name starting with "v". */
   tags: string[];
 };
-export type RunFilter = { workflow?: string; branch?: string; event?: string; limit: number };
+export type UnreleasedCommit = { sha: string; message: string; author: string | null; committedAt: string | null; url: string | null };
+/** How many unreleased commits are listed; the count covers them all. */
+const UNRELEASED_SHOWN = 20;
+export type RunFilter = { workflow?: string; branch?: string; event?: string; /** Only runs created at or after this instant. */ since?: number; limit: number };
 /** The most of a job log that is returned: its end, where a failure is. */
 export const LOG_LIMIT_BYTES = 512 * 1024;
 
@@ -156,11 +159,9 @@ export class GitHubClient {
     if (!limited) return null;
     const reset = res.headers.get("x-ratelimit-reset");
     const now = this.opts.now();
-    const retryAt = retryAfter
-      ? now + Number(retryAfter) * 1000
-      : reset && remaining === "0"
-        ? Number(reset) * 1000
-        : now + DEFAULT_RETRY_MS;
+    // Retry-After may also be a date, and a header can be malformed: an unreadable one falls back to the default wait.
+    const stated = retryAfter ? now + Number(retryAfter) * 1000 : reset && remaining === "0" ? Number(reset) * 1000 : NaN;
+    const retryAt = Number.isFinite(stated) ? stated : now + DEFAULT_RETRY_MS;
     this.blockedUntil = Math.max(this.blockedUntil, retryAt);
     return retryAt;
   }
@@ -273,11 +274,11 @@ export class GitHubClient {
    */
   async dispatch(req: DispatchRequest): Promise<AttemptOutcome> {
     let token: string;
-    let repository: string;
+    let path: string;
     try {
       const target = await this.resolve(req.repository);
       if (!target) return { state: "rejected", error: `GitHub App is not installed on ${req.repository}` };
-      repository = target.fullName;
+      path = `${repoPath(target)}/actions/workflows/${encodeURIComponent(req.workflow)}/dispatches`;
       token = await this.installationToken(target);
       // A refresh above may have hit a rate limit while falling back to the cached list.
       this.checkBlocked();
@@ -294,10 +295,9 @@ export class GitHubClient {
       };
     }
 
-    const [owner, repo] = repository.split("/") as [string, string];
     let res: Response;
     try {
-      res = await this.request("POST", `/repos/${encodePath(owner, repo, "actions", "workflows", req.workflow)}/dispatches`, token, {
+      res = await this.request("POST", path, token, {
         ref: req.ref,
         inputs: req.inputs,
       });
@@ -444,18 +444,8 @@ export class GitHubClient {
   }
 
   /** workflow_dispatch runs of `workflow` created at or after `since`. */
-  async listDispatchRuns(repository: string, workflow: string, since: number): Promise<WorkflowRun[]> {
-    const query = new URLSearchParams({
-      event: "workflow_dispatch",
-      created: `>=${new Date(since).toISOString()}`,
-      per_page: "100",
-    });
-    const body = await this.get<{ workflow_runs: RawRun[] }>(
-      repository,
-      `/actions/workflows/${encodeURIComponent(workflow)}/runs?${query}`,
-      "Listing workflow runs failed",
-    );
-    return body.workflow_runs.map(toRun);
+  listDispatchRuns(repository: string, workflow: string, since: number): Promise<WorkflowRun[]> {
+    return this.listRuns(repository, { workflow, event: "workflow_dispatch", since, limit: 100 });
   }
 
   async getRun(repository: string, runId: number): Promise<WorkflowRun> {
@@ -478,10 +468,17 @@ export class GitHubClient {
     };
   }
 
-  /** How many commits `head` is ahead of `base`. */
-  async aheadBy(repository: string, base: string, head: string): Promise<number> {
+  /** How many commits `head` is ahead of `base`, and the newest of them, newest first. */
+  async unreleased(repository: string, base: string, head: string): Promise<{ count: number; commits: UnreleasedCommit[] }> {
     const path = `/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}`;
-    return (await this.get<{ ahead_by: number }>(repository, path, "Comparing commits failed", CONTENTS)).ahead_by;
+    type Raw = { sha: string; html_url?: string; commit: { message: string; author?: { name?: string; date?: string } } };
+    const body = await this.get<{ ahead_by: number; commits?: Raw[] }>(repository, path, "Comparing commits failed", CONTENTS);
+    // ponytail: GitHub lists a comparison oldest first, 250 a page; past that the newest are on a later page and only the count is exact.
+    const commits = (body.ahead_by <= 250 ? (body.commits ?? []) : []).slice(-UNRELEASED_SHOWN).reverse();
+    return {
+      count: body.ahead_by,
+      commits: commits.map((c) => ({ sha: c.sha, message: c.commit.message.split("\n")[0]!, author: c.commit.author?.name ?? null, committedAt: c.commit.author?.date ?? null, url: c.html_url ?? null })),
+    };
   }
 
   /** The commit a tag points at, through an annotated tag object; null when there is no such tag. */
@@ -514,8 +511,9 @@ export class GitHubClient {
   }
 
   /** Recent runs of every workflow, or of one, newest first. Always read fresh: a run's state is what's being followed. */
-  async listRuns(repository: string, { workflow, branch, event, limit }: RunFilter): Promise<WorkflowRun[]> {
+  async listRuns(repository: string, { workflow, branch, event, since, limit }: RunFilter): Promise<WorkflowRun[]> {
     const query = new URLSearchParams({ per_page: String(limit) });
+    if (since !== undefined) query.set("created", `>=${new Date(since).toISOString()}`);
     if (branch) query.set("branch", branch);
     if (event) query.set("event", event);
     const path = workflow ? `/actions/workflows/${encodeURIComponent(workflow)}/runs` : "/actions/runs";

@@ -165,7 +165,9 @@ export class Scheduler {
           newest: new Date(due.at(-1) ?? s.cursorAt).toISOString(),
         });
       }
-      this.store.advanceCursor(id, now, nextOccurrence(cron, s.timezone, now));
+      // With nothing due, the cursor and next run stand as they are: evaluating from the older cursor finds the same
+      // occurrences, and a tick that changed nothing writes nothing, so open pages are not told to reload.
+      if (latest !== undefined || s.nextRunAt === null) this.store.advanceCursor(id, now, nextOccurrence(cron, s.timezone, now));
       return claim;
     });
   }
@@ -193,7 +195,8 @@ export class Scheduler {
   private async reconcileUnlinked(): Promise<void> {
     const now = this.now();
     for (const attempt of this.store.unlinkedAttempts(now, RECONCILE_INTERVAL_MS, RECONCILE_MAX_CHECKS, BATCH)) {
-      await this.reconcile(attempt);
+      // A rate limit says nothing about this attempt or the next: stop, and spend none of their checks.
+      if ((await this.reconcile(attempt)) === "rate_limited") return;
     }
   }
 
@@ -202,14 +205,16 @@ export class Scheduler {
    * unlinked workflow_dispatch run fits the attempt's time window; otherwise the attempt stays
    * as it is for the operator. Never dispatches.
    */
-  async reconcile(attempt: AttemptRow): Promise<boolean> {
+  async reconcile(attempt: AttemptRow): Promise<boolean | "rate_limited"> {
     const now = this.now();
     let runs;
     try {
       runs = await this.github.listDispatchRuns(attempt.request.repository, attempt.request.workflow, attempt.createdAt - RECONCILE_SKEW_MS);
     } catch (err) {
-      this.store.recordReconcile(attempt.id, now);
       this.log.warn("Reconciliation lookup failed", { attemptId: attempt.id, error: err });
+      // Only a lookup GitHub answered counts against the attempt's limited checks.
+      if (err instanceof GitHubError && err.retryAt !== undefined) return "rate_limited";
+      this.store.recordReconcile(attempt.id, now);
       return false;
     }
     const linked = this.store.linkedRunIds();

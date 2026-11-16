@@ -53,6 +53,29 @@ async function signIn(user: FakeUser, opts: { fault?: TokenFault; tamper?: (url:
 }
 
 describe("OIDC sign-in", () => {
+  test("the sidebar shows who is signed in: the provider's picture when the provider serves it, initials otherwise, a figure for the operator token", async () => {
+    await setup();
+    const sidebar = async (user: FakeUser) => {
+      const { callback } = await signIn(user);
+      const page = await browser("/", { cookie: `gs_session=${cookieValue(setCookie(callback, "gs_session"))}` });
+      return { csp: page.headers.get("content-security-policy"), block: (await page.text()).match(/<div class="session".*?<\/form>/s)![0] };
+    };
+    const own = `${idp.issuer}/api/users/ada/profile-picture.png`;
+    const withPicture = await sidebar({ ...ADA, email: "ada@example.com", picture: own });
+    expect(withPicture.block).toContain(`<img src="${own}" alt="" data-initials="AL" />`);
+    expect(withPicture.block).toContain("<b>Ada Lovelace</b><span>ada@example.com</span>");
+    // Pages may load an image from the provider, and from nowhere else.
+    expect(withPicture.csp).toContain(`img-src 'self' ${new URL(idp.issuer).origin};`);
+
+    const elsewhere = await sidebar({ sub: ADA.sub, name: ADA.name, groups: ADA.groups, picture: "https://tracker.example/pixel.png" });
+    expect(elsewhere.block).not.toContain("<img");
+    expect(elsewhere.block).toContain('<span class="avatar">AL</span>');
+    expect(elsewhere.block).toContain("<span>Single sign-on</span>");
+
+    const operator = await (await browser("/", { cookie: `gs_session=${cookieValue(setCookie(await browser("/login", { method: "POST", body: new URLSearchParams({ token: OPERATOR_TOKEN }) }), "gs_session"))}` })).text();
+    expect(operator).toContain('<span class="avatar"><svg aria-hidden="true"><use href="#i-user"></use></svg></span><span class="who"><b>Operator</b><span>Token sign-in</span></span>');
+  });
+
   test("a member of an allowed group signs in through the provider and gets the same session as the token path", async () => {
     await setup();
     const loginPage = await (await browser("/")).text();
@@ -74,14 +97,27 @@ describe("OIDC sign-in", () => {
     expect(setCookie(callback, "gs_oidc")).toContain("Max-Age=0");
 
     const cookie = `gs_session=${cookieValue(session)}`;
-    expect(await (await browser("/", { cookie })).text()).toContain("/app.js");
+    expect(await (await browser("/", { cookie })).text()).toContain("/schedules.js");
     const meta = await (await browser("/api/meta", { cookie })).json();
-    expect(meta.session).toEqual({ method: "oidc", label: "Signed in as Ada Lovelace" });
+    expect(meta.session).toMatchObject({ method: "oidc", label: "Signed in as Ada Lovelace" });
 
     const tokenSignIn = await browser("/login", { method: "POST", body: new URLSearchParams({ token: OPERATOR_TOKEN }) });
     expect(tokenSignIn.status).toBe(303);
     const tokenCookie = `gs_session=${cookieValue(setCookie(tokenSignIn, "gs_session"))}`;
     expect((await (await browser("/api/meta", { cookie: tokenCookie })).json()).session.method).toBe("token");
+  });
+
+  test("a single sign-on session is not kept going by use: after twelve hours the provider is asked again, so a removal from the group takes effect", async () => {
+    await setup();
+    const { callback } = await signIn(ADA);
+    const cookie = `gs_session=${cookieValue(setCookie(callback, "gs_session"))}; gs_sso=1`;
+    h.clock.advance(11 * 60 * MINUTE);
+    const active = await browser("/", { cookie });
+    expect([active.status, setCookie(active, "gs_session")]).toEqual([200, undefined]);
+    h.clock.advance(2 * 60 * MINUTE);
+    const lapsed = await browser("/", { cookie });
+    expect(lapsed.status).toBe(302);
+    expect(new URL(lapsed.headers.get("location")!).searchParams.get("prompt")).toBe("none");
   });
 
   test.each(["expired", "missing", "legacy"])("an %s local session is restored through the still-valid provider session", async (local) => {
@@ -90,7 +126,7 @@ describe("OIDC sign-in", () => {
     const oldSession = `gs_session=${cookieValue(setCookie(callback, "gs_session"))}`;
     const upgraded = local === "legacy" ? await browser("/", { cookie: oldSession }) : callback;
     const hint = `gs_sso=${cookieValue(setCookie(upgraded, "gs_sso"))}`;
-    h.clock.advance(12 * 60 * MINUTE);
+    h.clock.advance(30 * 24 * 60 * MINUTE);
     h.restart();
     const cookie = local === "missing" ? hint : `${hint}; ${oldSession}`;
     const returning = await browser("/history?schedule=7&limit=25", { cookie });
@@ -146,7 +182,7 @@ describe("OIDC sign-in", () => {
     expect(setCookie(res, "gs_sso")).toContain("Max-Age=0");
     expect(setCookie(res, "gs_oidc")).toContain("Max-Age=0");
     const cookie = `gs_session=${cookieValue(setCookie(res, "gs_session"))}`;
-    h.clock.advance(12 * 60 * MINUTE);
+    h.clock.advance(30 * 24 * 60 * MINUTE);
     expect(await (await browser("/", { cookie })).text()).toContain('action="/login"');
   });
 

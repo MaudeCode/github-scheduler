@@ -1,102 +1,242 @@
 // @ts-check
-// Cut a release (tag the default branch head) and follow the runs the latest tag started. GitHub holds the state; /api reads it.
-import { $, api, el, factList, following, loadRepositoryChoice, notify, refresh, relativeEl, rememberRepository, runItem, start } from "./common.js";
+// The repositories the operator added, each with its latest release and what is unreleased. The chosen one shows
+// its unreleased commits, cuts a release (a tag on the default branch head) and follows the runs that tag started.
+import { listFilters } from "./ui/filters.js";
+import { splitPage } from "./ui/split.js";
+import { block, detailHead, hero } from "./ui/detail.js";
+import { api, following, keepAnswer, paintKept, recallAnswer, refresh, start } from "./lib/api.js";
+import { plural, repositoryName, repositoryOwner, sameName } from "./lib/format.js";
+import { formDialog } from "./ui/dialog.js";
+import { $, bone, button, el, externalLink, githubLink, relativeEl, show, showCount } from "./ui/elements.js";
+import { pickItem, runItem, skeletonList } from "./ui/list.js";
+import { notify } from "./ui/notify.js";
+import { repositoryPicker } from "./ui/repositories.js";
 
-const repositorySelect = /** @type {HTMLSelectElement} */ ($("release-repository"));
 const form = /** @type {HTMLFormElement} */ ($("cut-form"));
 const customTag = /** @type {HTMLInputElement} */ ($("f-tag"));
-/** The last repository chosen here, so the page reopens on it. */
-const REMEMBERED = "releases.repository";
+const cutButton = /** @type {HTMLButtonElement} */ ($("cut-button"));
+/** Each repository's last answer, so the next visit paints at once. */
+const KEPT = "releases.views";
 /** After a cut, how long to keep reading until GitHub has started the tag's runs. */
 const AWAIT_RUNS_MS = 2 * 60_000;
+/** Rows other than the chosen one are read again at most this often. */
+const ROW_FRESH_MS = 60_000;
 
-let repository = "";
-/** What the page shows: GET /api/releases. @type {any} */
-let release = null;
-/** Until when a new tag's runs are awaited. */
+/** The repositories on the page. @type {string[]} */
+let repositories = [];
+/** GET /api/releases per repository; ones kept from the last visit until this visit has read them. @type {Record<string, any>} */
+let views = recallAnswer(KEPT) ?? {};
+/** When this visit read each repository, or why it couldn't. @type {Map<string, { at: number, error?: string }>} */
+const read = new Map();
+/** Until when a new tag's runs are awaited, and the tag being cut right now. */
 let awaitRunsUntil = 0;
+let cutting = "";
+
+/** What the Status filter's choices mean for a repository's release state. @type {Record<string, (v: any) => boolean>} */
+const STATUSES = {
+  unreleased: (v) => Boolean(v?.latest && v.unreleased),
+  failing: (v) => v?.runs[0]?.badge.tone === "error",
+  none: (v) => Boolean(v && !v.latest),
+};
+
+const filters = listFilters({
+  name: "release",
+  label: "Filter repositories",
+  mount: $("release-filter-mount"),
+  fields: [
+    {
+      key: "status",
+      label: "Status",
+      kind: "select",
+      any: "Any status",
+      options: [
+        { value: "unreleased", label: "Has unreleased commits" },
+        { value: "failing", label: "Last release failed" },
+        { value: "none", label: "No release yet" },
+      ],
+    },
+    { key: "q", label: "Search", kind: "search", placeholder: "Repository or organization" },
+  ],
+  sync: () => split.syncUrl(),
+  onChange: () => {
+    settle();
+    split.render();
+  },
+});
+
+/** Keep the choice among what is shown. A status can only be judged once a repository has been read, so until then a choice is kept. */
+const settle = () => split.settle(shown(), !filters.values.status || repositories.every((r) => views[r]));
+
+/** The listed repositories with the chosen status whose name contains the search text. */
+const shown = () => repositories.filter((r) => (!filters.values.status || STATUSES[filters.values.status]?.(views[r])) && filters.matches(r));
+
+const split = splitPage({
+  param: "repository",
+  params: () => filters.params(),
+  back: "Back to releases",
+  render,
+  changed() {
+    awaitRunsUntil = 0;
+    form.reset();
+    $("e-tag").textContent = "";
+    void refresh();
+  },
+});
+
+const view = () => (split.selected ? views[split.selected] : null);
+/** Only what this visit has read is cut from: a kept answer may name an old head. */
+const fresh = () => Boolean(split.selected && read.has(split.selected) && !read.get(split.selected)?.error && view());
 
 /** The tag the form would cut. */
 function chosenTag() {
   const bump = new FormData(form).get("bump");
-  return bump === "custom" ? customTag.value.trim() : (release?.next[String(bump)] ?? "");
+  return bump === "custom" ? customTag.value.trim() : (view()?.next[String(bump)] ?? "");
 }
 
 function syncForm() {
-  $("custom-field").hidden = new FormData(form).get("bump") !== "custom";
+  const v = view();
+  for (const code of form.querySelectorAll("code[data-tag]")) code.textContent = v?.next[/** @type {HTMLElement} */ (code).dataset.tag ?? ""] ?? "";
   const tag = chosenTag();
-  /** @type {HTMLElement} */ ($("cut-button").querySelector("span")).textContent = tag ? `Cut ${tag}` : "Cut release";
+  /** @type {HTMLElement} */ (cutButton.querySelector("span")).textContent = cutting ? `Cutting ${cutting}…` : tag ? `Cut ${tag}` : "Cut release";
+  cutButton.disabled = Boolean(cutting) || !fresh() || !tag;
+  $("h-cut").textContent = !v ? "" : `Tags ${v.defaultBranch} at ${v.head.sha.slice(0, 7)} and starts the release workflow`;
 }
 
-/** @param {string} href @param {string} text */
-function link(href, text) {
-  const a = el("a", text);
-  a.href = href;
-  a.target = "_blank";
-  a.rel = "noopener noreferrer";
-  return a;
+function renderList() {
+  $("releases-empty").hidden = repositories.length > 0;
+  showCount("releases-count", repositories.length);
+  const listed = shown();
+  $("releases-none").hidden = !repositories.length || listed.length > 0;
+  show($("release-list"), [listed, split.selected, listed.map((r) => [views[r], read.get(r)?.error])], () =>
+    listed.map((r) => {
+      const v = views[r];
+      const error = read.get(r)?.error;
+      const { li, a } = pickItem({
+        status: v?.runs[0]?.badge ?? { label: error ?? "", tone: error && !v ? "error" : "neutral" },
+        name: repositoryName(r),
+        sub: repositoryOwner(r),
+        lead: v ? (v.latest?.tag ?? "No release") : error ? "Unavailable" : bone("w2"),
+        trail: v?.latest ? (v.unreleased ? `${v.unreleased} unreleased` : "Up to date") : "",
+        off: Boolean(v && !v.latest),
+      });
+      split.link(a, r);
+      return li;
+    }),
+  );
+}
+
+function renderDetail() {
+  const repository = split.selected;
+  $("detail").className = repository ? "detail-pane" : "detail-pane idle";
+  $("release").hidden = !repository;
+  $("detail-idle").hidden = Boolean(repository);
+  $("detail-idle").textContent = repositories.length ? "Choose a repository" : "";
+  document.title = repository ? `${repositoryName(repository)} · Releases · GitHub Scheduler` : "Releases · GitHub Scheduler";
+  if (!repository) return;
+  const v = view();
+  const error = read.get(repository)?.error;
+
+  show($("d-back"), [repository], () => [split.backButton()]);
+  show($("d-head"), [repository, v?.htmlUrl, v?.defaultBranch], () => {
+    const remove = button(
+      "Remove from Releases",
+      "trash-2",
+      async () => {
+        if (!confirm(`Remove ${repository} from Releases? Its tags and releases on GitHub stay.`)) return;
+        ({ repositories } = await api("DELETE", `/api/release-repositories?${new URLSearchParams({ repository })}`));
+        split.choose(null);
+      },
+      "danger",
+    );
+    return [...detailHead(repositoryName(repository), `${repositoryOwner(repository)}${v ? ` · ${v.defaultBranch}` : ""}`, ...(v ? [githubLink(v.htmlUrl)] : []), remove).children];
+  });
+
+  show($("d-hero"), [repository, v?.latest, v?.unreleased, v?.defaultBranch, error], () => {
+    if (!v && error) return [el("p", error, "error")];
+    if (!v) return hero("Latest release", bone("w1"), "");
+    const sub = !v.latest ? `Nothing has been released from ${v.defaultBranch}.` : v.unreleased ? `${plural(v.unreleased, "commit")} on ${v.defaultBranch} since` : `${v.defaultBranch} is released`;
+    return [...hero("Latest release", v.latest ? externalLink(v.latest.url, v.latest.tag) : "None yet", sub, { off: !v.latest }), ...(error ? [el("p", error, "error small")] : [])];
+  });
+
+  show($("d-commits"), [repository, v?.commits, v?.unreleased, v?.compareUrl, v?.latest, v?.head], () => {
+    if (!v) return [...block("Unreleased").children, skeletonList("rows", 3)];
+    const rows = el("ol", undefined, "rows");
+    // With no release yet there is nothing to compare with, so the head stands for what a first release would hold.
+    const commits = v.latest ? v.commits : [{ ...v.head, author: null }];
+    rows.append(
+      ...commits.map((/** @type {any} */ c) => {
+        const li = el("li");
+        const aside = el("span");
+        aside.append(c.url ? externalLink(c.url, c.sha.slice(0, 7)) : el("code", c.sha.slice(0, 7)), ...(c.committedAt ? [" · ", relativeEl(c.committedAt)] : []));
+        li.append(el("span", c.message, "label"), aside);
+        return li;
+      }),
+    );
+    const more = v.unreleased - v.commits.length;
+    const aside = v.latest && v.unreleased ? externalLink(v.compareUrl, "Compare on GitHub") : undefined;
+    const title = v.latest ? (v.unreleased ? `Unreleased · ${v.unreleased}` : "Unreleased") : `Head of ${v.defaultBranch}`;
+    return [
+      ...block(title, aside).children,
+      ...(commits.length ? [rows] : [el("p", `Nothing since ${v.latest.tag}`, "muted small")]),
+      ...(v.latest && more > 0 && commits.length ? [el("p", `and ${plural(more, "older commit")}`, "muted small")] : []),
+    ];
+  });
+
+  syncForm();
+
+  show($("d-runs"), [repository, v?.runs, v?.latest, Date.now() < awaitRunsUntil], () => {
+    if (!v) return [...block("Runs").children, skeletonList("pick-list flush", 1)];
+    if (!v.latest) return [];
+    const all = el("a", "All runs");
+    all.href = `/runs?${new URLSearchParams({ repository })}`;
+    const list = el("ul", undefined, "pick-list flush");
+    list.append(...v.runs.map((/** @type {any} */ run) => runItem(run).li));
+    const none = !v.latest ? "" : Date.now() < awaitRunsUntil ? `Waiting for GitHub to start ${v.latest.tag}'s runs…` : `${v.latest.tag} started no runs`;
+    return [...block(v.latest ? `Runs for ${v.latest.tag}` : "Runs", all).children, ...(v.runs.length ? [list] : [el("p", none, "muted small")])];
+  });
 }
 
 function render() {
-  $("cut").hidden = $("release-runs").hidden = !release;
-  if (!release) return $("release-facts").replaceChildren();
-  const { facts, fact } = factList();
-  const r = release;
-  fact("Latest release", [r.latest ? link(r.latest.url, r.latest.tag) : el("span", "None yet", "muted")]);
-  const committed = el("span", undefined, "sub");
-  if (r.head.committedAt) committed.append(relativeEl(r.head.committedAt));
-  fact(`Head of ${r.defaultBranch}`, [r.head.url ? link(r.head.url, r.head.sha.slice(0, 7)) : el("code", r.head.sha.slice(0, 7)), " ", r.head.message, committed]);
-  if (r.latest) fact("Unreleased", [r.compareUrl ? link(r.compareUrl, `${r.unreleased} commit${r.unreleased === 1 ? "" : "s"}`) : String(r.unreleased)]);
-  $("release-facts").replaceChildren(facts);
-
-  for (const code of form.querySelectorAll("code[data-tag]")) code.textContent = r.next[/** @type {HTMLElement} */ (code).dataset.tag ?? ""];
-  $("h-cut").textContent = r.latest && r.unreleased === 0 ? `No commits since ${r.latest.tag}.` : "";
-  syncForm();
-
-  $("runs-heading").textContent = r.latest ? `Runs for ${r.latest.tag}` : "Runs";
-  /** @type {HTMLAnchorElement} */ ($("all-runs")).href = `/runs?${new URLSearchParams({ repository })}`;
-  $("release-run-list").replaceChildren(...r.runs.map((/** @type {any} */ run) => runItem(run, repository)));
-  const empty = $("release-runs-empty");
-  empty.hidden = r.runs.length > 0;
-  empty.textContent = !r.latest ? "No release yet" : Date.now() < awaitRunsUntil ? `Waiting for GitHub to start ${r.latest.tag}'s runs…` : `${r.latest.tag} started no runs`;
+  renderList();
+  renderDetail();
 }
 
-/** Read the release state. True while its runs can still change, or a new tag's runs are awaited. */
-async function read() {
-  if (!repository) return false;
-  const wanted = repository;
-  const next = await api("GET", `/api/releases?${new URLSearchParams({ repository })}`);
-  if (wanted !== repository) return false; // Changed while loading; that change reloads.
-  release = next;
+/** Read one repository's release state and show it. @param {string} repository */
+async function load(repository) {
+  try {
+    views[repository] = await api("GET", `/api/releases?${new URLSearchParams({ repository })}`);
+    read.set(repository, { at: Date.now() });
+  } catch (err) {
+    read.set(repository, { at: Date.now(), error: /** @type {Error} */ (err).message });
+  }
+  // Only listed repositories are kept, so a removed one doesn't linger.
+  keepAnswer(KEPT, Object.fromEntries(repositories.filter((r) => views[r]).map((r) => [r, views[r]])));
   render();
-  return release.runs.some((/** @type {any} */ r) => r.active) || (Date.now() < awaitRunsUntil && !release.runs.length);
 }
 
-/** @param {string} value */
-function setRepository(value) {
-  repository = value;
-  repositorySelect.value = value;
-  release = null;
-  awaitRunsUntil = 0;
-  render();
-  const url = new URL(location.href);
-  url.search = new URLSearchParams({ repository }).toString();
-  if (url.href !== location.href) history.replaceState(null, "", url);
-  rememberRepository(REMEMBERED, value);
+/** Read the chosen repository, and any row not read lately. True while the chosen one's runs can still change, or a new tag's runs are awaited. */
+async function readAll() {
+  ({ repositories } = await api("GET", "/api/release-repositories"));
+  settle();
+  split.render();
+  const due = repositories.filter((r) => r === split.selected || Date.now() - (read.get(r)?.at ?? 0) > ROW_FRESH_MS);
+  await Promise.all(due.map(load));
+  const v = view();
+  return Boolean(v && (v.runs.some((/** @type {any} */ r) => r.active) || (Date.now() < awaitRunsUntil && !v.runs.length)));
 }
 
 async function cut() {
   $("e-tag").textContent = "";
   const tag = chosenTag();
-  const r = release;
-  if (!r || !tag) return;
-  const where = `${r.defaultBranch} at ${r.head.sha.slice(0, 7)} (“${r.head.message}”)`;
-  if (!confirm(`Tag ${where} as ${tag} in ${repository}? This starts the repository's release workflow.`)) return;
-  const button = /** @type {HTMLButtonElement} */ ($("cut-button"));
-  button.disabled = true;
+  const v = view();
+  const repository = split.selected;
+  if (!v || !tag || !repository) return;
+  if (!confirm(`Tag ${v.defaultBranch} at ${v.head.sha.slice(0, 7)} (“${v.head.message}”) as ${tag} in ${repository}? This starts the repository's release workflow.`)) return;
+  cutting = tag;
+  syncForm();
   try {
-    const { release: cutRelease } = await api("POST", "/api/releases", { repository, tag, sha: r.head.sha });
-    notify(`Tagged ${cutRelease.tag}. Its runs show below once GitHub starts them.`);
+    const { release } = await api("POST", "/api/releases", { repository, tag, sha: v.head.sha });
+    notify(`Tagged ${release.tag} in ${repository}`);
     awaitRunsUntil = Date.now() + AWAIT_RUNS_MS;
     form.reset();
   } catch (err) {
@@ -104,25 +244,64 @@ async function cut() {
     if (fields?.tag || fields?.sha) $("e-tag").textContent = fields.tag ?? fields.sha;
     else notify(/** @type {Error} */ (err).message, true);
   } finally {
-    button.disabled = false;
+    cutting = "";
     await refresh();
   }
 }
 
-async function loadRepositories() {
-  setRepository(await loadRepositoryChoice(repositorySelect, REMEMBERED));
-  await refresh();
+const adder = formDialog("adder", ["repository"], async (dialogForm) => {
+  const chosen = new FormData(dialogForm).getAll("repositories").map(String);
+  for (const repository of chosen) ({ repositories } = await api("POST", "/api/release-repositories", { repository }));
+  adder.close();
+  if (chosen.length) notify(chosen.length === 1 ? `Added ${chosen[0]}` : `Added ${plural(chosen.length, "repository", "repositories")}`);
+  if (chosen[0]) split.choose(repositories.find((r) => sameName(r, chosen[0] ?? "")) ?? null, true);
+});
+
+/** Offer every installed repository not on the page yet. */
+function openAdder() {
+  const list = $("adder-list");
+  const submit = /** @type {HTMLButtonElement} */ ($("adder-submit"));
+  const fill = (/** @type {string[]} */ installed) => repositoryPicker(list, installed.filter((i) => !repositories.some((r) => sameName(r, i))), []);
+  const syncSubmit = () => {
+    const n = list.querySelectorAll("input[name=repositories]:checked").length;
+    submit.textContent = n ? `Add ${n}` : "Add";
+    submit.disabled = !n;
+  };
+  list.onchange = syncSubmit;
+  const kept = recallAnswer("repositories");
+  adder.open(() => {
+    if (Array.isArray(kept)) fill(kept);
+    else list.replaceChildren(bone("w3"));
+    syncSubmit();
+  });
+  // The kept list shows at once; what GitHub says now replaces it unless something is already ticked.
+  void api("GET", "/api/meta").then((meta) => {
+    if (meta.repositoriesError) return ($("e-repository").textContent = meta.repositoriesError), undefined;
+    keepAnswer("repositories", meta.repositories);
+    if (!list.querySelector("input[name=repositories]:checked")) fill(meta.repositories);
+    syncSubmit();
+  });
 }
 
-start(following(read));
+const first = start(following(readAll));
+repositories = first.repositories;
+// What the server last told anyone is newer than what this browser kept.
+views = { ...views, ...first.known };
+settle();
+paintKept(split.render, () => {
+  views = {};
+  keepAnswer(KEPT, {});
+});
+// Not left to the event stream's first connection, which a proxy can hold up.
+void refresh();
 form.addEventListener("change", syncForm);
 customTag.addEventListener("input", syncForm);
+customTag.addEventListener("focus", () => {
+  /** @type {HTMLInputElement} */ (form.querySelector('input[value="custom"]')).checked = true;
+  syncForm();
+});
 form.addEventListener("submit", (e) => {
   e.preventDefault();
   void cut();
 });
-repositorySelect.addEventListener("change", () => {
-  setRepository(repositorySelect.value);
-  void refresh();
-});
-void loadRepositories().catch((err) => notify(err.message, true));
+for (const b of document.querySelectorAll("#add-repository, [data-add-repository]")) b.addEventListener("click", openAdder);

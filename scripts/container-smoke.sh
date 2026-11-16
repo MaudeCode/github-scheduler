@@ -24,8 +24,8 @@ echo "$ready"
 [[ "$(jq -r .version <<<"$ready")" == "$version" ]] || { echo "Expected version $version" >&2; exit 1; }
 api=(curl -fsS -H "Authorization: Bearer $token" -H "Content-Type: application/json")
 "${api[@]}" -d '{"name":"Smoke","repository":"example-org/api","workflow":"nightly.yml","ref":"main","cron":"0 3 * * *","timezone":"UTC"}' \
-  http://127.0.0.1:18080/api/schedules >/dev/null
-state="$("${api[@]}" -X POST http://127.0.0.1:18080/api/schedules/1/trigger | jq -r .occurrence.latestAttempt.dispatch.state)"
+  http://127.0.0.1:18080/api/schedules | jq -r .schedule.id > "$data/schedule-id"
+state="$("${api[@]}" -X POST "http://127.0.0.1:18080/api/schedules/$(cat "$data/schedule-id")/trigger" | jq -r .occurrence.latestAttempt.dispatch.state)"
 [[ "$state" == accepted ]] || { echo "Manual dispatch was $state" >&2; exit 1; }
 # The tool inventory is owned by test/mcp.test.ts; here the image only has to serve it.
 tools="$("${api[@]}" -H "Accept: application/json, text/event-stream" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \

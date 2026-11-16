@@ -55,6 +55,8 @@ export type OccurrenceRow = {
   id: number;
   scheduleId: number;
   scheduleName: string;
+  /** The schedule's repository now; an attempt's own request says where it was dispatched. */
+  repository: string;
   kind: OccurrenceKind;
   scheduledAt: number;
   status: OccurrenceStatus;
@@ -184,6 +186,8 @@ const MIGRATIONS: (string | ((db: Database) => void))[] = [
   renameRepeatedTokenNames,
   // One name per creating token, so a retried create can find its schedule. The operator's names may repeat.
   `CREATE UNIQUE INDEX schedules_token_name ON schedules (created_by_token_id, name) WHERE created_by_token_id IS NOT NULL;`,
+  // The repositories the operator put on the Releases page. Names differing only in case are one repository.
+  `CREATE TABLE release_repositories (repository TEXT PRIMARY KEY COLLATE NOCASE, added_at INTEGER NOT NULL);`,
 ];
 
 const SCHEDULE_SELECT = `SELECT s.id, s.name, s.repository, s.workflow, s.ref, s.inputs, s.cron, s.timezone, s.enabled,
@@ -191,7 +195,7 @@ const SCHEDULE_SELECT = `SELECT s.id, s.name, s.repository, s.workflow, s.ref, s
   s.created_by_token_id AS createdByTokenId, t.name AS creatorName, t.revoked_at AS creatorRevokedAt
   FROM schedules s LEFT JOIN api_tokens t ON t.id = s.created_by_token_id`;
 const TOKEN_COLUMNS = `id, name, permissions, repositories, limits, created_at AS createdAt, last_used_at AS lastUsedAt`;
-const OCCURRENCE_COLUMNS = `o.id, o.schedule_id AS scheduleId, s.name AS scheduleName, o.kind, o.scheduled_at AS scheduledAt,
+const OCCURRENCE_COLUMNS = `o.id, o.schedule_id AS scheduleId, s.name AS scheduleName, s.repository, o.kind, o.scheduled_at AS scheduledAt,
   o.status, o.retry_at AS retryAt, o.created_at AS createdAt`;
 const ATTEMPT_COLUMNS = `a.id, a.occurrence_id AS occurrenceId, a.state, a.request, a.created_at AS createdAt,
   a.finished_at AS finishedAt, a.http_status AS httpStatus, a.error, a.run_id AS runId, a.run_url AS runUrl,
@@ -267,6 +271,11 @@ export class Store {
     return row?.identity ?? null;
   }
 
+  /** Move a live session's expiry out to `expiresAt`, unless it already runs past `unless`. True when it moved. */
+  renewSession(idHash: string, now: number, expiresAt: number, unless: number): boolean {
+    return this.db.query("UPDATE sessions SET expires_at = ? WHERE id_hash = ? AND expires_at > ? AND expires_at <= ?").run(expiresAt, idHash, now, unless).changes === 1;
+  }
+
   deleteSession(idHash: string): void {
     this.db.query("DELETE FROM sessions WHERE id_hash = ?").run(idHash);
   }
@@ -302,6 +311,20 @@ export class Store {
 
   setTokenHash(id: number, hash: string): void {
     this.db.query("UPDATE api_tokens SET token_hash = ? WHERE id = ? AND revoked_at IS NULL").run(hash, id);
+  }
+
+  /** The repositories on the Releases page, by name. */
+  listReleaseRepositories(): string[] {
+    return (this.db.query("SELECT repository FROM release_repositories ORDER BY repository COLLATE NOCASE").all() as { repository: string }[]).map((r) => r.repository);
+  }
+
+  /** Adding one already there keeps it, with the spelling given now. */
+  addReleaseRepository(repository: string, now: number): void {
+    this.db.query("INSERT INTO release_repositories (repository, added_at) VALUES (?, ?) ON CONFLICT (repository) DO UPDATE SET repository = excluded.repository").run(repository, now);
+  }
+
+  removeReleaseRepository(repository: string): boolean {
+    return this.db.query("DELETE FROM release_repositories WHERE repository = ?").run(repository).changes === 1;
   }
 
   revokeToken(id: number, now: number): boolean {
@@ -519,6 +542,16 @@ export class Store {
       )
       .all(maxChecks, now - minIntervalMs, limit)
       .map((r) => attempt(r as Raw));
+  }
+
+  /** How many attempts wait for someone to say whether GitHub created a run. */
+  countAttemptsNeedingReview(): number {
+    return (this.db.query("SELECT COUNT(*) AS n FROM attempts WHERE state = 'unknown'").get() as { n: number }).n;
+  }
+
+  /** Every attempt linked to a GitHub run. */
+  attemptsWithRuns(): AttemptRow[] {
+    return this.db.query(`SELECT ${ATTEMPT_COLUMNS} FROM attempts a WHERE a.run_id IS NOT NULL ORDER BY a.id`).all().map((r) => attempt(r as Raw));
   }
 
   linkedRunIds(): Set<number> {

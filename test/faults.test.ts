@@ -36,6 +36,22 @@ describe("ambiguous dispatch outcomes", () => {
     }
   });
 
+  test("a rate limit spends none of an attempt's limited reconciliation checks", async () => {
+    h = harness();
+    const dispatchedAt = h.clock.t;
+    await dispatchOnce({ kind: "hang" });
+    h.clock.advance(61 * MINUTE); // the cached installation token has expired, so each lookup asks for one
+    for (let i = 0; i < 12; i++) {
+      h.fake.faults.token.push({ kind: "status", status: 429, headers: { "retry-after": "60" }, body: { message: "API rate limit exceeded" } });
+      await h.tick();
+      h.clock.advance(2 * MINUTE);
+    }
+    h.fake.faults.token.length = 0;
+    h.fake.runs.push({ id: 5150, repository: "example-org/api", workflow: "nightly.yml", ref: "main", inputs: {}, status: "queued", conclusion: null, createdAt: dispatchedAt });
+    await h.tick();
+    expect((await h.history())[0].latestAttempt.run).toMatchObject({ id: 5150 });
+  });
+
   test("a sole run on another ref is not linked", async () => {
     h = harness();
     await dispatchOnce({ kind: "hang" });

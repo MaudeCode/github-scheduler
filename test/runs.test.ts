@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { seedDemo } from "../src/demo";
 import { MINUTE, REPOS, harness, type Harness } from "./harness";
 
 let h: Harness;
@@ -20,8 +21,8 @@ test("runs of every workflow and event are listed newest first, and filter by wo
   const all = await runs();
   expect(all.status).toBe(200);
   expect(all.body.runs.map((r: { id: number }) => r.id)).toEqual([h.fake.runs.at(-1)!.id, release.id, ci.id]);
-  expect(all.body.runs[1]).toMatchObject({ workflow: "Release", event: "push", branch: "v1.2.0", active: true, badge: { label: "in progress", tone: "pending" } });
-  expect(all.body.runs[2]).toMatchObject({ active: false, badge: { label: "Completed: failure", tone: "error" } });
+  expect(all.body.runs[1]).toMatchObject({ workflow: "Release", event: "push", branch: "v1.2.0", active: true, badge: { label: "In progress", tone: "pending" } });
+  expect(all.body.runs[2]).toMatchObject({ active: false, badge: { label: "Failure", tone: "error" } });
 
   const ids = async (query: string) => (await runs(query)).body.runs.map((r: { id: number }) => r.id);
   expect(await ids("&branch=v1.2.0&event=push")).toEqual([release.id]);
@@ -40,9 +41,9 @@ test("a run shows its jobs and steps, and a finished job's log is read through G
   const [job] = live.body.jobs;
   expect(job).toMatchObject({ id: jobId, name: "build", badge: { tone: "pending" } });
   expect(job.steps.map((s: { name: string; badge: { label: string } }) => [s.name, s.badge.label])).toEqual([
-    ["Set up job", "Completed: success"],
-    ["Run", "in progress"],
-    ["Complete job", "queued"],
+    ["Set up job", "Success"],
+    ["Run", "In progress"],
+    ["Complete job", "Queued"],
   ]);
   // GitHub has no log for a job still running.
   const early = await h.call("GET", `/api/jobs/${jobId}/log?repository=${REPOS[0]}`);
@@ -51,7 +52,7 @@ test("a run shows its jobs and steps, and a finished job's log is read through G
   h.fake.completeRun(run.id, "failure");
   h.fake.jobLogs.set(jobId, "step output\nboom\n");
   const done = await h.call("GET", `/api/runs/${run.id}?repository=${REPOS[0]}`);
-  expect(done.body.jobs[0].steps[1].badge).toEqual({ label: "Completed: failure", tone: "error" });
+  expect(done.body.jobs[0].steps[1].badge).toEqual({ label: "Failure", tone: "error" });
   // The fake's log storage refuses a request carrying Authorization, as the token must not leave for another host.
   const log = await h.call("GET", `/api/jobs/${jobId}/log?repository=${REPOS[0]}`);
   expect([log.status, log.headers.get("content-type"), log.text]).toEqual([200, "text/plain; charset=utf-8", "step output\nboom\n"]);
@@ -100,4 +101,48 @@ test("at most four job logs download at once; the next request is told to retry"
   expect((await Promise.all(held)).map((r) => r.status)).toEqual([502, 502, 502, 502]);
   h.fake.holdLogs = false;
   expect((await log()).status).toBe(200);
+});
+
+test("with no repository, the newest runs of every reachable repository are listed, reusing each repository's answer for a minute", async () => {
+  h = harness();
+  const older = h.fake.addRun({ repository: REPOS[0], workflow: "ci.yml", event: "push", ref: "main", status: "completed", conclusion: "success", createdAt: h.clock.t });
+  h.clock.advance(MINUTE);
+  const newer = h.fake.addRun({ repository: REPOS[1], workflow: "ci.yml", event: "push", ref: "main", status: "completed", conclusion: "failure", createdAt: h.clock.t });
+  const all = await h.call("GET", "/api/runs");
+  expect(all.body.runs.map((r: { id: number; repository: string }) => [r.id, r.repository])).toEqual([[newer.id, REPOS[1]], [older.id, REPOS[0]]]);
+  expect(all.body.unavailable).toEqual([]);
+
+  // Nothing is running, so within the minute GitHub is not asked again; after it, a new run shows.
+  const asked = h.fake.requests.length;
+  await h.call("GET", "/api/runs");
+  expect(h.fake.requests).toHaveLength(asked);
+  const latest = h.fake.addRun({ repository: REPOS[0], workflow: "ci.yml", event: "push", ref: "main", status: "in_progress", conclusion: null, createdAt: h.clock.t });
+  h.clock.advance(MINUTE);
+  expect((await h.call("GET", "/api/runs")).body.runs[0].id).toBe(latest.id);
+  // A repository with a run in progress is read again within seconds, so the run can be followed.
+  h.clock.advance(10_000);
+  h.fake.completeRun(latest.id);
+  expect((await h.call("GET", "/api/runs")).body.runs[0].active).toBe(false);
+
+  // A token sees only its repositories.
+  const secret = (await h.call("POST", "/api/tokens", { name: "one", permissions: { runs: true }, repositories: [REPOS[1]] })).body.secret;
+  const scoped = await h.call("GET", "/api/runs", undefined, { authorization: `Bearer ${secret}` });
+  expect(scoped.body.runs.map((r: { repository: string }) => r.repository)).toEqual([REPOS[1]]);
+});
+
+test("the demo's history still opens its runs after a restart, when the fake GitHub has forgotten what it ran", async () => {
+  h = harness({ demo: true });
+  const linked = () => h.app.store.attemptsWithRuns().map((a) => [a.request.repository, a.runId!] as const);
+  const before = linked();
+  expect(before.length).toBeGreaterThan(5);
+  // A new process: the same database, and a fake GitHub that holds only what it is seeded with.
+  h.fake.runs.length = 0;
+  seedDemo(h.app.store, h.fake, h.clock.t);
+  for (const [repository, runId] of before) {
+    expect([runId, (await h.call("GET", `/api/runs/${runId}?repository=${repository}`)).status]).toEqual([runId, 200]);
+  }
+  // A run started after the restart does not take one of their numbers.
+  const [schedule] = (await h.call("GET", "/api/schedules")).body.schedules;
+  const triggered = await h.call("POST", `/api/schedules/${schedule.id}/trigger`);
+  expect(before.map(([, id]) => id)).not.toContain(triggered.body.occurrence.latestAttempt.run.id);
 });

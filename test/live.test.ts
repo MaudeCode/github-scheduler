@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { MINUTE, OPERATOR_TOKEN, harness, type Harness } from "./harness";
+import { MINUTE, OPERATOR_TOKEN, REPOS, harness, type Harness } from "./harness";
 
 let h: Harness;
 let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
@@ -66,16 +66,33 @@ describe("the /history filter", () => {
   test("a schedule ID in the URL selects it, and its history is the first paint", async () => {
     const { a } = await twoSchedules();
     const first = firstView((await h.call("GET", `/history?schedule=${a.id}`)).text);
-    expect(first.filter).toBe(a.id);
     expect(first.occurrences.map((o: { scheduleName: string }) => o.scheduleName)).toEqual(["A"]);
     expect(names(first.schedules)).toEqual(["A", "B"]);
   });
 
   test.each(["", "?schedule=", "?schedule=999", "?schedule=abc", "?schedule=-1"])("%p shows all history", async (query) => {
     await twoSchedules();
-    const first = firstView((await h.call("GET", `/history${query}`)).text);
-    expect(first.filter).toBeNull();
-    expect(first.occurrences).toHaveLength(2);
+    expect(firstView((await h.call("GET", `/history${query}`)).text).occurrences).toHaveLength(2);
+  });
+
+  test("history narrows by repository and by how the dispatch turned out, in the first paint and in the API alike", async () => {
+    h = harness();
+    const api = await h.createSchedule({ name: "Api" });
+    const web = await h.createSchedule({ name: "Web", repository: REPOS[1] });
+    h.fake.faults.dispatch.push({ kind: "status", status: 422, body: { message: "No ref found" } });
+    for (const s of [api, web]) await h.call("POST", `/api/schedules/${s.id}/trigger`); // Api is rejected, Web accepted
+    const shown = async (query: string) => {
+      const page = firstView((await h.call("GET", `/history?${query}`)).text).occurrences.map((o: { scheduleName: string }) => o.scheduleName);
+      const listed = (await h.call("GET", `/api/occurrences?${query}`)).body.occurrences.map((o: { scheduleName: string }) => o.scheduleName);
+      expect([query, listed]).toEqual([query, page]);
+      return page;
+    };
+    expect(await shown(`repository=${REPOS[1].toUpperCase()}`)).toEqual(["Web"]);
+    expect(await shown("outcome=attention")).toEqual(["Api"]);
+    expect(await shown(`outcome=attention&repository=${REPOS[1]}`)).toEqual([]);
+    expect(await shown("outcome=sideways")).toEqual(["Web", "Api"]);
+    const [rejected] = (await h.call("GET", "/api/occurrences?outcome=attention")).body.occurrences;
+    expect(rejected).toMatchObject({ repository: REPOS[0], outcome: "attention" });
   });
 });
 
@@ -131,7 +148,7 @@ test("every page has the same sidebar, marking itself as the current page", asyn
   h = harness();
   const sidebar = async (path: string) => (await h.call("GET", path)).text.match(/<aside.*?<\/aside>/s)?.[0] ?? "";
   // Every link names itself, since narrow widths hide the visible label.
-  const link = (path: string, label: string, current = false) => `<a href="${path}" aria-label="${label}" title="${label}"${current ? ' aria-current="page"' : ""}><svg aria-hidden="true"><use href="/icons.svg#`;
+  const link = (path: string, label: string, current = false) => `<a href="${path}" aria-label="${label}" title="${label}"${current ? ' aria-current="page"' : ""}><svg aria-hidden="true"><use href="#i-`;
   const schedules = await sidebar("/");
   expect(schedules).toContain(link("/", "Schedules", true));
   expect(schedules).toContain(link("/history", "History"));
@@ -144,13 +161,12 @@ test("every page has the same sidebar, marking itself as the current page", asyn
   }
 });
 
-test.each(["/", "/history", "/tokens"])("the icons %s references are in a sprite served as SVG", async (path) => {
+test.each(["/", "/history", "/runs", "/releases", "/tokens"])("the icons %s uses are in the page itself, so they need no request", async (path) => {
   h = harness();
-  const icons = [...(await h.call("GET", path)).text.matchAll(/\/icons\.svg#([\w-]+)/g)].map((m) => m[1]);
+  const { text } = await h.call("GET", path);
+  const icons = [...text.matchAll(/<use href="([^"]+)"/g)].map((m) => m[1]!);
   expect(icons.length).toBeGreaterThan(0);
-  const sprite = await h.call("GET", "/icons.svg");
-  expect(sprite.headers.get("content-type")).toBe("image/svg+xml");
-  for (const icon of icons) expect(sprite.text).toContain(`<symbol id="${icon}"`);
+  for (const icon of icons) expect([icon, text.includes(`<symbol id="${icon.replace(/^#/, "")}"`)]).toEqual([icon, true]);
 });
 
 test.each(["/", "/history", "/tokens"])("the scripts %s loads are served, including what they import", async (path) => {
@@ -174,6 +190,8 @@ test("an open event stream is told about API writes and scheduler ticks that cha
   expect(await next()).toStartWith("event: change\n");
 
   await h.tick(); // nothing is due yet
+  h.clock.advance(10_000);
+  await h.tick(); // nor ten seconds on: a tick with nothing to do writes nothing
   await h.call("GET", "/api/schedules");
   expect(await next()).toBe("timeout");
 

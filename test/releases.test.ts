@@ -83,6 +83,33 @@ test("API tokens need the release permission and stay inside their repositories"
   expect((await h.call("GET", `/api/releases?repository=${REPOS[1]}`, undefined, releaser)).status).toBe(200);
 });
 
+test("the Releases page lists only the repositories the operator added, and shows what is unreleased", async () => {
+  const head = released();
+  const page = async () => JSON.parse((await h.call("GET", "/releases")).text.match(/<script id="first-view"[^>]*>(.*?)<\/script>/s)![1]!).repositories;
+  expect(await page()).toEqual([]);
+
+  const added = await h.call("POST", "/api/release-repositories", { repository: repository.toUpperCase() });
+  expect([added.status, added.body.repositories]).toEqual([201, [repository]]);
+  await h.call("POST", "/api/release-repositories", { repository });
+  expect(await page()).toEqual([repository]);
+  expect((await h.call("POST", "/api/release-repositories", { repository: "other-org/elsewhere" })).body.fields.repository).toContain("installed");
+
+  // The newest unreleased commits come first, by their first line.
+  const view = (await state()).body;
+  expect(view.commits.map((c: { message: string; sha: string }) => [c.message, c.sha])).toEqual([["Fix a bug", head], ["Add a feature", expect.any(String)]]);
+
+  // The list is the operator's: a token can't change it, and it doesn't limit what a token with release may cut.
+  const token = { authorization: `Bearer ${(await h.call("POST", "/api/tokens", { name: "releaser", permissions: { release: true }, repositories: null })).body.secret}` };
+  expect((await h.call("POST", "/api/release-repositories", { repository: REPOS[1] }, token)).status).toBe(403);
+  expect((await h.call("GET", `/api/releases?repository=${REPOS[1]}`, undefined, token)).status).toBe(200);
+
+  // A repository the App left can still be taken off.
+  h.fake.uninstall(repository);
+  h.clock.advance(61_000);
+  expect((await h.call("DELETE", `/api/release-repositories?repository=${repository}`)).body.repositories).toEqual([]);
+  expect((await h.call("DELETE", `/api/release-repositories?repository=${repository}`)).status).toBe(404);
+});
+
 test("versions order by Semantic Versioning precedence, ignoring tags that are not versions", () => {
   const ordered = ["v1.0.0-alpha", "v1.0.0-alpha.1", "v1.0.0-alpha.beta", "v1.0.0-beta", "v1.0.0-beta.2", "v1.0.0-beta.11", "v1.0.0-rc.1", "v1.0.0", "v1.0.1", "v1.10.0", "v2.0.0"];
   for (let i = 1; i < ordered.length; i++) expect([ordered[i - 1], compareVersions(parseVersion(ordered[i - 1]!)!, parseVersion(ordered[i]!)!) < 0]).toEqual([ordered[i - 1], true]);

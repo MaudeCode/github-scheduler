@@ -23,9 +23,11 @@ export type FakeRun = {
 /** `repositories` is absent for a token covering every repository of its installation. */
 type IssuedToken = { installation: number; repositories?: string[]; permissions: Record<string, string>; expiresAt: number };
 
-/** Synthetic repositories the demo mode's fake App is installed on. */
-export const DEMO_REPOSITORIES = ["example-org/api", "example-org/web"];
-
+/**
+ * The repositories of the demo world, across two owners. `FakeGitHub.demo()` fills them in so every state the UI
+ * shows exists somewhere: see `seedDemo`.
+ */
+export const DEMO_REPOSITORIES = ["example-org/api", "example-org/web", "example-org/mobile", "acme-labs/site", "acme-labs/docs"];
 /** A workflow as the Actions API lists it. `content` is the file in `.github/workflows`; absent for dynamic workflows. */
 export type FakeWorkflow = { name: string; path: string; state?: string; content?: string };
 export type FakeRefs = { defaultBranch: string; branches: string[]; tags: string[] };
@@ -35,7 +37,6 @@ const DEMO_WORKFLOWS: FakeWorkflow[] = [
   { name: "Release", path: ".github/workflows/release.yml", content: "on: [push, workflow_dispatch]\n" },
   { name: "CI", path: ".github/workflows/ci.yml", content: "on: push\n" },
 ];
-const DEMO_REFS: FakeRefs = { defaultBranch: "main", branches: ["main", "develop"], tags: ["v1.0.0", "v1.1.0"] };
 
 /**
  * Local stand-in for the GitHub REST endpoints the scheduler uses: App installation tokens,
@@ -65,6 +66,8 @@ export class FakeGitHub {
   private nextWorkflowId = 7_000_001;
   /** Whether the installation was granted Contents: read; without it GitHub refuses contents tokens. */
   contentsGranted = true;
+  /** How long every answer takes, to behave like the real API over a network. */
+  latencyMs = 0;
   /** While true, log downloads hang until the client gives up. */
   holdLogs = false;
   /** Whether it was granted Contents: write as well, which creating tags needs. */
@@ -98,18 +101,60 @@ export class FakeGitHub {
     this.privateKeyPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
     this.publicKey = publicKey;
     for (const r of repositories) this.install(r);
-    if (autoCompleteMs !== undefined) {
-      for (const r of repositories) {
-        this.setWorkflows(r, DEMO_WORKFLOWS);
-        this.setRefs(r, DEMO_REFS);
-        // Two commits since the last release, so the demo has something to release.
-        this.commit(r, "Show the next run in the schedule list");
-        this.commit(r, "Fix the history filter on narrow screens");
-        const hour = 60 * 60_000;
-        this.addRun({ repository: r, workflow: "nightly.yml", event: "schedule", ref: "main", status: "completed", conclusion: "failure", createdAt: this.now() - 20 * hour });
-        this.addRun({ repository: r, workflow: "ci.yml", event: "push", ref: "main", status: "completed", conclusion: "success", createdAt: this.now() - 2 * hour });
-      }
+    if (autoCompleteMs !== undefined) this.seedDemo();
+  }
+
+  /**
+   * A fake GitHub holding the demo world, for `bun run dev`, the demo and the browser check. Runs it is asked to
+   * start move to in progress after five seconds and succeed after a minute.
+   */
+  static demo(now: () => number = Date.now): FakeGitHub {
+    const fake = FakeGitHub.start(DEMO_REPOSITORIES, now, 60_000);
+    // Reachable from any machine looking at the demo, unlike this process's own port. The pages there do not exist.
+    fake.htmlBase = "https://github.com";
+    return fake;
+  }
+
+  /**
+   * The demo world. Every repository has the three workflows and a `main` branch, and between them they show
+   * each state the UI has to draw:
+   * - `example-org/api`: released (v1.3.0, v1.4.0, whose release run passed), two commits unreleased, a failed CI
+   *   run with a long log, and a passed nightly.
+   * - `example-org/web`: v2.0.0 is being released right now (its run is in progress for the next 40 seconds).
+   * - `example-org/mobile`: its last release run failed, and one commit is unreleased.
+   * - `acme-labs/site`: commits but no release yet.
+   * - `acme-labs/docs`: nothing but the first commit and no runs.
+   */
+  private seedDemo(): void {
+    const [api, web, mobile, site] = DEMO_REPOSITORIES as [string, string, string, string];
+    const ago = (minutes: number) => this.now() - minutes * 60_000;
+    const done = (repository: string, workflow: string, event: string, ref: string, conclusion: string, minutes: number) =>
+      this.addRun({ repository, workflow, event, ref, status: "completed", conclusion, createdAt: ago(minutes) });
+    for (const r of DEMO_REPOSITORIES) {
+      this.setWorkflows(r, DEMO_WORKFLOWS);
+      this.setRefs(r, { defaultBranch: "main", branches: ["main", "develop"], tags: [] });
     }
+
+    this.setRefs(api, { defaultBranch: "main", branches: ["main", "develop"], tags: ["v1.3.0", "v1.4.0"] });
+    done(api, "release.yml", "push", "v1.4.0", "success", 2 * 24 * 60);
+    this.commit(api, "Show the next run in the schedule list");
+    this.commit(api, "Fix the history filter on narrow screens");
+    done(api, "nightly.yml", "schedule", "main", "success", 20 * 60);
+    const failed = done(api, "ci.yml", "push", "main", "failure", 60);
+    const line = (i: number) => `2026-01-01T12:00:${String(i % 60).padStart(2, "0")}.0000000Z line ${i} of a build log that is wider than any phone screen`;
+    this.jobLogs.set(failed.id * 10 + 1, `${Array.from({ length: 200 }, (_, i) => line(i)).join("\n")}\nError: tests failed\n`);
+
+    this.setRefs(web, { defaultBranch: "main", branches: ["main"], tags: ["v1.9.0", "v2.0.0"] });
+    this.addRun({ repository: web, workflow: "release.yml", event: "push", ref: "v2.0.0", status: "in_progress", conclusion: null, createdAt: this.now() - 20_000 });
+    done(web, "ci.yml", "push", "main", "success", 30);
+
+    this.setRefs(mobile, { defaultBranch: "main", branches: ["main"], tags: ["v0.8.0"] });
+    done(mobile, "release.yml", "push", "v0.8.0", "failure", 5 * 24 * 60);
+    this.commit(mobile, "Bump the base image");
+
+    this.commit(site, "Add the pricing page");
+    this.commit(site, "Tighten the hero copy");
+    done(site, "ci.yml", "push", "main", "success", 3 * 60);
   }
 
   setWorkflows(repository: string, workflows: FakeWorkflow[]): void {
@@ -171,6 +216,12 @@ export class FakeGitHub {
     return fake;
   }
 
+  /** Where links meant for a person point, when that is not this server: the demo names github.com, as real answers do. */
+  htmlBase: string | null = null;
+  private get web(): string {
+    return this.htmlBase ?? this.url;
+  }
+
   get url(): string {
     return `http://127.0.0.1:${this.server.port}`;
   }
@@ -194,6 +245,13 @@ export class FakeGitHub {
     const added: FakeRun = { inputs: {}, ...run, id: this.nextRunId++ };
     this.runs.push(added);
     return added;
+  }
+
+  /** Put back a run this fake created in an earlier life, under its old ID, so what recorded that ID still finds it. */
+  restoreRun(run: FakeRun): void {
+    if (this.runs.some((r) => r.id === run.id)) return;
+    this.runs.push(run);
+    this.nextRunId = Math.max(this.nextRunId, run.id + 1);
   }
 
   completeRun(id: number, conclusion = "success"): void {
@@ -232,7 +290,7 @@ export class FakeGitHub {
       name: workflow?.name ?? run.workflow,
       display_title: `${workflow?.name ?? run.workflow} on ${run.ref}`,
       url: `${this.url}/repos/${run.repository}/actions/runs/${run.id}`,
-      html_url: `${this.url}/${run.repository}/actions/runs/${run.id}`,
+      html_url: `${this.web}/${run.repository}/actions/runs/${run.id}`,
       status: run.status,
       conclusion: run.conclusion,
       event: run.event ?? "workflow_dispatch",
@@ -259,7 +317,7 @@ export class FakeGitHub {
             step(3, "Complete job", done ? "completed" : "queued", done ? "success" : null),
           ];
     const id = run.id * 10 + 1;
-    return { id, run_id: run.id, name: "build", status, conclusion, started_at: status === "queued" ? null : at(0), completed_at: done ? at(60_000) : null, html_url: `${this.url}/${run.repository}/actions/runs/${run.id}/job/${id}`, steps };
+    return { id, run_id: run.id, name: "build", status, conclusion, started_at: status === "queued" ? null : at(0), completed_at: done ? at(60_000) : null, html_url: `${this.web}/${run.repository}/actions/runs/${run.id}/job/${id}`, steps };
   }
 
   private jobRun(repository: string, jobId: number): FakeRun | undefined {
@@ -288,6 +346,7 @@ export class FakeGitHub {
   }
 
   private async handle(req: Request): Promise<Response> {
+    if (this.latencyMs) await Bun.sleep(this.latencyMs);
     const url = new URL(req.url);
     const path = url.pathname;
     this.requests.push(`${req.method} ${path}`);
@@ -351,7 +410,7 @@ export class FakeGitHub {
     const workflows = this.workflows.get(repository) ?? [];
     const blobSha = (content: string) => createHash("sha1").update(content).digest("hex");
 
-    if (rest === "" && req.method === "GET") return Response.json({ full_name: repository, default_branch: refs.defaultBranch, html_url: `${this.url}/${repository}` });
+    if (rest === "" && req.method === "GET") return Response.json({ full_name: repository, default_branch: refs.defaultBranch, html_url: `${this.web}/${repository}` });
 
     if (rest === "actions/workflows" && req.method === "GET") {
       if (!token.permissions.actions) return denied();
@@ -377,14 +436,16 @@ export class FakeGitHub {
         const wanted = decodeURIComponent(m[1]!);
         const c = wanted === refs.defaultBranch ? head : commits.find((x) => x.sha === wanted);
         if (!c) return notFound();
-        return Response.json({ sha: c.sha, html_url: `${this.url}/${repository}/commit/${c.sha}`, commit: { message: c.message, committer: { date: new Date(c.date).toISOString() } } });
+        return Response.json({ sha: c.sha, html_url: `${this.web}/${repository}/commit/${c.sha}`, commit: { message: c.message, committer: { date: new Date(c.date).toISOString() } } });
       }
       if ((m = rest.match(/^compare\/(.+)\.\.\.(.+)$/)) && req.method === "GET") {
-        const commits = this.history.get(repository)!.map((c) => c.sha);
+        const all = this.history.get(repository)!;
+        const commits = all.map((c) => c.sha);
         const resolve = (x: string) => commits.indexOf(this.taggedCommit(repository, decodeURIComponent(x)) ?? decodeURIComponent(x));
         const [base, tip] = [resolve(m[1]!), resolve(m[2]!)];
         if (base < 0 || tip < 0) return notFound();
-        return Response.json({ ahead_by: Math.max(tip - base, 0), behind_by: Math.max(base - tip, 0) });
+        const ahead = all.slice(base + 1, tip + 1).map((c) => ({ sha: c.sha, html_url: `${this.web}/${repository}/commit/${c.sha}`, commit: { message: c.message, author: { name: "Ada", date: new Date(c.date).toISOString() } } }));
+        return Response.json({ ahead_by: Math.max(tip - base, 0), behind_by: Math.max(base - tip, 0), commits: ahead });
       }
       if ((m = rest.match(/^git\/matching-refs\/tags\/(.*)$/)) && req.method === "GET") {
         return Response.json([...tags.keys()].filter((t) => t.startsWith(decodeURIComponent(m![1]!))).map(tagRef));

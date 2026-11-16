@@ -117,3 +117,17 @@ test("a rate limit hit while refreshing the repository list holds back dispatche
   expect(res.body.occurrence.latestAttempt.dispatch.state).toBe("rate_limited");
   expect(h.fake.dispatchRequests).toHaveLength(1);
 });
+
+test("an unreadable Retry-After waits the default minute, and the rate-limit block still holds", async () => {
+  h = harness();
+  const list = () => h.call("GET", `/api/workflows?repository=${REPOS[0]}`);
+  expect((await list()).status).toBe(200);
+  h.clock.advance(61 * MINUTE); // past every cache and token
+  h.fake.faults.token.push({ kind: "status", status: 429, headers: { "retry-after": "soon" }, body: { message: "API rate limit exceeded" } });
+  expect((await list()).status).not.toBe(200);
+  const asked = h.fake.requests.length;
+  expect((await list()).status).not.toBe(200);
+  expect(h.fake.requests).toHaveLength(asked); // refused here, without asking GitHub again
+  h.clock.advance(MINUTE);
+  expect((await list()).status).toBe(200);
+});

@@ -1,0 +1,55 @@
+// @ts-check
+// Pick lists: the rows of a list pane, and their placeholders.
+import { runHref } from "../lib/format.js";
+import { bone, el, relativeEl, toneDot } from "./elements.js";
+
+/** Placeholder items for a `.pick-list` or `.rows` list still loading, shaped like the real ones. @param {number} n */
+export function skeletonItems(n) {
+  return Array.from({ length: n }, (_, i) => {
+    const li = el("li", undefined, "skeleton");
+    li.ariaHidden = "true";
+    li.append(el("span", undefined, "dot bone"), bone(i % 2 ? "w2 name" : "w3 name"), bone("w1 sub"), bone("w1 next"));
+    return li;
+  });
+}
+
+/**
+ * One row of a `.pick-list`: a dot, a name with a line under it, and on the right a bold lead with a line under it.
+ * Returns the row and its link; a split page makes the link choose the item with `split.link(a, id)`.
+ * @param {object} row
+ * @param {{ label: string, tone: string }} row.status the dot's tone, and what it means for screen readers and the tooltip
+ * @param {string} row.name
+ * @param {string} row.sub
+ * @param {Node | string} [row.lead] the right side's first line, such as a relative time or a version
+ * @param {string} [row.trail] the right side's second line
+ * @param {boolean} [row.off] the right side is not a live value (paused, no release)
+ * @param {string} [row.href]
+ */
+export function pickItem({ status, name, sub, lead, trail = "", off = false, href }) {
+  const a = el("a");
+  if (href) a.href = href;
+  a.title = status.label;
+  a.append(...toneDot(status), el("span", name, "name"), el("span", sub, "sub"));
+  if (lead !== undefined) {
+    const next = el("span", undefined, off ? "next off" : "next");
+    const strong = el("strong");
+    strong.append(lead);
+    next.append(strong, trail);
+    a.append(next);
+  }
+  const li = el("li");
+  li.append(a);
+  return { li, a };
+}
+
+/** A run as a pick-list row: workflow, title and event, start time and branch or tag. @param {any} r a run view @param {boolean} [withRepository] say which repository, in a list across several */
+export const runItem = (r, withRepository = false) =>
+  pickItem({ status: r.badge, name: r.workflow ?? `Run ${r.id}`, sub: `${withRepository ? r.repository : (r.title ?? "")} · ${r.event}`, lead: relativeEl(r.createdAt), trail: r.branch ?? "", href: runHref(r.repository, r.id) });
+
+/** A list still loading: placeholder rows in an `ol.rows` or a flush `ul.pick-list`. @param {"rows" | "pick-list flush"} kind @param {number} n */
+export function skeletonList(kind, n) {
+  const list = el(kind === "rows" ? "ol" : "ul", undefined, kind);
+  list.ariaBusy = "true";
+  list.append(...skeletonItems(n));
+  return list;
+}

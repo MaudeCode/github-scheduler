@@ -34,7 +34,9 @@ function attemptView(a: AttemptRow) {
 export function workflowBadge(status: string, conclusion: string | null): { label: string; tone: Tone } {
   const done = status === "completed";
   const tone: Tone = !done ? "pending" : conclusion === "success" ? "ok" : conclusion === "skipped" || conclusion === "neutral" ? "neutral" : "error";
-  return { label: done ? `Completed: ${conclusion ?? "unknown"}` : status.replace(/_/g, " "), tone };
+  // A finished run is named by how it ended ("Success", "Timed out"); one still going by where it is ("In progress").
+  const words = (done ? (conclusion ?? "unknown") : status).replace(/_/g, " ");
+  return { label: words.charAt(0).toUpperCase() + words.slice(1), tone };
 }
 
 function workflowView(a: AttemptRow) {
@@ -43,9 +45,10 @@ function workflowView(a: AttemptRow) {
 }
 
 /** A GitHub run as the API shows it. `active` says whether it can still change, so a page knows to keep following it. */
-export function runView(r: WorkflowRun) {
+export function runView(r: WorkflowRun, repository: string) {
   return {
     id: r.id,
+    repository,
     workflow: r.name,
     title: r.title,
     event: r.event,
@@ -66,6 +69,9 @@ export function jobView(j: WorkflowJob) {
   return { ...j, badge: workflowBadge(j.status, j.conclusion), steps: j.steps.map((s) => ({ ...s, badge: workflowBadge(s.status, s.conclusion) })) };
 }
 
+export const OUTCOMES = ["attention", "pending", "ok"] as const;
+export type Outcome = (typeof OUTCOMES)[number];
+
 export type AttemptView = ReturnType<typeof attemptView>;
 
 function occurrenceView(o: OccurrenceRow, attempts: AttemptRow[]) {
@@ -79,10 +85,15 @@ function occurrenceView(o: OccurrenceRow, attempts: AttemptRow[]) {
         : latest
           ? { label: latest.dispatch.label, tone: latest.dispatch.tone }
           : { label: "Queued", tone: "pending" as Tone };
+  // How a dispatch turned out, in the three ways a person filters by: it needs attention, it is still going, or it is fine.
+  const tones = [summary.tone, latest?.workflow?.tone];
+  const outcome: Outcome = tones.includes("error") || tones.includes("warn") ? "attention" : tones.includes("pending") ? "pending" : "ok";
   return {
     id: o.id,
     scheduleId: o.scheduleId,
     scheduleName: o.scheduleName,
+    repository: o.repository,
+    outcome,
     trigger: o.kind,
     scheduledAt: iso(o.scheduledAt),
     status: o.status,

@@ -1,0 +1,85 @@
+// @ts-check
+// The list-and-detail page: which item is chosen, the URL that holds the choice, history, and what a phone shows.
+// Schedules, Runs and Releases each make one of these; none of them keeps a selection of its own.
+import { $, button, transition } from "./elements.js";
+
+/** Whether the detail pane sits beside the list, so something should always be showing in it. */
+const wide = () => matchMedia("(min-width: 901px)").matches;
+
+/**
+ * @param {object} options
+ * @param {string} options.param the URL parameter holding the choice, such as `schedule`
+ * @param {string} options.back the back button's name on a phone, such as "Back to schedules"
+ * @param {() => void} options.render draws the list and the detail for the current choice
+ * @param {(id: string | null, fromHistory: boolean) => void} [options.changed] the choice changed (clicked, or Back and Forward): reset what belonged to the old one, start loading the new. From history the URL's other parameters may have changed too.
+ * @param {() => Record<string, string>} [options.params] other parameters the page keeps in its URL
+ */
+export function splitPage({ param, back, render, changed, params }) {
+  /** @type {string | null} */
+  let selected = new URLSearchParams(location.search).get(param);
+
+  /** Keep the URL on the choice, so a reload or shared link opens it. @param {boolean} [push] add a history entry, so Back returns to the list on a phone */
+  function syncUrl(push = false) {
+    const url = new URL(location.href);
+    url.search = new URLSearchParams({ ...params?.(), ...(selected ? { [param]: selected } : {}) }).toString();
+    if (url.href !== location.href) history[push ? "pushState" : "replaceState"](null, "", url);
+  }
+
+  function draw() {
+    $("split").classList.toggle("has-selection", selected !== null);
+    render();
+  }
+
+  /** @param {string | number | null} id @param {boolean} [push] @param {boolean} [animate] false when the list itself is changing under an open control, such as its filter */
+  function choose(id, push = false, animate = true) {
+    selected = id === null ? null : String(id);
+    changed?.(selected, false);
+    syncUrl(push);
+    if (animate) transition(draw);
+    else draw();
+  }
+
+  window.addEventListener("popstate", () => {
+    selected = new URLSearchParams(location.search).get(param);
+    changed?.(selected, true);
+    draw();
+  });
+
+  return {
+    /** The chosen item's ID, as the URL spells it. */
+    get selected() {
+      return selected;
+    },
+    choose,
+    syncUrl,
+    /** Draw the page for the current choice. */
+    render: draw,
+    /**
+     * Settle the choice against the items that exist: one that is gone falls back to the list, and beside the list
+     * the first item shows until one is chosen. True when the choice changed. A phone shows the list alone.
+     * @param {(string | number)[]} ids in list order @param {boolean} [complete] false while the list is still loading, so a choice is kept
+     */
+    settle(ids, complete = true) {
+      const before = selected;
+      if (complete && selected !== null && !ids.some((id) => String(id) === selected)) selected = null;
+      if (selected === null && ids.length && wide()) selected = String(ids[0]);
+      if (selected !== before) syncUrl();
+      return selected !== before;
+    },
+    /** Make a list row's link choose its item: current when chosen, a plain link when opened in a new tab. @param {HTMLAnchorElement} a @param {string | number} id */
+    link(a, id) {
+      const url = new URL(location.href);
+      url.search = new URLSearchParams({ ...params?.(), [param]: String(id) }).toString();
+      a.href = url.pathname + url.search;
+      if (String(id) === selected) a.setAttribute("aria-current", "true");
+      a.addEventListener("click", (e) => {
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+        e.preventDefault();
+        choose(id, true);
+      });
+      return a;
+    },
+    /** The button that returns to the list. Only a phone shows it. */
+    backButton: () => button(back, "arrow-left", async () => choose(null), "quiet back"),
+  };
+}
