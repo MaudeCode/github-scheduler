@@ -121,7 +121,11 @@ const textResult = (text: string, isError?: true) => ({ content: [{ type: "text"
  * The /mcp handler. Tools hold no logic: each becomes an internal request carrying the caller's own
  * Authorization header, so permissions, repository rules and limits apply once, in the API.
  */
-export function createMcp(respond: (req: Request) => Promise<Response>, version: string, log: Logger) {
+export function createMcp(respond: (req: Request) => Promise<Response>, version: string, log: Logger, tokenRoutes: ReadonlySet<string>) {
+  // A tool for a route no API token can reach would be refused for every token: fail at startup, not at the first call.
+  for (const [name, { route }] of Object.entries(TOOLS)) {
+    if (!tokenRoutes.has(route.replace("/api/", ""))) throw new Error(`MCP tool ${name} uses ${route}, which API tokens cannot reach`);
+  }
   const { fetch } = createMcpHandler(
     ({ requestInfo }) => {
       const server = new McpServer({ name: "github-scheduler", version }, { instructions: INSTRUCTIONS });

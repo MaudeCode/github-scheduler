@@ -7,7 +7,7 @@ import { Logger } from "./log";
 import { createMcp } from "./mcp";
 import { CALLBACK_PATH, Oidc } from "./oidc";
 import { jobView, occurrenceViews, runView, scheduleView, tokenView } from "./projection";
-import { occurrences, parseCron, runsCloserThan } from "./cron";
+import { TIME_ZONES, occurrences, parseCron, runsCloserThan } from "./cron";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
 import { Store, type Permissions, type ScheduleFields, type ScheduleRow, type TokenRow } from "./store";
 import { compareVersions, latestRelease, nextReleases, parseVersion, validateRelease, validateSchedule, validateTiming, validateToken, workflowReference, type ReleaseFields, type Validation } from "./validation";
@@ -97,7 +97,7 @@ function id(raw: string | undefined): number {
 }
 
 /** The only API routes an API token can reach; `authorize` then decides what it may do there. */
-const TOKEN_ROUTES = new Set([
+export const TOKEN_ROUTES = new Set([
   "GET meta",
   "GET cron-preview",
   "GET workflows",
@@ -122,6 +122,14 @@ const TOKEN_ROUTES = new Set([
 ]);
 
 type Action = keyof Permissions;
+
+/** Routes for the operator alone say so themselves; `TOKEN_ROUTES` leaving them out is the second lock, not the only one. */
+function operatorOnly(principal: Principal): void {
+  if (principal.kind !== "operator") throw new HttpError(403, { error: "API tokens cannot use this route" });
+}
+
+/** The `limit` query parameter, between 1 and `max`. */
+const limitParam = (url: URL, fallback: number, max: number) => Math.min(Math.max(Number(url.searchParams.get("limit")) || fallback, 1), max);
 
 const inRepositories = (token: TokenRow, repository: string) => token.repositories === null || token.repositories.some((r) => r.toLowerCase() === repository.toLowerCase());
 const covers = (scope: Permissions[Action], token: TokenRow, schedule: ScheduleRow) => scope === true || scope === "all" || (scope === "own" && schedule.createdByTokenId === token.id);
@@ -170,8 +178,13 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return repository && principal.kind === "token" && !inRepositories(principal.token, repository) ? null : repository;
   }
 
-  /** The `repository` query parameter as GitHub spells it; 404 when this caller can't reach it. */
-  async function repositoryParam(principal: Principal, url: URL): Promise<string> {
+  /**
+   * The repository a GitHub-backed route is about: the `repository` query parameter as GitHub spells it. The
+   * permission is checked first, so a token without it gets 403 whether or not the repository exists; one it
+   * can't reach is 404.
+   */
+  async function repositoryFor(principal: Principal, actions: Action | Action[], url: URL): Promise<string> {
+    authorize(principal, actions);
     const repository = url.searchParams.get("repository")?.trim() ?? "";
     const installed = repository ? await reachableRepository(principal, repository) : null;
     if (!installed) throw new HttpError(404, { error: `GitHub App is not installed on ${repository || "that repository"}` });
@@ -475,7 +488,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       return json({
         repositories,
         repositoriesError,
-        timeZones: ["UTC", ...Intl.supportedValuesOf("timeZone")],
+        timeZones: TIME_ZONES,
         catchUpMinutes: CATCH_UP_MS / 60_000,
         session: principal.kind === "token" ? { method: "apiToken", label: `Token ${principal.token.name}` } : sessionView(auth.identity(req) ?? { method: "token" }),
         version: config.version,
@@ -499,18 +512,16 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     }
 
     if ((resource === "workflows" || resource === "refs") && parts.length === 1 && method === "GET") {
-      authorize(principal, ["create", "edit"]);
-      const installed = await repositoryParam(principal, url);
+      const installed = await repositoryFor(principal, ["create", "edit"], url);
       if (resource === "refs") return json(await fromGitHub("branches and tags", () => github.listRefs(installed)));
       const { workflows, filtered } = await fromGitHub("workflows", () => github.listWorkflows(installed));
       return json({ workflows: workflows.map((w) => ({ ...w, value: workflowReference(w.file, w.id) })), filtered });
     }
 
     if (resource === "runs" && parts.length === 1 && method === "GET") {
-      authorize(principal, "runs");
-      const repository = await repositoryParam(principal, url);
+      const repository = await repositoryFor(principal, "runs", url);
       const filter = Object.fromEntries(["workflow", "branch", "event"].map((k) => [k, url.searchParams.get(k)?.trim() || undefined]));
-      const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || RUNS_LIMIT, 1), 100);
+      const limit = limitParam(url, RUNS_LIMIT, 100);
       const runs = await fromGitHub("workflow runs", () => github.listRuns(repository, { ...filter, limit }));
       const answer = { repository, runs: runs.map(runView) };
       // Only the plain list is what the page opens on.
@@ -518,16 +529,14 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     }
 
     if (resource === "runs" && parts.length === 2 && method === "GET") {
-      authorize(principal, "runs");
-      const repository = await repositoryParam(principal, url);
+      const repository = await repositoryFor(principal, "runs", url);
       const runId = id(rawId);
       const [run, jobs] = await fromGitHub("the run", () => Promise.all([github.getRun(repository, runId), github.listJobs(repository, runId)]), "Run not found");
       return json({ repository, run: runView(run), jobs: jobs.map(jobView) });
     }
 
     if (resource === "jobs" && parts.length === 3 && action === "log" && method === "GET") {
-      authorize(principal, "runs");
-      const repository = await repositoryParam(principal, url);
+      const repository = await repositoryFor(principal, "runs", url);
       const jobId = id(rawId);
       const job = await fromGitHub("the job", () => github.getJob(repository, jobId), "Job not found");
       // GitHub keeps a job's log only once it has finished.
@@ -547,6 +556,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
 
     // The Releases page's list. It is the operator's shortlist, not a limit: what a token may release is its permission and repositories.
     if (resource === "release-repositories" && parts.length === 1) {
+      operatorOnly(principal);
       if (method === "GET") return json({ repositories: store.listReleaseRepositories() });
       const name = method === "POST" ? ((await readJson(req)) as { repository?: unknown })?.repository : url.searchParams.get("repository");
       const repository = typeof name === "string" ? name.trim() : "";
@@ -564,8 +574,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     }
 
     if (resource === "releases" && parts.length === 1 && (method === "GET" || method === "POST")) {
+      if (method === "GET") return json(await releaseView(await repositoryFor(principal, "release", url)));
       authorize(principal, "release");
-      if (method === "GET") return json(await releaseView(await repositoryParam(principal, url)));
       const body = await readJson(req);
       const name = (body as { repository?: unknown })?.repository;
       const repository = typeof name === "string" && name.trim() ? await reachableRepository(principal, name.trim()) : null;
@@ -640,7 +650,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
 
     if (resource === "occurrences" && parts.length === 1 && method === "GET") {
       const scheduleParam = url.searchParams.get("scheduleId");
-      const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || HISTORY_LIMIT, 1), 500);
+      const limit = limitParam(url, HISTORY_LIMIT, 500);
       authorize(principal, "read");
       const requested = scheduleParam ? [id(scheduleParam)] : undefined;
       if (principal.kind === "operator") return json({ occurrences: historyView(requested, limit) });
@@ -682,6 +692,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         return occurrenceResponse(attempt.occurrenceId);
       }
     }
+
+    if (resource === "tokens") operatorOnly(principal);
 
     if (resource === "tokens" && parts.length === 1) {
       if (method === "GET") return json({ tokens: store.listTokens().map(tokenView) });
@@ -874,7 +886,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     if (req.method !== "GET") publish();
     return res;
   }
-  const mcp = createMcp(respond, config.version, log);
+  const mcp = createMcp(respond, config.version, log, TOKEN_ROUTES);
 
   async function fetch(req: Request): Promise<Response> {
     const started = performance.now();

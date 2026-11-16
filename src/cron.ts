@@ -28,6 +28,9 @@ export function wallClock(instant: number, timeZone: string): number {
   return Date.UTC(+p.year!, +p.month! - 1, +p.day!, +p.hour!, +p.minute!, +p.second!);
 }
 
+/** Every time zone a schedule may use: UTC, then the IANA zones this runtime knows. */
+export const TIME_ZONES = ["UTC", ...Intl.supportedValuesOf("timeZone")];
+
 /**
  * First real instant whose wall clock in `timeZone` equals `wall`, or null when that
  * wall time does not exist (spring-forward gap). A repeated autumn wall time maps to
@@ -45,7 +48,7 @@ export function wallToInstant(wall: number, timeZone: string): number | null {
 }
 
 export function isTimeZone(value: string): boolean {
-  return value === "UTC" || Intl.supportedValuesOf("timeZone").includes(value);
+  return TIME_ZONES.includes(value);
 }
 
 /** Parse a standard five-field cron expression. Throws on invalid syntax. */
