@@ -13,9 +13,9 @@ const REPOSITORIES = "repositories";
  * @param {HTMLSelectElement} select @param {string} key where the page keeps its choice @param {(repository: string) => void} pick
  */
 export async function loadRepositoryChoice(select, key, pick) {
-  /** @type {string | null} */
-  let picked = null;
   const fill = (/** @type {string[]} */ listed) => {
+    // What the select shows now wins, whether an earlier fill picked it or the person has since chosen another.
+    const before = select.value;
     if (!listed.length) select.replaceChildren(new Option("No repositories", ""));
     else {
       select.replaceChildren(
@@ -27,10 +27,10 @@ export async function loadRepositoryChoice(select, key, pick) {
         }),
       );
     }
-    const wanted = [picked ?? "", new URLSearchParams(location.search).get("repository") ?? "", recall(key) ?? ""].find((w) => w && listed.some((r) => sameName(r, w)));
+    const wanted = [before, new URLSearchParams(location.search).get("repository") ?? "", recall(key) ?? ""].find((w) => w && listed.some((r) => sameName(r, w)));
     const choice = listed.find((r) => sameName(r, wanted ?? "")) ?? listed[0] ?? "";
     select.value = choice;
-    if (choice !== picked) pick((picked = choice));
+    if (choice !== before) pick(choice);
   };
   const kept = recall(REPOSITORIES);
   if (Array.isArray(kept) && kept.length) fill(kept);

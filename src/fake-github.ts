@@ -23,8 +23,13 @@ export type FakeRun = {
 /** `repositories` is absent for a token covering every repository of its installation. */
 type IssuedToken = { installation: number; repositories?: string[]; permissions: Record<string, string>; expiresAt: number };
 
-/** Synthetic repositories the demo mode's fake App is installed on. */
-export const DEMO_REPOSITORIES = ["example-org/api", "example-org/web"];
+/**
+ * The repositories of the demo world, across two owners. `FakeGitHub.demo()` fills them in so every state the UI
+ * shows exists somewhere: see `seedDemo`.
+ */
+export const DEMO_REPOSITORIES = ["example-org/api", "example-org/web", "example-org/mobile", "acme-labs/site", "acme-labs/docs"];
+/** The demo repositories put on the Releases page of a new demo database. */
+export const DEMO_RELEASE_REPOSITORIES = DEMO_REPOSITORIES.slice(0, 4);
 
 /** A workflow as the Actions API lists it. `content` is the file in `.github/workflows`; absent for dynamic workflows. */
 export type FakeWorkflow = { name: string; path: string; state?: string; content?: string };
@@ -35,7 +40,6 @@ const DEMO_WORKFLOWS: FakeWorkflow[] = [
   { name: "Release", path: ".github/workflows/release.yml", content: "on: [push, workflow_dispatch]\n" },
   { name: "CI", path: ".github/workflows/ci.yml", content: "on: push\n" },
 ];
-const DEMO_REFS: FakeRefs = { defaultBranch: "main", branches: ["main", "develop"], tags: ["v1.0.0", "v1.1.0"] };
 
 /**
  * Local stand-in for the GitHub REST endpoints the scheduler uses: App installation tokens,
@@ -100,18 +104,57 @@ export class FakeGitHub {
     this.privateKeyPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
     this.publicKey = publicKey;
     for (const r of repositories) this.install(r);
-    if (autoCompleteMs !== undefined) {
-      for (const r of repositories) {
-        this.setWorkflows(r, DEMO_WORKFLOWS);
-        this.setRefs(r, DEMO_REFS);
-        // Two commits since the last release, so the demo has something to release.
-        this.commit(r, "Show the next run in the schedule list");
-        this.commit(r, "Fix the history filter on narrow screens");
-        const hour = 60 * 60_000;
-        this.addRun({ repository: r, workflow: "nightly.yml", event: "schedule", ref: "main", status: "completed", conclusion: "failure", createdAt: this.now() - 20 * hour });
-        this.addRun({ repository: r, workflow: "ci.yml", event: "push", ref: "main", status: "completed", conclusion: "success", createdAt: this.now() - 2 * hour });
-      }
+    if (autoCompleteMs !== undefined) this.seedDemo();
+  }
+
+  /**
+   * A fake GitHub holding the demo world, for `bun run dev`, the demo and the browser check. Runs it is asked to
+   * start move to in progress after five seconds and succeed after a minute.
+   */
+  static demo(now: () => number = Date.now): FakeGitHub {
+    return FakeGitHub.start(DEMO_REPOSITORIES, now, 60_000);
+  }
+
+  /**
+   * The demo world. Every repository has the three workflows and a `main` branch, and between them they show
+   * each state the UI has to draw:
+   * - `example-org/api`: released (v1.3.0, v1.4.0, whose release run passed), two commits unreleased, a failed CI
+   *   run with a long log, and a passed nightly.
+   * - `example-org/web`: v2.0.0 is being released right now (its run is in progress for the next 40 seconds).
+   * - `example-org/mobile`: its last release run failed, and one commit is unreleased.
+   * - `acme-labs/site`: commits but no release yet.
+   * - `acme-labs/docs`: nothing but the first commit and no runs.
+   */
+  private seedDemo(): void {
+    const [api, web, mobile, site] = DEMO_REPOSITORIES as [string, string, string, string];
+    const ago = (minutes: number) => this.now() - minutes * 60_000;
+    const done = (repository: string, workflow: string, event: string, ref: string, conclusion: string, minutes: number) =>
+      this.addRun({ repository, workflow, event, ref, status: "completed", conclusion, createdAt: ago(minutes) });
+    for (const r of DEMO_REPOSITORIES) {
+      this.setWorkflows(r, DEMO_WORKFLOWS);
+      this.setRefs(r, { defaultBranch: "main", branches: ["main", "develop"], tags: [] });
     }
+
+    this.setRefs(api, { defaultBranch: "main", branches: ["main", "develop"], tags: ["v1.3.0", "v1.4.0"] });
+    done(api, "release.yml", "push", "v1.4.0", "success", 2 * 24 * 60);
+    this.commit(api, "Show the next run in the schedule list");
+    this.commit(api, "Fix the history filter on narrow screens");
+    done(api, "nightly.yml", "schedule", "main", "success", 20 * 60);
+    const failed = done(api, "ci.yml", "push", "main", "failure", 60);
+    const line = (i: number) => `2026-01-01T12:00:${String(i % 60).padStart(2, "0")}.0000000Z line ${i} of a build log that is wider than any phone screen`;
+    this.jobLogs.set(failed.id * 10 + 1, `${Array.from({ length: 200 }, (_, i) => line(i)).join("\n")}\nError: tests failed\n`);
+
+    this.setRefs(web, { defaultBranch: "main", branches: ["main"], tags: ["v1.9.0", "v2.0.0"] });
+    this.addRun({ repository: web, workflow: "release.yml", event: "push", ref: "v2.0.0", status: "in_progress", conclusion: null, createdAt: this.now() - 20_000 });
+    done(web, "ci.yml", "push", "main", "success", 30);
+
+    this.setRefs(mobile, { defaultBranch: "main", branches: ["main"], tags: ["v0.8.0"] });
+    done(mobile, "release.yml", "push", "v0.8.0", "failure", 5 * 24 * 60);
+    this.commit(mobile, "Bump the base image");
+
+    this.commit(site, "Add the pricing page");
+    this.commit(site, "Tighten the hero copy");
+    done(site, "ci.yml", "push", "main", "success", 3 * 60);
   }
 
   setWorkflows(repository: string, workflows: FakeWorkflow[]): void {

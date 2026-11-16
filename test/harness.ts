@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp, type App } from "../src/app";
 import { loadConfig } from "../src/config";
-import { FakeGitHub } from "../src/fake-github";
+import { DEMO_RELEASE_REPOSITORIES, FakeGitHub } from "../src/fake-github";
 import { Logger } from "../src/log";
 
 export const OPERATOR_TOKEN = "op-token-0123456789abcdef";
@@ -28,11 +28,11 @@ export class Clock {
 export type Harness = Awaited<ReturnType<typeof harness>>;
 
 /** A disposable database, a fake GitHub API, and a running app wired to both. */
-export function harness(opts: { start?: string; realTime?: boolean; repositories?: string[]; env?: Record<string, string> } = {}) {
+export function harness(opts: { start?: string; realTime?: boolean; repositories?: string[]; env?: Record<string, string>; /** Use the demo world (`FakeGitHub.demo`) and its Releases list. */ demo?: boolean } = {}) {
   const clock = new Clock(opts.start ?? "2026-11-02T12:00:00Z");
   const now = opts.realTime ? Date.now : clock.now;
   const repositories = opts.repositories ?? REPOS;
-  const fake = FakeGitHub.start(repositories, now);
+  const fake = opts.demo ? FakeGitHub.demo(now) : FakeGitHub.start(repositories, now);
   const dir = mkdtempSync(join(tmpdir(), "ghs-test-"));
   const logs: string[] = [];
   const env = {
@@ -52,6 +52,7 @@ export function harness(opts: { start?: string; realTime?: boolean; repositories
     return app;
   };
   let app = start();
+  if (opts.demo) for (const r of DEMO_RELEASE_REPOSITORIES) app.store.addReleaseRepository(r, now());
 
   async function call(method: string, path: string, body?: unknown, headers: Record<string, string> = {}) {
     const res = await app.fetch(

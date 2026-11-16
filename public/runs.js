@@ -30,10 +30,10 @@ const split = splitPage({
   back: "Back to runs",
   params: () => /** @type {Record<string, string>} */ (repository ? { repository } : {}),
   render,
-  changed(id) {
+  changed(id, fromHistory) {
     // Back or Forward can land on another repository's run.
     const wanted = new URLSearchParams(location.search).get("repository");
-    if (wanted && wanted !== repository) setRepository(wanted);
+    if (fromHistory && wanted && wanted !== repository) setRepository(wanted);
     known(id);
     logs.clear();
     void refresh();

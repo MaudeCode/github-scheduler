@@ -13,22 +13,13 @@ let h;
 const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: req => h.app.fetch(req) });
 const origin = `http://localhost:${server.port}`;
 const idp = await FakeOidc.start();
-h = harness({ realTime: true, env: {
+h = harness({ realTime: true, demo: true, env: {
   DISPATCH_TIMEOUT_SECONDS: "10",
   OIDC_ISSUER_URL: idp.issuer, OIDC_CLIENT_ID: idp.clientId, OIDC_CLIENT_SECRET: idp.clientSecret,
   PUBLIC_URL: origin, OIDC_ALLOWED_GROUPS: "admins",
 } });
 const schedule = await h.createSchedule({ name: "Talaria Nightly" });
 await h.call("POST", `/api/schedules/${schedule.id}/trigger`);
-h.fake.setWorkflows("example-org/api", [{ name: "Nightly", path: ".github/workflows/nightly.yml" }, { name: "Release", path: ".github/workflows/release.yml" }, { name: "CI", path: ".github/workflows/ci.yml" }]);
-const failed = h.fake.addRun({ repository: "example-org/api", workflow: "ci.yml", event: "push", ref: "main", status: "completed", conclusion: "failure", createdAt: Date.now() - 3_600_000 });
-h.fake.jobLogs.set(failed.id * 10 + 1, Array.from({ length: 200 }, (_, i) => `2026-11-16T12:00:${String(i % 60).padStart(2, "0")}.0000000Z line ${i} of a long build log that is wider than any phone screen`).join("\n") + "\nError: tests failed\n");
-h.fake.setRefs("example-org/api", { defaultBranch: "main", branches: ["main"], tags: ["v1.3.0", "v1.4.0"] });
-h.fake.addRun({ repository: "example-org/api", workflow: "release.yml", event: "push", ref: "v1.4.0", status: "completed", conclusion: "success", createdAt: Date.now() - 120_000 });
-h.fake.commit("example-org/api", "Show the next run in the schedule list");
-h.fake.commit("example-org/api", "Fix the history filter on narrow screens");
-for (const repository of ["example-org/api", "example-org/web"]) await h.call("POST", "/api/release-repositories", { repository });
-await h.call("POST", "/api/tokens", { name: "Factory integration agent", permissions: { read: "all", edit: "all", pause: "all", trigger: "all", delete: "all", attempts: "all", create: true }, repositories: ["example-org/api", "example-org/web"] });
 const sizes = [[382, 580], [594, 368], [385, 571], [669, 867], [951, 585], [1440, 900]];
 try {
   for (const [engine, type] of Object.entries({ chromium, webkit })) {
@@ -44,9 +35,12 @@ try {
       await page.goto(origin);
       await page.locator("#token").fill(OPERATOR_TOKEN);
       await Promise.all([page.waitForURL(origin + "/"), page.getByRole("button", { name: "Sign in", exact: true }).click()]);
+      // Every page in the navigation is checked, so a new page is covered the day it is added.
+      const paths = await page.locator(".side nav a").evaluateAll(links => links.map(a => a.getAttribute("href")));
+      assert(paths.length >= 5, "The navigation lists the pages");
       for (const [width, height] of sizes) {
         await page.setViewportSize({ width, height });
-        for (const path of ["/", "/history", "/runs", "/releases", "/tokens"]) {
+        for (const path of paths) {
           await page.goto(origin + path);
           const label = page.locator('nav [aria-current="page"] span');
           assert(await label.isVisible(), `${engine} ${width} ${path}: current page must have a visible label`);
@@ -68,7 +62,10 @@ try {
             assert.equal(insetBar?.y, 0, `${width} ${path}: reported insets moved navigation`);
             await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 0, right: 0, bottom: 0, left: 0 } });
           }
-          if (path === "/runs") await page.locator("#run-list a").first().waitFor();
+          if (path === "/runs") {
+            await page.locator("#run-repository").selectOption("example-org/api");
+            await page.locator("#run-list a").first().waitFor();
+          }
           if (path === "/releases") await page.locator("#release-list strong", { hasText: "v1.4" }).waitFor();
           await page.screenshot({ path: `${out}/${engine}-${width}-${path.slice(1) || "schedules"}.png`, fullPage: true });
           if (path === "/history") {
@@ -116,13 +113,13 @@ try {
         h.fake.latencyMs = 150;
         h.restart(); // Forget what the server last knew, as after a deploy.
         const emptyStates = () => page.evaluate(() => [...document.querySelectorAll("#runs-empty, #releases-empty")].filter((e) => !e.hidden).length);
-        await page.goto(origin + "/releases", { waitUntil: "commit" });
+        await page.goto(origin + "/releases?repository=example-org/api", { waitUntil: "commit" });
         await page.locator("#release-list a").first().waitFor();
-        assert((await page.locator("#release-list a").count()) === 2 && (await page.locator(".bone").count()) > 3, `${engine}: the first visit lists the repositories with placeholders for what GitHub has yet to say`);
+        assert((await page.locator("#release-list a").count()) > 1 && (await page.locator(".bone").count()) > 3, `${engine}: the first visit lists the repositories with placeholders for what GitHub has yet to say`);
         assert(await page.locator("#cut-button").isDisabled(), `${engine}: nothing is cut before GitHub has answered`);
         await page.screenshot({ path: `${out}/${engine}-slow-releases-first-visit.png` });
         await page.locator("#d-runs a").first().waitFor();
-        assert.equal(await page.locator(".bone").count(), 0, `${engine}: placeholders go once everything has arrived`);
+        await page.waitForFunction(() => !document.querySelector(".bone"), null, { timeout: 15_000 }).catch(() => assert.fail(`${engine}: placeholders go once everything has arrived`));
         await page.goto(origin + "/runs?repository=example-org/api", { waitUntil: "commit" });
         await page.locator("#run-list .skeleton").first().waitFor();
         assert.equal(await emptyStates(), 0, `${engine}: a loading run list is not an empty one`);
@@ -130,7 +127,7 @@ try {
         assert(await page.locator("#detail h2").isVisible(), `${engine}: the newest run shows from the list while its jobs load`);
         await page.locator("#detail .job").first().waitFor();
         // A return visit: both pages have their content before GitHub has answered anything.
-        for (const [path, content] of [["/releases", "#d-runs a"], ["/runs?repository=example-org/api", "#run-list a"]]) {
+        for (const [path, content] of [["/releases?repository=example-org/api", "#d-runs a"], ["/runs?repository=example-org/api", "#run-list a"]]) {
           const asked = h.fake.requests.length;
           await page.goto(origin + path, { waitUntil: "commit" });
           await page.locator(content).first().waitFor({ timeout: 100 });
@@ -151,6 +148,7 @@ try {
         await h.call("DELETE", "/api/release-repositories?repository=example-org/web");
         await page.goto(origin + "/releases?repository=example-org/api");
         await page.locator("#add-repository").click();
+        await page.locator("#adder-list input[type=search]").fill("web");
         await page.locator("#adder-list label", { hasText: "web" }).click();
         await page.locator("#adder-submit", { hasText: "Add 1" }).click();
         await page.locator("#release-list a", { hasText: "web" }).waitFor();

@@ -11,7 +11,7 @@ const wide = () => matchMedia("(min-width: 901px)").matches;
  * @param {string} options.param the URL parameter holding the choice, such as `schedule`
  * @param {string} options.back the back button's name on a phone, such as "Back to schedules"
  * @param {() => void} options.render draws the list and the detail for the current choice
- * @param {(id: string | null) => void} [options.changed] the choice changed (clicked, Back, or history): reset what belonged to the old one, start loading the new
+ * @param {(id: string | null, fromHistory: boolean) => void} [options.changed] the choice changed (clicked, or Back and Forward): reset what belonged to the old one, start loading the new. From history the URL's other parameters may have changed too.
  * @param {() => Record<string, string>} [options.params] other parameters the page keeps in its URL
  */
 export function splitPage({ param, back, render, changed, params }) {
@@ -33,14 +33,14 @@ export function splitPage({ param, back, render, changed, params }) {
   /** @param {string | number | null} id @param {boolean} [push] */
   function choose(id, push = false) {
     selected = id === null ? null : String(id);
-    changed?.(selected);
+    changed?.(selected, false);
     syncUrl(push);
     transition(draw);
   }
 
   window.addEventListener("popstate", () => {
     selected = new URLSearchParams(location.search).get(param);
-    changed?.(selected);
+    changed?.(selected, true);
     draw();
   });
 
