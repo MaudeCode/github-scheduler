@@ -19,6 +19,8 @@ let detail = null;
 const logs = new Map();
 /** @type {ReturnType<typeof setTimeout> | undefined} */
 let pollTimer;
+/** Whether the last successful read showed anything queued or in progress. A failed read keeps it, so a GitHub hiccup only delays the next poll. */
+let following = false;
 
 /** "45s", "3m 05s", "1h 12m". @param {string | null} from @param {string | null} [to] */
 function duration(from, to) {
@@ -148,10 +150,21 @@ function renderDetail() {
   pane.replaceChildren(back, head, facts, jobBlock);
 }
 
-/** Read the list again, and the chosen run, then keep following while anything can still change. */
+/** Read the list again, and the chosen run, then keep following while anything can still change, failed reads included. */
 async function load() {
   clearTimeout(pollTimer);
-  if (!repository) return renderList();
+  try {
+    await read();
+  } finally {
+    if (following) pollTimer = setTimeout(() => !document.hidden && void refresh(), POLL_MS);
+  }
+}
+
+async function read() {
+  if (!repository) {
+    following = false;
+    return renderList();
+  }
   const query = new URLSearchParams({ repository });
   const wanted = selectedId;
   const one = (/** @type {number} */ id) => api("GET", `/api/runs/${id}?${query}`).catch((err) => ({ error: err.message }));
@@ -167,8 +180,7 @@ async function load() {
   }
   renderList();
   renderDetail();
-  const following = runs.some((r) => r.active) || (detail && "run" in detail && detail.run.active);
-  if (following) pollTimer = setTimeout(() => !document.hidden && void refresh(), POLL_MS);
+  following = runs.some((r) => r.active) || Boolean(detail && "run" in detail && detail.run.active);
 }
 
 /** @param {string} value */
