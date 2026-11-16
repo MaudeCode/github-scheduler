@@ -1,6 +1,7 @@
 // @ts-check
 // The repositories the operator added, each with its latest release and what is unreleased. The chosen one shows
 // its unreleased commits, cuts a release (a tag on the default branch head) and follows the runs that tag started.
+import { listFilters } from "./ui/filters.js";
 import { splitPage } from "./ui/split.js";
 import { block, detailHead, hero } from "./ui/detail.js";
 import { api, following, keepAnswer, paintKept, recallAnswer, refresh, start } from "./lib/api.js";
@@ -31,8 +32,47 @@ const read = new Map();
 let awaitRunsUntil = 0;
 let cutting = "";
 
+/** What the Status filter's choices mean for a repository's release state. @type {Record<string, (v: any) => boolean>} */
+const STATUSES = {
+  unreleased: (v) => Boolean(v?.latest && v.unreleased),
+  failing: (v) => v?.runs[0]?.badge.tone === "error",
+  none: (v) => Boolean(v && !v.latest),
+};
+
+const filters = listFilters({
+  name: "release",
+  label: "Filter repositories",
+  mount: $("release-filter-mount"),
+  fields: [
+    {
+      key: "status",
+      label: "Status",
+      kind: "select",
+      any: "Any status",
+      options: [
+        { value: "unreleased", label: "Has unreleased commits" },
+        { value: "failing", label: "Last release failed" },
+        { value: "none", label: "No release yet" },
+      ],
+    },
+    { key: "q", label: "Search", kind: "search", placeholder: "Repository or organization" },
+  ],
+  sync: () => split.syncUrl(),
+  onChange: () => {
+    settle();
+    split.render();
+  },
+});
+
+/** Keep the choice among what is shown. A status can only be judged once a repository has been read, so until then a choice is kept. */
+const settle = () => split.settle(shown(), !filters.values.status || repositories.every((r) => views[r]));
+
+/** The listed repositories with the chosen status whose name contains the search text. */
+const shown = () => repositories.filter((r) => (!filters.values.status || STATUSES[filters.values.status]?.(views[r])) && filters.matches(r));
+
 const split = splitPage({
   param: "repository",
+  params: () => filters.params(),
   back: "Back to releases",
   render,
   changed() {
@@ -65,8 +105,10 @@ function syncForm() {
 function renderList() {
   $("releases-empty").hidden = repositories.length > 0;
   showCount("releases-count", repositories.length);
-  show($("release-list"), [repositories, split.selected, repositories.map((r) => [views[r], read.get(r)?.error])], () =>
-    repositories.map((r) => {
+  const listed = shown();
+  $("releases-none").hidden = !repositories.length || listed.length > 0;
+  show($("release-list"), [listed, split.selected, listed.map((r) => [views[r], read.get(r)?.error])], () =>
+    listed.map((r) => {
       const v = views[r];
       const error = read.get(r)?.error;
       const { li, a } = pickItem({
@@ -175,7 +217,7 @@ async function load(repository) {
 /** Read the chosen repository, and any row not read lately. True while the chosen one's runs can still change, or a new tag's runs are awaited. */
 async function readAll() {
   ({ repositories } = await api("GET", "/api/release-repositories"));
-  split.settle(repositories);
+  settle();
   split.render();
   const due = repositories.filter((r) => r === split.selected || Date.now() - (read.get(r)?.at ?? 0) > ROW_FRESH_MS);
   await Promise.all(due.map(load));
@@ -245,7 +287,7 @@ const first = start(following(readAll));
 repositories = first.repositories;
 // What the server last told anyone is newer than what this browser kept.
 views = { ...views, ...first.known };
-split.settle(repositories);
+settle();
 paintKept(split.render, () => {
   views = {};
   keepAnswer(KEPT, {});

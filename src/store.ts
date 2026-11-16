@@ -55,6 +55,8 @@ export type OccurrenceRow = {
   id: number;
   scheduleId: number;
   scheduleName: string;
+  /** The schedule's repository now; an attempt's own request says where it was dispatched. */
+  repository: string;
   kind: OccurrenceKind;
   scheduledAt: number;
   status: OccurrenceStatus;
@@ -193,7 +195,7 @@ const SCHEDULE_SELECT = `SELECT s.id, s.name, s.repository, s.workflow, s.ref, s
   s.created_by_token_id AS createdByTokenId, t.name AS creatorName, t.revoked_at AS creatorRevokedAt
   FROM schedules s LEFT JOIN api_tokens t ON t.id = s.created_by_token_id`;
 const TOKEN_COLUMNS = `id, name, permissions, repositories, limits, created_at AS createdAt, last_used_at AS lastUsedAt`;
-const OCCURRENCE_COLUMNS = `o.id, o.schedule_id AS scheduleId, s.name AS scheduleName, o.kind, o.scheduled_at AS scheduledAt,
+const OCCURRENCE_COLUMNS = `o.id, o.schedule_id AS scheduleId, s.name AS scheduleName, s.repository, o.kind, o.scheduled_at AS scheduledAt,
   o.status, o.retry_at AS retryAt, o.created_at AS createdAt`;
 const ATTEMPT_COLUMNS = `a.id, a.occurrence_id AS occurrenceId, a.state, a.request, a.created_at AS createdAt,
   a.finished_at AS finishedAt, a.http_status AS httpStatus, a.error, a.run_id AS runId, a.run_url AS runUrl,
@@ -540,6 +542,11 @@ export class Store {
       )
       .all(maxChecks, now - minIntervalMs, limit)
       .map((r) => attempt(r as Raw));
+  }
+
+  /** How many attempts wait for someone to say whether GitHub created a run. */
+  countAttemptsNeedingReview(): number {
+    return (this.db.query("SELECT COUNT(*) AS n FROM attempts WHERE state = 'unknown'").get() as { n: number }).n;
   }
 
   linkedRunIds(): Set<number> {

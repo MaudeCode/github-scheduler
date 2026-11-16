@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { MINUTE, OPERATOR_TOKEN, harness, type Harness } from "./harness";
+import { MINUTE, OPERATOR_TOKEN, REPOS, harness, type Harness } from "./harness";
 
 let h: Harness;
 let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
@@ -66,16 +66,33 @@ describe("the /history filter", () => {
   test("a schedule ID in the URL selects it, and its history is the first paint", async () => {
     const { a } = await twoSchedules();
     const first = firstView((await h.call("GET", `/history?schedule=${a.id}`)).text);
-    expect(first.filter).toBe(a.id);
     expect(first.occurrences.map((o: { scheduleName: string }) => o.scheduleName)).toEqual(["A"]);
     expect(names(first.schedules)).toEqual(["A", "B"]);
   });
 
   test.each(["", "?schedule=", "?schedule=999", "?schedule=abc", "?schedule=-1"])("%p shows all history", async (query) => {
     await twoSchedules();
-    const first = firstView((await h.call("GET", `/history${query}`)).text);
-    expect(first.filter).toBeNull();
-    expect(first.occurrences).toHaveLength(2);
+    expect(firstView((await h.call("GET", `/history${query}`)).text).occurrences).toHaveLength(2);
+  });
+
+  test("history narrows by repository and by how the dispatch turned out, in the first paint and in the API alike", async () => {
+    h = harness();
+    const api = await h.createSchedule({ name: "Api" });
+    const web = await h.createSchedule({ name: "Web", repository: REPOS[1] });
+    h.fake.faults.dispatch.push({ kind: "status", status: 422, body: { message: "No ref found" } });
+    for (const s of [api, web]) await h.call("POST", `/api/schedules/${s.id}/trigger`); // Api is rejected, Web accepted
+    const shown = async (query: string) => {
+      const page = firstView((await h.call("GET", `/history?${query}`)).text).occurrences.map((o: { scheduleName: string }) => o.scheduleName);
+      const listed = (await h.call("GET", `/api/occurrences?${query}`)).body.occurrences.map((o: { scheduleName: string }) => o.scheduleName);
+      expect([query, listed]).toEqual([query, page]);
+      return page;
+    };
+    expect(await shown(`repository=${REPOS[1].toUpperCase()}`)).toEqual(["Web"]);
+    expect(await shown("outcome=attention")).toEqual(["Api"]);
+    expect(await shown(`outcome=attention&repository=${REPOS[1]}`)).toEqual([]);
+    expect(await shown("outcome=sideways")).toEqual(["Web", "Api"]);
+    const [rejected] = (await h.call("GET", "/api/occurrences?outcome=attention")).body.occurrences;
+    expect(rejected).toMatchObject({ repository: REPOS[0], outcome: "attention" });
   });
 });
 

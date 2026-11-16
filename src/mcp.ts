@@ -73,7 +73,12 @@ const TOOLS: Record<string, Tool> = {
   list_occurrences: {
     route: "GET /api/occurrences",
     description: "Dispatch history, newest first.",
-    properties: { scheduleId: ID, limit: { type: "integer", minimum: 1, maximum: 500, description: "Defaults to 100" } },
+    properties: {
+      scheduleId: ID,
+      repository: REPOSITORY,
+      outcome: { type: "string", enum: ["attention", "pending", "ok"], description: "attention: rejected, missed, unknown or the workflow failed; pending: still going; ok: went fine" },
+      limit: { type: "integer", minimum: 1, maximum: 500, description: "Defaults to 100" },
+    },
     readOnly: true,
   },
   reconcile_attempt: { route: "POST /api/attempts/:id/reconcile", description: "Look for the run of an unknown or unlinked accepted attempt.", ...byId },

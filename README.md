@@ -169,11 +169,11 @@ All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's ses
 | `POST /api/schedules/:id/pause` / `resume` | Pause or resume. |
 | `POST /api/schedules/:id/trigger` | Dispatch now; returns the occurrence with its attempt. An API token can get `429` from its [trigger limit](#api-tokens). |
 | `DELETE /api/schedules/:id` | Delete the schedule and its history. |
-| `GET /api/occurrences?scheduleId=&limit=` | History, newest first (default 100, max 500). |
+| `GET /api/occurrences?scheduleId=&repository=&outcome=&limit=` | History, newest first (default 100, max 500), optionally of one schedule, of the schedules in one repository, and with one `outcome`: `attention` (rejected, missed, unknown, or the workflow failed), `pending` (still going) or `ok`. Each occurrence carries its `repository` and `outcome`. An outcome filter looks through the newest 500 dispatches. |
 | `GET /api/events` | Server-sent events: a `change` event after anything is written (an API write or a scheduler tick that changed state). The UI reloads its lists on each one. |
 | `POST /api/attempts/:id/reconcile` | Look for the run of an unknown or unlinked accepted attempt. |
 | `POST /api/attempts/:id/resolve` | Body `{"outcome":"not_dispatched"}` or `{"outcome":"dispatched","runId":123}`. |
-| `GET /api/runs?repository=&workflow=&branch=&event=&limit=` | Recent [workflow runs](#following-runs) of every workflow in the repository, newest first (default 30, max 100). `workflow` is a file name or ID. |
+| `GET /api/runs?repository=&workflow=&branch=&event=&limit=` | Recent [workflow runs](#following-runs) of every workflow in the repository, newest first (default 30, max 100). `workflow` is a file name or ID. With no `repository`: the newest runs across every repository the caller can reach (default 50, max 100; the other filters do not apply), with `unavailable` naming any repository GitHub did not answer for. Each repository's list is then reused for a minute, or 8 seconds while a run there is in progress. Every run carries its `repository`. |
 | `GET /api/runs/:id?repository=` | One run and the jobs of its latest attempt, with their steps. |
 | `GET /api/jobs/:id/log?repository=` | A finished job's log as `text/plain`, at most its last 512 KB. `409` while the job is still running; `503` with `Retry-After` while four other logs are downloading. |
 | `GET /api/releases?repository=` | What a [release](#cutting-releases) would start from: `defaultBranch`, `head` (`sha`, first line of `message`, `committedAt`, `url`), `latest` release tag and its `url`, `unreleased` commit count with the newest 20 `commits` (`sha`, `message`, `author`, `committedAt`, `url`) and `compareUrl`, suggested `next` `patch`, `minor` and `major` tags, and the `runs` the latest tag started. |
@@ -277,10 +277,10 @@ Lowering a limit doesn't change existing schedules, which keep running. It appli
 | `resume_schedule(id)` | `POST /api/schedules/:id/resume` |
 | `trigger_schedule(id)` | `POST /api/schedules/:id/trigger` |
 | `delete_schedule(id)` | `DELETE /api/schedules/:id` |
-| `list_occurrences(scheduleId?, limit?)` | `GET /api/occurrences` |
+| `list_occurrences(scheduleId?, repository?, outcome?, limit?)` | `GET /api/occurrences` |
 | `reconcile_attempt(id)` | `POST /api/attempts/:id/reconcile` |
 | `resolve_attempt(id, outcome, runId?)` | `POST /api/attempts/:id/resolve` |
-| `list_runs(repository, workflow?, branch?, event?, limit?)` | `GET /api/runs` |
+| `list_runs(repository?, workflow?, branch?, event?, limit?)` | `GET /api/runs` |
 | `get_run(id, repository)` | `GET /api/runs/:id` |
 | `get_job_log(id, repository)` | `GET /api/jobs/:id/log` |
 | `get_release(repository)` | `GET /api/releases` |
@@ -288,9 +288,13 @@ Lowering a limit doesn't change existing schedules, which keep running. It appli
 
 `/api/events` and `/api/tokens` have no tools. There are no MCP resources, prompts or subscriptions, and no MCP OAuth.
 
+## Finding things
+
+Every list (Schedules, History, Runs, Releases) has a filter button beside its heading. It holds a repository picker wherever the rows belong to repositories, a picker for the states people look for (a schedule that is paused or whose last dispatch needs attention; a dispatch that needs attention, is in progress or went fine; a run that is running, failed or succeeded; a repository with unreleased commits or a failed release), and a search box. Active filters show as chips under the heading, each removing its filter, and they are part of the page's address, so a link or a reload keeps them. Repository names link to that repository's runs, and the History link in the navigation counts the dispatches waiting for review.
+
 ## Following runs
 
-The Runs page (`/runs`) follows workflow runs without leaving Scheduler: every workflow and event in a repository, not only the runs Scheduler dispatched. Choose a repository, then a run, to see its status, event, branch or tag, commit and duration, and each job of its latest attempt with its steps. "Show log" loads a finished job's log, scrolled to its end. While anything shown is queued or in progress, the page reads it again every 10 seconds, and stops once everything has finished or the page is hidden. Run links on History and the schedule detail open here; "Open on GitHub" is one click away. `?repository=&run=` keeps the choice in the URL.
+The Runs page (`/runs`) follows workflow runs without leaving Scheduler: every workflow and event in every repository the GitHub App is installed on, newest first, not only the runs Scheduler dispatched. Its filter button narrows the list to one repository, to a status, or by search. Choose a run to see its status, event, branch or tag, commit and duration, and each job of its latest attempt with its steps. "Show log" loads a finished job's log, scrolled to its end. While anything shown is queued or in progress, the page reads it again every 10 seconds, and stops once everything has finished or the page is hidden. Run links on History and the schedule detail open here; "Open on GitHub" is one click away. `?repository=&run=` keeps the choice in the URL.
 
 Runs, jobs and logs are read from GitHub on every request with the same Actions token that dispatches, so the App needs no extra permission. GitHub hands a log out as a redirect to short-lived storage; Scheduler fetches it without its token and streams it through a 512 KB tail buffer, so a long log costs no more memory than a short one. At most four logs download at once. GitHub's REST API has no log for a job still running.
 

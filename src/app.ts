@@ -6,7 +6,7 @@ import { GitHubClient, GitHubError, LOG_LIMIT_BYTES, type WorkflowRun } from "./
 import { Logger } from "./log";
 import { createMcp } from "./mcp";
 import { CALLBACK_PATH, Oidc } from "./oidc";
-import { jobView, occurrenceViews, runView, scheduleView, tokenView } from "./projection";
+import { OUTCOMES, jobView, occurrenceViews, runView, scheduleView, tokenView, type Outcome } from "./projection";
 import { TIME_ZONES, occurrences, parseCron, runsCloserThan } from "./cron";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
 import { Store, type Permissions, type ScheduleFields, type ScheduleRow, type TokenRow } from "./store";
@@ -51,6 +51,8 @@ function signedInDocument(returnTo: string): string {
 /** Comment lines on the event stream, so neither Bun's idle timeout nor a proxy closes a quiet stream. */
 const HEARTBEAT_MS = 5_000;
 const HISTORY_LIMIT = 100;
+/** How far back a history filtered by outcome looks. */
+const HISTORY_SCAN = 500;
 const RUNS_LIMIT = 30;
 /** Across every repository: how many runs are listed, and how many of each repository's newest are considered. */
 const ALL_RUNS_LIMIT = 50;
@@ -407,12 +409,30 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return principal.kind === "token" ? all.filter((s) => canRead(principal.token, s)) : all;
   };
   const schedulesView = (rows = store.listSchedules()) => rows.map((s) => scheduleView(store, s));
-  const historyView = (scheduleIds?: number[], limit = HISTORY_LIMIT) => occurrenceViews(store, store.listOccurrences({ scheduleIds, limit }));
+  /**
+   * Dispatch history, newest first, of the given schedules (all of them when undefined), narrowed to a repository
+   * and to how the dispatch turned out. An outcome is not a stored column, so that filter looks through the newest
+   * `HISTORY_SCAN` dispatches.
+   */
+  function historyView(scheduleIds?: number[], limit = HISTORY_LIMIT, filter: { repository?: string; outcome?: Outcome } = {}) {
+    const { repository, outcome } = filter;
+    if (repository) {
+      const inRepository = store.listSchedules().filter((s) => s.repository.toLowerCase() === repository.toLowerCase()).map((s) => s.id);
+      scheduleIds = scheduleIds ? scheduleIds.filter((i) => inRepository.includes(i)) : inRepository;
+    }
+    const views = occurrenceViews(store, store.listOccurrences({ scheduleIds, limit: outcome ? HISTORY_SCAN : limit }));
+    return outcome ? views.filter((o) => o.outcome === outcome).slice(0, limit) : views;
+  }
 
-  /** The schedule a /history URL selects; anything that names no schedule selects all of them. */
-  function historyFilter(url: URL): number | null {
-    const scheduleId = Number(url.searchParams.get("schedule"));
-    return Number.isSafeInteger(scheduleId) && scheduleId > 0 && store.getSchedule(scheduleId) ? scheduleId : null;
+  /** The filters a history request carries: `schedule` on the page, `scheduleId` in the API, and `repository` and `outcome` in both. */
+  function historyFilter(params: URLSearchParams, scheduleKey: "schedule" | "scheduleId") {
+    const scheduleId = Number(params.get(scheduleKey));
+    const outcome = params.get("outcome");
+    return {
+      scheduleId: Number.isSafeInteger(scheduleId) && scheduleId > 0 && store.getSchedule(scheduleId) ? scheduleId : null,
+      repository: params.get("repository")?.trim() || undefined,
+      outcome: OUTCOMES.find((o) => o === outcome),
+    };
   }
 
   /** The signed-in pages in navigation order. `data` is what the page shows, so its first paint needs no request. */
@@ -423,8 +443,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       label: "History",
       icon: "history",
       data(url) {
-        const filter = historyFilter(url);
-        return { schedules: schedulesView(), filter, occurrences: historyView(filter === null ? undefined : [filter]) };
+        const { scheduleId, ...filter } = historyFilter(url.searchParams, "schedule");
+        return { schedules: schedulesView(), occurrences: historyView(scheduleId === null ? undefined : [scheduleId], HISTORY_LIMIT, filter) };
       },
     },
     // Runs come from GitHub, so the page asks for them after its first paint.
@@ -439,9 +459,11 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
 
   /** The sidebar of every signed-in page. */
   function header(current: string, session: string): string {
+    // What is waiting for a person is counted on the page that deals with it.
+    const waiting: Record<string, number> = { "/history": store.countAttemptsNeedingReview() };
     const links = Object.entries(PAGES).map(
       // The name is on the link itself, so it survives the narrow widths where the stylesheet hides the label.
-      ([path, { label, icon }]) => `<a href="${path}" aria-label="${label}" title="${label}"${path === current ? ' aria-current="page"' : ""}><svg aria-hidden="true"><use href="#i-${icon}"></use></svg><span>${label}</span></a>`,
+      ([path, { label, icon }]) => `<a href="${path}" aria-label="${label}" title="${label}"${path === current ? ' aria-current="page"' : ""}><svg aria-hidden="true"><use href="#i-${icon}"></use></svg><span>${label}</span>${waiting[path] ? `<b class="nav-count" title="${waiting[path]} waiting for review">${waiting[path]}</b>` : ""}</a>`,
     );
     return `<aside class="side"><a class="brand" href="/"><svg aria-hidden="true"><use href="#i-calendar-sync"></use></svg><h1>${TITLE}</h1></a><nav aria-label="Pages">${links.join("")}</nav><div class="session"><span id="signed-in-as">${escapeHtml(session)}</span><form method="post" action="/logout"><button type="submit" class="icon quiet" aria-label="Sign out" title="Sign out"><svg aria-hidden="true"><use href="#i-log-out"></use></svg></button></form><span id="version">${RELEASE.test(config.version) ? `<a href="https://github.com/MaudeCode/github-scheduler/releases/tag/v${config.version}">v${config.version}</a>` : `v${escapeHtml(config.version)}`}</span></div></aside>`;
   }
@@ -694,9 +716,10 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       const limit = limitParam(url, HISTORY_LIMIT, 500);
       authorize(principal, "read");
       const requested = scheduleParam ? [id(scheduleParam)] : undefined;
-      if (principal.kind === "operator") return json({ occurrences: historyView(requested, limit) });
+      const { scheduleId: _, ...filter } = historyFilter(url.searchParams, "scheduleId");
+      if (principal.kind === "operator") return json({ occurrences: historyView(requested, limit, filter) });
       const readable = readableSchedules(principal).map((s) => s.id);
-      return json({ occurrences: historyView(requested?.filter((i) => readable.includes(i)) ?? readable, limit) });
+      return json({ occurrences: historyView(requested?.filter((i) => readable.includes(i)) ?? readable, limit, filter) });
     }
 
     if (resource === "attempts" && parts.length === 3 && method === "POST") {

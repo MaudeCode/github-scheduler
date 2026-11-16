@@ -1,4 +1,6 @@
 // @ts-check
+import { repositoryChoices, repositoryLink } from "./ui/repositories.js";
+import { listFilters } from "./ui/filters.js";
 import { splitPage } from "./ui/split.js";
 import { Combobox } from "./ui/combobox.js";
 import { pickItem, skeletonItems } from "./ui/list.js";
@@ -209,7 +211,29 @@ function previewCron() {
   }, 250);
 }
 
-const split = splitPage({ param: "schedule", back: "Back to schedules", render: renderPanes });
+const filters = listFilters({
+  name: "schedule",
+  label: "Filter schedules",
+  mount: $("schedule-filter-mount"),
+  fields: [
+    { key: "repository", label: "Repository", kind: "select", any: "All repositories" },
+    {
+      key: "state",
+      label: "State",
+      kind: "select",
+      any: "Any state",
+      options: [
+        { value: "active", label: "Active" },
+        { value: "paused", label: "Paused" },
+        { value: "attention", label: "Last dispatch needs attention" },
+      ],
+    },
+    { key: "q", label: "Search", kind: "search", placeholder: "Name or workflow" },
+  ],
+  sync: () => split.syncUrl(),
+  onChange: () => renderSchedules(),
+});
+const split = splitPage({ param: "schedule", back: "Back to schedules", render: renderPanes, params: () => filters.params() });
 /** The schedule shown in the detail pane. */
 const chosen = () => schedules.find((s) => String(s.id) === split.selected);
 let detailLoad = 0;
@@ -247,9 +271,17 @@ const byNextRun = (/** @type {any} */ a, /** @type {any} */ b) => Number(!a.next
 const sorted = () => [...schedules].sort(byNextRun);
 
 /** The schedules whose name, repository or workflow contains the filter text. */
+/** What the State filter's choices mean for a schedule. @type {Record<string, (s: any) => boolean>} */
+const STATES = {
+  active: (s) => s.enabled,
+  paused: (s) => !s.enabled,
+  attention: (s) => s.lastOccurrence?.outcome === "attention",
+};
+
+/** The schedules in the chosen repository and state whose name, repository or workflow contains the search text. */
 function filtered() {
-  const q = /** @type {HTMLInputElement} */ ($("schedule-filter")).value.trim().toLowerCase();
-  return sorted().filter((s) => !q || `${s.name} ${s.repository} ${s.workflow}`.toLowerCase().includes(q));
+  const { repository, state } = filters.values;
+  return sorted().filter((s) => (!repository || sameName(s.repository, repository)) && (!state || STATES[state]?.(s)) && filters.matches(`${s.name} ${s.repository} ${s.workflow}`));
 }
 
 function renderList() {
@@ -305,6 +337,7 @@ async function renderDetail() {
   cronSub.append(el("code", s.cron));
   fact("Runs", phrase ? [phrase, cronSub] : [el("code", s.cron)]);
   fact("Time zone", [s.timezone]);
+  fact("Repository", [repositoryLink(s.repository)]);
   fact("State", [badge(s.state)]);
   if (s.createdByToken) {
     const tokenLink = el("a", s.createdByToken.name);
@@ -350,8 +383,9 @@ async function renderDetail() {
 }
 
 function renderSchedules() {
-  // A schedule deleted elsewhere falls back to the list; beside the list the soonest schedule shows until one is chosen.
-  split.settle(sorted().map((s) => s.id));
+  filters.setOptions("repository", repositoryChoices([...new Set(schedules.map((s) => s.repository))]));
+  // A schedule deleted elsewhere, or filtered out, falls back to the list; beside the list the soonest shown is chosen.
+  split.settle(filtered().map((s) => s.id));
   split.render();
 }
 
@@ -410,7 +444,6 @@ function init() {
     void loadRepositoryOptions("", "");
   });
   for (const b of document.querySelectorAll("#new-schedule, [data-new-schedule]")) b.addEventListener("click", () => openEditor());
-  $("schedule-filter").addEventListener("input", renderList);
   void loadEditorOptions().catch((err) => notify(err.message, true));
 }
 

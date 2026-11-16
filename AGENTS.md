@@ -28,6 +28,8 @@ bun run dev                # http://localhost:8080, token demo-operator-token, r
 
 - **Shared UI comes from `public/ui/`**, data and lifecycle from `public/lib/`. A page file (`public/<page>.js`) holds what only that page knows. When two pages need the same thing, it moves to `ui/` or `lib/` in that change, and `DESIGN.md` gains its line.
 - **A list-and-detail page is a `splitPage`** (`ui/split.js`): it owns the choice, the URL, history, the phone's back button and the wide-screen default. Rows are `pickItem`.
+- **Every list has filters**, made by `listFilters` (`ui/filters.js`): a repository field wherever rows belong to a repository, a facet for the states people ask about, and search. The page's markup holds only a mount point for the button.
+- **Things link to each other**: a repository name is a `repositoryLink`, a run is a `runLink`, a schedule's name links to the schedule. Someone looking at one thing reaches the related ones in one click.
 - **Every state is drawn**: loading is a skeleton in the shape of the content (`skeletonItems`, `skeletonList`, `bone`), empty is one line and the action, an error names the cause. "Empty" is shown only after a load says so.
 - **Paint what is known first**: the server embeds what it has in the page (`data` in `PAGES`, `src/app.ts`), the browser keeps its last answer (`recall`/`keep`), and fresh data replaces it through `show()`, which leaves the DOM alone when nothing changed.
 - **Messages go through `notify()`**; it floats, so nothing below it moves.

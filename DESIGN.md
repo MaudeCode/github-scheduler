@@ -22,7 +22,9 @@ Every piece of shared UI has one implementation. Find it here and call it; if wh
 | Detail pane: head with actions, hero, facts, titled block | `detailHead`, `hero`, `factList`, `block` | `ui/detail.js` |
 | Dialog frame, dialog holding a form | `dialogChrome`, `formDialog` | `ui/dialog.js` |
 | Searchable dropdown | `Combobox` | `ui/combobox.js` |
-| Repository select grouped by organization, repository checkbox picker | `loadRepositoryChoice`, `repositoryPicker` | `ui/repositories.js` |
+| A list's filters: the button, its panel of fields, the chips, the URL | `listFilters` | `ui/filters.js` |
+| A panel opened under its button | `attachPopover`, `markFilter` | `ui/popover.js` |
+| Repositories as filter choices, the installed list, a repository checkbox picker, a repository name linking to its runs | `repositoryChoices`, `installedRepositories`, `repositoryPicker`, `repositoryLink` | `ui/repositories.js` |
 | Table cell with its phone label, row actions | `cell`, `rowActions` | `ui/table.js` |
 | One dispatch on a timeline | `dispatchItem` | `ui/timeline.js` |
 | API call, page start and live reload, follow GitHub every 10 s | `api`, `start`, `refresh`, `following` | `lib/api.js` |
@@ -72,6 +74,8 @@ Page width `--page` is 1200 px, left aligned.
 - **Widths that must work**: 382 px wide and 368 px tall are the floor (a foldable's outer display), 385 px is a foldable split-view column, and 951 × 585 is an unfolded foldable in landscape. Every phone layout is checked at those before it ships.
 - **Plain page** `.page`: heading row `.page-head` (an `h2` with an optional `.count`, and the page's one primary action or filter on the right), then content. History and Tokens.
 - **Split page** `.split`: a 320 px `.list-pane` beside a `.detail-pane`, run by `splitPage`. Schedules, Runs and Releases. On a phone one pane shows at a time; `.has-selection` on the split picks the detail, and a `.back` button returns to the list. Beside the list, the first item shows until one is chosen. The choice lives in the URL.
+- **Filters**: every list has one small filter button (`listFilters`) beside its heading, against the page's primary action when it has one. It opens a panel (`.popover-panel`) of fields, a select per facet and a search box last, and opening it moves nothing. While a filter is on, the button is tinted and a row of `.filter-chips` under the heading names each one; a chip removes its filter. Filters live in the URL, so a link or a reload keeps them. A list is filtered by repository wherever its rows belong to one. The server narrows what it alone can (History by schedule, repository and outcome; Runs by repository); the rest narrows what is already on the page.
+- **Counts in the navigation**: `.nav-count` on a page's link says how many things there wait for a person (History: dispatches needing review). With the labels hidden it is a mark on the icon's corner.
 - **Notification** `#status`, shown by `notify()`: a popover at the bottom centre of the screen, above the page and any open dialog, so nothing under it moves. An accent edge for confirmations, which go after six seconds; an error edge and text for errors, which stay until replaced or clicked.
 - **Loading**: `.bone` bars and `.skeleton` rows stand where content will be, at its size, and pulse gently. A region still loading is `aria-busy`. An empty state shows only once a load has said there is nothing.
 - **Transitions**: pages cross-fade over 140 ms with the sidebar held still (`@view-transition`), and choosing from a pick list fades the panes (`transition()`). Both are off under `prefers-reduced-motion`, and a browser without view transitions swaps at once.
@@ -79,7 +83,7 @@ Page width `--page` is 1200 px, left aligned.
 
 ## Schedules page
 
-- **Pick list** `.pick-list`: a `.list-filter` search box, then one link per schedule, sorted by next run with paused ones last (under 520 px the next run sits under the name). A dot in the tone of the last dispatch (or the state when there is none), the name, repository and cron sentence under it, and the next run on the right. The chosen one is tinted accent-soft and carries `aria-current`. The URL's `?schedule=` holds the choice, so reloads and shared links keep it; on a wide screen the soonest schedule shows until one is chosen.
+- **Pick list** `.pick-list`: one link per schedule, sorted by next run with paused ones last (under 520 px the next run sits under the name). A dot in the tone of the last dispatch (or the state when there is none), the name, repository and cron sentence under it, and the next run on the right. The chosen one is tinted accent-soft and carries `aria-current`. The URL's `?schedule=` holds the choice, so reloads and shared links keep it; on a wide screen the soonest schedule shows until one is chosen.
 - **Detail pane**: `.detail-head` (name, repository · workflow @ ref, and the `.toolbar` with Run now, Pause or Resume, Edit, Delete), then the `.hero` (the label "Next run", the relative time at `--text-hero`, and the absolute time in the schedule's zone and the browser's), then `.facts` (a `dl` of Runs, Time zone, State, Created by, Inputs), then the `.block`s Upcoming (the next three runs from the cron preview API) and Recent dispatches (a compact timeline with a link to the full history).
 
 ## Runs page

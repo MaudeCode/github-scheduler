@@ -67,6 +67,9 @@ export function jobView(j: WorkflowJob) {
   return { ...j, badge: workflowBadge(j.status, j.conclusion), steps: j.steps.map((s) => ({ ...s, badge: workflowBadge(s.status, s.conclusion) })) };
 }
 
+export const OUTCOMES = ["attention", "pending", "ok"] as const;
+export type Outcome = (typeof OUTCOMES)[number];
+
 export type AttemptView = ReturnType<typeof attemptView>;
 
 function occurrenceView(o: OccurrenceRow, attempts: AttemptRow[]) {
@@ -80,10 +83,15 @@ function occurrenceView(o: OccurrenceRow, attempts: AttemptRow[]) {
         : latest
           ? { label: latest.dispatch.label, tone: latest.dispatch.tone }
           : { label: "Queued", tone: "pending" as Tone };
+  // How a dispatch turned out, in the three ways a person filters by: it needs attention, it is still going, or it is fine.
+  const tones = [summary.tone, latest?.workflow?.tone];
+  const outcome: Outcome = tones.includes("error") || tones.includes("warn") ? "attention" : tones.includes("pending") ? "pending" : "ok";
   return {
     id: o.id,
     scheduleId: o.scheduleId,
     scheduleName: o.scheduleName,
+    repository: o.repository,
+    outcome,
     trigger: o.kind,
     scheduledAt: iso(o.scheduledAt),
     status: o.status,

@@ -1,43 +1,26 @@
 // @ts-check
 // Choosing repositories: the grouped select and the checkbox picker.
-import { api, keepAnswer, recall, recallAnswer } from "../lib/api.js";
+import { api, keepAnswer, recallAnswer } from "../lib/api.js";
 import { groupRepositories, repositoryName, sameName } from "../lib/format.js";
 import { checkbox, el } from "./elements.js";
 
 const REPOSITORIES = "repositories";
 
+/** Repositories as the choices of a filter's select, under their organizations. @param {string[]} listed */
+export const repositoryChoices = (listed) => groupRepositories(listed).map(({ owner, repositories }) => ({ group: owner, options: repositories.map((r) => ({ value: r, label: repositoryName(r) })) }));
+
 /**
- * Fill a repository `select`, organizations as groups, and call `pick` with the one the URL's `?repository=` names,
- * else the one last chosen on this page, else the first. The list kept from the last visit is used at once, so
- * `pick` runs before this returns; the list is then read again, and `pick` runs again only if the choice changed.
- * @param {HTMLSelectElement} select @param {string} key where the page keeps its choice @param {(repository: string) => void} pick
- * @param {{ all?: string }} [options] all: the label of a first option meaning every repository (value ""), which is then the default
+ * The repositories the GitHub App is installed on, for a picker. `use` is given the list kept from the last visit
+ * at once, when there is one, and then the list as GitHub has it now.
+ * @param {(repositories: string[]) => void} use
  */
-export async function loadRepositoryChoice(select, key, pick, { all } = {}) {
-  const fill = (/** @type {string[]} */ listed) => {
-    // What the select shows now wins, whether an earlier fill picked it or the person has since chosen another.
-    const before = select.value;
-    select.replaceChildren(
-      ...(all === undefined ? [] : [new Option(all, "")]),
-      ...groupRepositories(listed).map(({ owner, repositories }) => {
-        const group = document.createElement("optgroup");
-        group.label = owner;
-        group.append(...repositories.map((r) => new Option(repositoryName(r), r)));
-        return group;
-      }),
-    );
-    if (!listed.length && all === undefined) select.replaceChildren(new Option("No repositories", ""));
-    const wanted = [before, new URLSearchParams(location.search).get("repository") ?? "", recall(key) ?? ""].find((w) => w && listed.some((r) => sameName(r, w)));
-    const choice = listed.find((r) => sameName(r, wanted ?? "")) ?? (all === undefined ? (listed[0] ?? "") : "");
-    select.value = choice;
-    if (choice !== before) pick(choice);
-  };
+export async function installedRepositories(use) {
   const kept = recallAnswer(REPOSITORIES);
-  if (Array.isArray(kept) && kept.length) fill(kept);
+  if (Array.isArray(kept) && kept.length) use(kept);
   const meta = await api("GET", "/api/meta");
   if (meta.repositoriesError) throw new Error(meta.repositoriesError);
   keepAnswer(REPOSITORIES, meta.repositories);
-  fill(meta.repositories);
+  use(meta.repositories);
 }
 
 /** One organization: a checkbox and a count for all of it, then a checkbox per repository. @param {ReturnType<typeof groupRepositories>[number]} group @param {string[]} chosen @param {string[] | null} installed */
@@ -115,4 +98,12 @@ export function repositoryPicker(list, options, chosen, installed = null) {
   });
   list.replaceChildren(filter, ...groupRepositories(options).map((g) => repositoryGroup(g, chosen, installed)), el("p", "No matches", "field-hint none"));
   filterRepositories(list, "");
+}
+
+/** A repository's name as a link to its runs, the place to see what it is doing. @param {string} repository */
+export function repositoryLink(repository) {
+  const a = el("a", repository);
+  a.href = `/runs?${new URLSearchParams({ repository })}`;
+  a.title = `Runs in ${repository}`;
+  return a;
 }

@@ -1,21 +1,15 @@
 // @ts-check
 // Workflow runs of one repository, and the chosen run's jobs, steps and logs, read from GitHub through /api.
-import { attachPopover, markFilter } from "./ui/popover.js";
-import { api, following, keep, keepAnswer, paintKept, recall, recallAnswer, refresh, start } from "./lib/api.js";
-import { duration, plural, repositoryName, when } from "./lib/format.js";
+import { installedRepositories, repositoryChoices, repositoryLink } from "./ui/repositories.js";
+import { listFilters } from "./ui/filters.js";
+import { api, following, keepAnswer, paintKept, recallAnswer, refresh, start } from "./lib/api.js";
+import { duration, plural, when } from "./lib/format.js";
 import { block, detailHead, factList } from "./ui/detail.js";
 import { $, badge, el, githubLink, relativeEl, show, textButton, toneDot } from "./ui/elements.js";
 import { runItem, skeletonItems, skeletonList } from "./ui/list.js";
 import { notify } from "./ui/notify.js";
-import { loadRepositoryChoice } from "./ui/repositories.js";
 import { splitPage } from "./ui/split.js";
 
-const repositorySelect = /** @type {HTMLSelectElement} */ ($("run-repository"));
-const filter = /** @type {HTMLInputElement} */ ($("run-filter"));
-const filterButton = /** @type {HTMLButtonElement} */ ($("run-filter-button"));
-attachPopover(filterButton, $("run-filters"));
-/** The last repository chosen here, so the page reopens on it. */
-const REMEMBERED = "runs.repository";
 /** The last list each visit showed, so the next one paints at once. */
 const KEPT = "runs.view";
 
@@ -32,15 +26,43 @@ const seen = new Map();
 /** Open logs by job ID. The element is kept across reloads, so its scroll position survives them. @type {Map<number, HTMLPreElement>} */
 const logs = new Map();
 
+const filters = listFilters({
+  name: "run",
+  label: "Filter runs",
+  mount: $("run-filter-mount"),
+  fields: [
+    { key: "repository", label: "Repository", kind: "select", any: "All repositories" },
+    {
+      key: "status",
+      label: "Status",
+      kind: "select",
+      any: "Any status",
+      options: [
+        { value: "pending", label: "Running" },
+        { value: "error", label: "Failed" },
+        { value: "ok", label: "Succeeded" },
+      ],
+    },
+    { key: "q", label: "Search", kind: "search", placeholder: "Workflow, branch or event" },
+  ],
+  // The repository is asked of the server; status and search narrow what it sent.
+  sync: () => split.syncUrl(),
+  onChange(values, key) {
+    if (key !== "repository") return split.render();
+    setRepository(values.repository ?? "");
+    split.choose(null, false, false);
+  },
+});
+
 const split = splitPage({
   param: "run",
   back: "Back to runs",
-  params: () => /** @type {Record<string, string>} */ (repository ? { repository } : {}),
+  params: () => filters.params(),
   render,
   changed(id, fromHistory) {
     // Back or Forward can land on another repository's run.
     const wanted = new URLSearchParams(location.search).get("repository") ?? "";
-    if (fromHistory && wanted !== repository) setRepository(wanted);
+    if (fromHistory && wanted !== repository) filters.set("repository", wanted);
     known(id);
     logs.clear();
     void refresh();
@@ -53,10 +75,10 @@ function known(id) {
   detail = (id !== null && seen.get(id)) || (listed ? { run: listed, jobs: null } : null);
 }
 
-/** The runs whose workflow, title, repository, branch, event or status contains the filter text. */
+/** The listed runs with the chosen status whose workflow, title, repository, branch or event contains the search text. */
 function filtered() {
-  const q = filter.value.trim().toLowerCase();
-  return (runs ?? []).filter((r) => !q || `${r.workflow} ${r.title} ${r.repository} ${r.branch} ${r.event} ${r.badge.label}`.toLowerCase().includes(q));
+  const { status } = filters.values;
+  return (runs ?? []).filter((r) => (!status || r.badge.tone === status) && filters.matches(`${r.workflow} ${r.title} ${r.repository} ${r.branch} ${r.event} ${r.badge.label}`));
 }
 
 function render() {
@@ -65,8 +87,6 @@ function render() {
   $("runs-none").hidden = !runs?.length || shown.length > 0;
   $("runs-unavailable").hidden = !unavailable.length;
   $("runs-unavailable").textContent = `GitHub did not answer for ${plural(unavailable.length, "repository", "repositories")}`;
-  // The button says whether the list is narrowed, and by what.
-  markFilter(filterButton, [repository, filter.value.trim()].filter(Boolean));
   const list = $("run-list");
   list.ariaBusy = String(!runs);
   show(list, [repository, shown, split.selected, Boolean(runs)], () => (!runs ? skeletonItems(6) : shown.map((r) => (split.link(runItem(r, !repository).a, r.id).parentElement ?? ""))));
@@ -119,7 +139,7 @@ function renderDetail() {
 
     const { facts, fact } = factList();
     fact("Status", [badge(run.badge)]);
-    fact("Repository", [run.repository]);
+    fact("Repository", [repositoryLink(run.repository)]);
     fact("Event", [run.event]);
     if (run.branch) fact("Branch or tag", [run.branch]);
     fact("Commit", [el("code", run.sha.slice(0, 7))]);
@@ -176,40 +196,20 @@ async function read() {
 /** @param {string} value "" for every repository */
 function setRepository(value) {
   repository = value;
-  // Until the repository list arrives, the select may not hold this one yet.
-  if (![...repositorySelect.options].some((o) => o.value === value)) repositorySelect.add(new Option(repositoryName(value), value));
-  repositorySelect.value = value;
   unavailable = [];
   // What the server last told anyone comes with the page; otherwise what this browser kept.
   const kept = [first.known, recallAnswer(KEPT)].find((k) => k && (k.repository ?? "") === value);
   runs = kept?.runs ?? null;
-  keep(REMEMBERED, value);
 }
 
 const first = start(following(read));
-// "All repositories" needs no list of them, so the page starts at once on what the link, or the last visit, chose.
-setRepository(new URLSearchParams(location.search).get("repository") ?? recall(REMEMBERED) ?? "");
+// "All repositories" needs no list of them, so the page starts at once on what its link says.
+setRepository(filters.values.repository ?? "");
 settle();
 known(split.selected);
-split.syncUrl();
 paintKept(split.render, () => {
   runs = null;
   keepAnswer(KEPT, null);
 });
 void refresh();
-repositorySelect.addEventListener("change", () => {
-  setRepository(repositorySelect.value);
-  split.choose(null, false, false);
-});
-filter.addEventListener("input", () => split.render());
-// The select fills in once the repositories are known. A chosen one that is gone falls back to all of them.
-void loadRepositoryChoice(
-  repositorySelect,
-  REMEMBERED,
-  (picked) => {
-    if (picked === repository) return;
-    setRepository(picked);
-    split.choose(null);
-  },
-  { all: "All repositories" },
-).catch((err) => notify(err.message, true));
+void installedRepositories((listed) => filters.setOptions("repository", repositoryChoices(listed))).catch((err) => notify(err.message, true));

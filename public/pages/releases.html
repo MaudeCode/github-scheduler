@@ -3,9 +3,11 @@
   <section class="list-pane" aria-labelledby="releases-heading">
     <div class="page-head">
       <h2 id="releases-heading">Releases<span class="count" id="releases-count"></span></h2>
+      <span id="release-filter-mount"></span>
       <button type="button" id="add-repository" class="primary"><svg aria-hidden="true"><use href="/icons.svg#plus"></use></svg>Add</button>
     </div>
     <ul id="release-list" class="pick-list"></ul>
+    <p id="releases-none" class="empty small" hidden>No matches</p>
     <div id="releases-empty" class="empty" hidden>
       <p>No repositories yet</p>
       <button type="button" class="primary" data-add-repository><svg aria-hidden="true"><use href="/icons.svg#plus"></use></svg>Add repositories</button>

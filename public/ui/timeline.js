@@ -64,7 +64,7 @@ export function dispatchItem(o, { compact = false } = {}) {
     const who = el("span", undefined, "who");
     const name = el("a", o.scheduleName, "name");
     name.href = `/?schedule=${o.scheduleId}`;
-    who.append(name);
+    who.append(name, el("span", o.repository, "sub"));
     li.append(t, dot, who, what, run, result, actions);
   }
   return li;
