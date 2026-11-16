@@ -124,15 +124,17 @@ main { min-width: 0; display: flex; flex-direction: column; }
 .page-head h2 { font-size: var(--text-2xl); }
 .count { color: var(--fg-muted); font-weight: 400; margin-left: var(--space-2); font-size: var(--text-lg); }
 
-/* Page-level status line. */
-#status { margin: 0 0 var(--space-4); padding: var(--space-2) var(--space-3); border-radius: var(--radius); background: var(--accent-soft); color: var(--fg); font-size: var(--text-sm); }
-#status:empty { display: none; }
-#status.error { background: color-mix(in srgb, var(--error) 12%, transparent); color: var(--error); }
+/* Notification: a popover at the bottom of the screen, over the page and any dialog, so nothing under it moves. */
+#status { position: fixed; inset: auto 0 var(--space-5); margin: 0 auto; width: fit-content; max-width: min(560px, calc(100% - 2 * var(--space-4))); padding: var(--space-3) var(--space-4); border: 1px solid var(--line-strong); border-left: 3px solid var(--accent); border-radius: var(--radius); background: var(--bg-raised); color: var(--fg); font-size: var(--text-sm); box-shadow: var(--shadow-pop); cursor: pointer; overflow-wrap: anywhere; }
+#status:not(:popover-open) { display: none; }
+#status.error { border-left-color: var(--error); color: var(--error); }
+@media (prefers-reduced-motion: no-preference) {
+  #status:popover-open { transition: opacity 160ms, translate 160ms; @starting-style { opacity: 0; translate: 0 8px; } }
+}
 .error { color: var(--error); }
 
 /* 4. Split: a pick list beside a detail pane -------------------------------------------------- */
 .split { flex: 1; display: grid; grid-template-columns: var(--list) minmax(0, 1fr); grid-template-rows: auto 1fr; }
-.split > #status { grid-column: 1 / -1; margin: var(--space-3) var(--space-4) 0; }
 /* The panes take the stretching row whether or not the status line above them is showing. */
 .split > .list-pane, .split > .detail-pane { grid-row: 2; }
 .list-pane { border-right: 1px solid var(--line); display: flex; flex-direction: column; min-width: 0; }
