@@ -38,10 +38,10 @@ Page width `--page` is 1200 px, left aligned.
 
 ## Shell
 
-- **Sidebar** `.side`: 220 px, sticky, full height, `--bg-side`. Brand on top, the three pages as icon-and-label links with the current one raised, and at the bottom the session label, sign out and version. Under 1100 px it becomes a content-sized top bar in a column flex shell, including unfolded landscape. Under 520 px only the current page keeps its label. The shared viewport uses `viewport-fit=contain`, so Safari owns the safe content rectangle. The shell does not add system insets again; the bar never stretches to fill spare height. Session metadata stays in the desktop sidebar.
+- **Sidebar** `.side`: 220 px, sticky, full height, `--bg-side`. Brand on top, the four pages as icon-and-label links with the current one raised, and at the bottom the session label, sign out and version. Under 1100 px it becomes a content-sized top bar in a column flex shell, including unfolded landscape. Under 520 px only the current page keeps its label. The shared viewport uses `viewport-fit=contain`, so Safari owns the safe content rectangle. The shell does not add system insets again; the bar never stretches to fill spare height. Session metadata stays in the desktop sidebar.
 - **Widths that must work**: 382 px wide and 368 px tall are the floor (a foldable's outer display), 385 px is a foldable split-view column, and 951 × 585 is an unfolded foldable in landscape. Every phone layout is checked at those before it ships.
 - **Plain page** `.page`: heading row `.page-head` (an `h2` with an optional `.count`, and the page's one primary action or filter on the right), then content. History and Tokens.
-- **Split page** `.split`: a 320 px `.list-pane` beside a `.detail-pane`. Schedules. On a phone one pane shows at a time; `.has-selection` on the split picks the detail, and a `.back` button returns to the list.
+- **Split page** `.split`: a 320 px `.list-pane` beside a `.detail-pane`. Schedules and Runs. On a phone one pane shows at a time; `.has-selection` on the split picks the detail, and a `.back` button returns to the list.
 - **Status line** `#status`: one line under the heading, tinted accent-soft or error. Empty means hidden. Errors stay until replaced; confirmations fade after six seconds.
 - **Relative times** are rendered by `relativeEl()` and re-rendered every minute by `tick()`, so "in 10 minutes" never goes stale between server changes.
 
@@ -49,6 +49,10 @@ Page width `--page` is 1200 px, left aligned.
 
 - **Pick list** `.pick-list`: a `.list-filter` search box, then one link per schedule, sorted by next run with paused ones last (under 520 px the next run sits under the name). A dot in the tone of the last dispatch (or the state when there is none), the name, repository and cron sentence under it, and the next run on the right. The chosen one is tinted accent-soft and carries `aria-current`. The URL's `?schedule=` holds the choice, so reloads and shared links keep it; on a wide screen the soonest schedule shows until one is chosen.
 - **Detail pane**: `.detail-head` (name, repository · workflow @ ref, and the `.toolbar` with Run now, Pause or Resume, Edit, Delete), then the `.hero` (the label "Next run", the relative time at `--text-hero`, and the absolute time in the schedule's zone and the browser's), then `.facts` (a `dl` of Runs, Time zone, State, Created by, Inputs), then the `.block`s Upcoming (the next three runs from the cron preview API) and Recent dispatches (a compact timeline with a link to the full history).
+
+## Runs page
+
+A split page. The list pane holds the repository `select` (organizations as `optgroup`s, the last choice remembered per browser) and a `.pick-list` of runs, newest first: a dot in the run's tone, the workflow name, the run title and event under it, and the relative start time with the branch or tag on the right. The detail pane: `.detail-head` (workflow name, run title, and "Open on GitHub" as the toolbar), `.facts` (Status, Event, Branch or tag, Commit, Started, Took or Running for, Attempt when retried), then the Jobs block. Each `.job` is a `.block-head` line (name, badge, duration, Show log or Hide log), its steps as `.rows` with a dot each, and its `pre.log` once opened. `?repository=&run=` holds the choice; on a wide screen the newest run shows until one is chosen.
 
 ## Timeline
 
@@ -66,6 +70,12 @@ Page width `--page` is 1200 px, left aligned.
 - `.empty` the empty state: the fact in one line and the primary action.
 
 Under 900 px the same token rows stack their cells, retaining the name and actions on the first line. `cell()` derives each mobile label from its existing column heading. Permissions and repository names wrap without hiding actions behind horizontal scrolling.
+
+### Rows
+`ol.rows`: one line per item with a hairline under it, text on the left and a muted aside (`span:last-child`) on the right. An optional `.dot` in a tone leads the line. Upcoming runs on a schedule and a job's steps.
+
+### Log
+`pre.log`: monospace, unwrapped, scrolling inside a sunken box at most 60 % of the viewport tall, so a long line never widens the page.
 
 ### Badge
 `.badge.tone-*`: dot, label, tinted pill. The tone comes from the server (`ok`, `pending`, `warn`, `error`, `neutral`). A badge inside a link gets no underline and darkens on hover.
@@ -85,7 +95,7 @@ Under 900 px the same token rows stack their cells, retaining the name and actio
 Selects use a drawn chevron, so they look the same in every browser. `.combobox` is a text input with a filtered `[role=listbox]` below, following the WAI-ARIA 1.2 pattern. `#repository-list` is the scrolling tree of organizations and repositories in the token editor.
 
 ### Permission matrix
-`.matrix`: a table with one row per permission and a radio per scope (None, Own schedules, All schedules). Every grant is visible at once and changes in one click. Booleans that are not scoped (Create schedules) are a checkbox under it.
+`.matrix`: a table with one row per permission and a radio per scope (None, Own schedules, All schedules). Every grant is visible at once and changes in one click. Booleans that are not scoped (Create schedules, Read workflow runs) are checkboxes under it, from one table in `tokens.js`.
 
 ### Repository scope
 Radios for "All installed repositories (n)" or "Selected (n)", with the counts live. Selected opens `#repository-list`: a filter box, then one `details` per organization with a tri-state checkbox and tally in its summary and a checkbox per repository inside.

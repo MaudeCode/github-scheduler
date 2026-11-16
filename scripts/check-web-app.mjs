@@ -19,6 +19,10 @@ h = harness({ realTime: true, env: {
 } });
 const schedule = await h.createSchedule({ name: "Talaria Nightly" });
 await h.call("POST", `/api/schedules/${schedule.id}/trigger`);
+h.fake.setWorkflows("example-org/api", [{ name: "Nightly", path: ".github/workflows/nightly.yml" }, { name: "Release", path: ".github/workflows/release.yml" }, { name: "CI", path: ".github/workflows/ci.yml" }]);
+const failed = h.fake.addRun({ repository: "example-org/api", workflow: "ci.yml", event: "push", ref: "main", status: "completed", conclusion: "failure", createdAt: Date.now() - 3_600_000 });
+h.fake.jobLogs.set(failed.id * 10 + 1, Array.from({ length: 200 }, (_, i) => `2026-11-16T12:00:${String(i % 60).padStart(2, "0")}.0000000Z line ${i} of a long build log that is wider than any phone screen`).join("\n") + "\nError: tests failed\n");
+h.fake.addRun({ repository: "example-org/api", workflow: "release.yml", event: "push", ref: "v1.4.0", status: "in_progress", conclusion: null, createdAt: Date.now() - 120_000 });
 await h.call("POST", "/api/tokens", { name: "Factory integration agent", permissions: { read: "all", edit: "all", pause: "all", trigger: "all", delete: "all", attempts: "all", create: true }, repositories: ["example-org/api", "example-org/web"] });
 const sizes = [[382, 580], [594, 368], [385, 571], [669, 867], [951, 585], [1440, 900]];
 try {
@@ -37,7 +41,7 @@ try {
       await Promise.all([page.waitForURL(origin + "/"), page.getByRole("button", { name: "Sign in", exact: true }).click()]);
       for (const [width, height] of sizes) {
         await page.setViewportSize({ width, height });
-        for (const path of ["/", "/history", "/tokens"]) {
+        for (const path of ["/", "/history", "/runs", "/tokens"]) {
           await page.goto(origin + path);
           const label = page.locator('nav [aria-current="page"] span');
           assert(await label.isVisible(), `${engine} ${width} ${path}: current page must have a visible label`);
@@ -57,8 +61,23 @@ try {
             assert.equal(insetBar?.y, 0, `${width} ${path}: reported insets moved navigation`);
             await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 0, right: 0, bottom: 0, left: 0 } });
           }
+          if (path === "/runs") await page.locator("#run-list a").first().waitFor();
           await page.screenshot({ path: `${out}/${engine}-${width}-${path.slice(1) || "schedules"}.png`, fullPage: true });
-          if (path === "/history") continue;
+          if (path === "/history") {
+            assert.match(await page.locator("#history .run a").first().getAttribute("href"), /^\/runs\?repository=/, "History opens runs in the site");
+            continue;
+          }
+          if (path === "/runs") {
+            await page.locator("#run-list a").filter({ hasText: "CI" }).click();
+            await page.getByRole("button", { name: "Show log" }).click();
+            const log = page.locator("pre.log");
+            await log.waitFor();
+            assert(await log.evaluate(el => el.textContent.includes("Error: tests failed") && el.scrollTop > 0), `${engine} ${width}: the log opens at its end`);
+            assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${engine} ${width} /runs: run detail overflows`);
+            await page.evaluate(() => scrollTo(0, 0)); // A full-page capture draws the sticky bar where the page was scrolled to.
+            await page.screenshot({ path: `${out}/${engine}-${width}-run-detail.png`, fullPage: true });
+            continue;
+          }
           await page.locator(path === "/" ? "#new-schedule" : "#new-token").click();
           const footer = await page.locator("#editor .actions").boundingBox();
           assert(footer && footer.y >= 0 && footer.y + footer.height <= height, `${engine} ${width} ${path}: editor footer outside viewport`);

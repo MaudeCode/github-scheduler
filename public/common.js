@@ -31,7 +31,9 @@ export async function api(method, path, body) {
     if (!data && res.status >= 502) throw unavailable(`HTTP ${res.status}`);
     throw Object.assign(new Error(data?.error ?? `HTTP ${res.status}`), { data });
   }
-  return res.status === 204 ? {} : res.json();
+  if (res.status === 204) return {};
+  // A job log is the one plain-text answer.
+  return res.headers.get("content-type")?.startsWith("text/plain") ? res.text() : res.json();
 }
 
 /** @param {string} message @param {boolean} [error] */
@@ -246,7 +248,7 @@ export function dispatchItem(o, { compact = false } = {}) {
   if (o.retryAt) what.append(el("span", `Retry after ${when(o.retryAt)}`, "sub"));
   if (o.attempts.length > 1) what.append(el("span", `${o.attempts.length} attempts`, "sub"));
   const run = el("span", undefined, "run");
-  if (a?.run || !compact) run.append(runLink(a?.run ?? null));
+  if (a?.run || !compact) run.append(runLink(a?.run ?? null, a?.request.repository));
   const result = el("span", undefined, "result");
   if (a?.workflow) result.append(badge(a.workflow));
   const actions = el("span", undefined, "row-action-group");
@@ -307,15 +309,59 @@ export function dayLabel(iso) {
 /** "3 schedules" beside a page heading. @param {string} id @param {number} n */
 export const showCount = (id, n) => (($(id).textContent = n ? String(n) : ""), undefined);
 
-/** @param {{id: number, url: string | null} | null} run */
-export function runLink(run) {
+/** The run in the site's own run view. @param {string} repository @param {number} id */
+export const runHref = (repository, id) => `/runs?${new URLSearchParams({ repository, run: String(id) })}`;
+
+/** @param {{id: number} | null} run @param {string} [repository] */
+export function runLink(run, repository) {
   if (!run) return "—";
-  if (!run.url || !/^https?:\/\//.test(run.url)) return `#${run.id}`;
+  if (!repository) return `#${run.id}`;
   const a = el("a", `#${run.id}`);
-  a.href = run.url;
+  a.href = runHref(repository, run.id);
+  return a;
+}
+
+/** A link styled as a button that leaves for GitHub. @param {string} href @param {string} label */
+export function githubLink(href, label = "Open on GitHub") {
+  const a = el("a", undefined, "button quiet");
+  a.href = href;
   a.target = "_blank";
   a.rel = "noopener noreferrer";
+  a.innerHTML = `<svg aria-hidden="true"><use href="/icons.svg#external-link"></use></svg>`;
+  a.append(label);
   return a;
+}
+
+/** A text button with an icon. @param {string} label @param {string} icon @param {() => Promise<void>} action @param {string} [className] */
+export function textButton(label, icon, action, className = "") {
+  const b = button(label, icon, action, className);
+  b.classList.remove("icon");
+  b.append(label);
+  return b;
+}
+
+/** A titled section of a detail pane, with an optional link or action beside the title. @param {string} title @param {HTMLElement} [aside] */
+export function block(title, aside) {
+  const wrap = el("section", undefined, "block");
+  const head = el("div", undefined, "block-head");
+  head.append(el("h3", title));
+  if (aside) head.append(aside);
+  wrap.append(head);
+  return wrap;
+}
+
+/** A `dl.facts` and a function adding one term to it. */
+export function factList() {
+  const facts = el("dl", undefined, "facts");
+  /** @param {string} term @param {(Node | string)[]} value @param {string} [className] */
+  const fact = (term, value, className = "") => {
+    const d = el("div", undefined, className);
+    const dd = el("dd");
+    dd.append(...value);
+    d.append(el("dt", term), dd);
+    facts.append(d);
+  };
+  return { facts, fact };
 }
 
 /** Reload the lists whenever the server reports a change, and after every (re)connect to catch up on missed ones. */

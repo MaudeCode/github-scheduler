@@ -25,13 +25,26 @@ export type RefList = { defaultBranch: string; branches: string[]; tags: string[
 
 export type WorkflowRun = {
   id: number;
+  /** The workflow's name, and the run's own title (a commit message, or the run-name). */
+  name: string | null;
+  title: string | null;
+  event: string;
   url: string;
   htmlUrl: string;
   status: string;
   conclusion: string | null;
   createdAt: number;
+  updatedAt: number;
   headBranch: string | null;
+  headSha: string;
+  attempt: number;
 };
+
+export type WorkflowStep = { number: number; name: string; status: string; conclusion: string | null; startedAt: string | null; completedAt: string | null };
+export type WorkflowJob = { id: number; name: string; status: string; conclusion: string | null; startedAt: string | null; completedAt: string | null; htmlUrl: string | null; steps: WorkflowStep[] };
+export type RunFilter = { workflow?: string; branch?: string; event?: string; limit: number };
+/** The most of a job log that is returned: its end, where a failure is. */
+export const LOG_LIMIT_BYTES = 512 * 1024;
 
 /** A definite failure of a read call (no side effects at GitHub). */
 export class GitHubError extends Error {
@@ -438,6 +451,60 @@ export class GitHubClient {
   async getRun(repository: string, runId: number): Promise<WorkflowRun> {
     return toRun(await this.get<RawRun>(repository, `/actions/runs/${runId}`, "Reading workflow run failed"));
   }
+
+  /** Recent runs of every workflow, or of one, newest first. Always read fresh: a run's state is what's being followed. */
+  async listRuns(repository: string, { workflow, branch, event, limit }: RunFilter): Promise<WorkflowRun[]> {
+    const query = new URLSearchParams({ per_page: String(limit) });
+    if (branch) query.set("branch", branch);
+    if (event) query.set("event", event);
+    const path = workflow ? `/actions/workflows/${encodeURIComponent(workflow)}/runs` : "/actions/runs";
+    const body = await this.get<{ workflow_runs: RawRun[] }>(repository, `${path}?${query}`, "Listing workflow runs failed");
+    return body.workflow_runs.map(toRun);
+  }
+
+  /** The jobs of a run's latest attempt, with their steps. */
+  async listJobs(repository: string, runId: number): Promise<WorkflowJob[]> {
+    const target = await this.installedOrThrow(repository);
+    const { items } = await this.paginate(
+      `${repoPath(target)}/actions/runs/${runId}/jobs?filter=latest&per_page=100`,
+      await this.installationToken(target),
+      (b) => (b as { jobs: RawJob[] }).jobs,
+      "Listing jobs failed",
+    );
+    return items.map(toJob);
+  }
+
+  async getJob(repository: string, jobId: number): Promise<WorkflowJob> {
+    return toJob(await this.get<RawJob>(repository, `/actions/jobs/${jobId}`, "Reading job failed"));
+  }
+
+  /**
+   * A job's log, at most its last LOG_LIMIT_BYTES. GitHub answers with a redirect to short-lived storage,
+   * which is fetched without the installation token. The download streams through a tail buffer, so memory
+   * stays near LOG_LIMIT_BYTES however long the log is.
+   */
+  async jobLog(repository: string, jobId: number): Promise<{ text: string; truncated: boolean }> {
+    const target = await this.installedOrThrow(repository);
+    const res = await this.request("GET", `${repoPath(target)}/actions/jobs/${jobId}/logs`, await this.installationToken(target));
+    const location = res.headers.get("location");
+    if (res.status !== 302 || !location) throw await this.fail(res, "Reading job log failed");
+    const log = await fetch(location, { signal: AbortSignal.timeout(this.opts.timeoutMs) });
+    if (!log.ok) throw new GitHubError(`Downloading job log failed: HTTP ${log.status}`, log.status);
+    const chunks: Uint8Array[] = [];
+    let kept = 0;
+    let total = 0;
+    for await (const chunk of log.body ?? []) {
+      chunks.push(chunk);
+      kept += chunk.length;
+      total += chunk.length;
+      // Drop whole chunks from the front while the rest still holds the limit.
+      while (kept - chunks[0]!.length >= LOG_LIMIT_BYTES) kept -= chunks.shift()!.length;
+    }
+    const tail = Buffer.concat(chunks);
+    const truncated = total > LOG_LIMIT_BYTES;
+    return { text: new TextDecoder().decode(truncated ? tail.subarray(tail.length - LOG_LIMIT_BYTES) : tail), truncated };
+  }
+
 }
 
 function repoPath(target: Installed): string {
@@ -459,23 +526,51 @@ function hasDispatchTrigger(yaml: string): boolean {
 
 type RawRun = {
   id: number;
+  name?: string | null;
+  display_title?: string | null;
+  event?: string;
   url: string;
   html_url: string;
   status: string;
   conclusion: string | null;
   created_at: string;
+  updated_at?: string;
   head_branch: string | null;
+  head_sha?: string;
+  run_attempt?: number;
 };
 
 function toRun(r: RawRun): WorkflowRun {
   return {
     id: r.id,
+    name: r.name ?? null,
+    title: r.display_title ?? null,
+    event: r.event ?? "",
     url: r.url,
     htmlUrl: r.html_url,
     status: r.status,
     conclusion: r.conclusion,
     createdAt: Date.parse(r.created_at),
+    updatedAt: Date.parse(r.updated_at ?? r.created_at),
     headBranch: r.head_branch,
+    headSha: r.head_sha ?? "",
+    attempt: r.run_attempt ?? 1,
+  };
+}
+
+type RawStep = { number: number; name: string; status: string; conclusion: string | null; started_at?: string | null; completed_at?: string | null };
+type RawJob = { id: number; name: string; status: string; conclusion: string | null; started_at?: string | null; completed_at?: string | null; html_url?: string | null; steps?: RawStep[] };
+
+function toJob(j: RawJob): WorkflowJob {
+  return {
+    id: j.id,
+    name: j.name,
+    status: j.status,
+    conclusion: j.conclusion,
+    startedAt: j.started_at ?? null,
+    completedAt: j.completed_at ?? null,
+    htmlUrl: j.html_url ?? null,
+    steps: (j.steps ?? []).map((s) => ({ number: s.number, name: s.name, status: s.status, conclusion: s.conclusion, startedAt: s.started_at ?? null, completedAt: s.completed_at ?? null })),
   };
 }
 

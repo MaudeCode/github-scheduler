@@ -1,5 +1,5 @@
 // @ts-check
-import { $, api, badge, button, CRON_SHAPES, describeCron, dispatchItem, el, formDialog, groupRepositories, notify, refresh, relativeEl, repositoryName, repositoryOwner, sameName, showCount, start, when } from "./common.js";
+import { $, api, badge, block, button, CRON_SHAPES, describeCron, dispatchItem, el, factList, formDialog, groupRepositories, notify, refresh, relativeEl, repositoryName, repositoryOwner, sameName, showCount, start, textButton, when } from "./common.js";
 
 const FIELDS = ["name", "repository", "workflow", "ref", "cron", "timezone", "inputs"];
 
@@ -365,14 +365,6 @@ function select(id, push = false) {
   void renderDetail();
 }
 
-/** A text button with an icon. @param {string} label @param {string} icon @param {() => Promise<void>} action @param {string} [className] */
-function textButton(label, icon, action, className = "") {
-  const b = button(label, icon, action, className);
-  b.classList.remove("icon");
-  b.append(label);
-  return b;
-}
-
 /** @param {any} s */
 function scheduleActions(s) {
   return [
@@ -446,16 +438,6 @@ function renderList() {
   }
 }
 
-/** @param {string} title @param {HTMLElement} [aside] */
-function block(title, aside) {
-  const wrap = el("section", undefined, "block");
-  const head = el("div", undefined, "block-head");
-  head.append(el("h3", title));
-  if (aside) head.append(aside);
-  wrap.append(head);
-  return wrap;
-}
-
 async function renderDetail() {
   const pane = $("detail");
   const s = schedules.find((x) => x.id === selectedId);
@@ -484,14 +466,7 @@ async function renderDetail() {
     hero.append(el("div", "Paused", "big off"), el("span", "Resume to schedule the next run.", "sub"));
   }
 
-  const facts = el("dl", undefined, "facts");
-  const fact = (/** @type {string} */ term, /** @type {(Node | string)[]} */ value, /** @type {string} */ className = "") => {
-    const d = el("div", undefined, className);
-    const dd = el("dd");
-    dd.append(...value);
-    d.append(el("dt", term), dd);
-    facts.append(d);
-  };
+  const { facts, fact } = factList();
   const phrase = describeCron(s.cron);
   const cronSub = el("span", undefined, "sub");
   cronSub.append(el("code", s.cron));
@@ -506,7 +481,7 @@ async function renderDetail() {
   if (Object.keys(s.inputs ?? {}).length) fact("Inputs", [el("pre", JSON.stringify(s.inputs, null, 2))], "wide");
 
   const upcoming = block("Upcoming");
-  const upcomingList = el("ol", undefined, "upcoming");
+  const upcomingList = el("ol", undefined, "rows");
   upcoming.append(upcomingList);
 
   const all = el("a", "All history");

@@ -37,7 +37,7 @@ Browser validation uses the disposable fake-GitHub harness. With an existing Pla
 PLAYWRIGHT_CORE=/path/to/node_modules/playwright-core bun scripts/check-web-app.mjs /tmp/scheduler-web-app
 ```
 
-Set `CHROME` to a Chromium executable if it is outside Playwright's usual cache. The check covers the five Duo viewport sizes plus desktop, navigation, populated pages, short-screen editor actions, changes in reported safe-area insets, and visibility/page restoration with a pending event stream. It saves screenshots for visual inspection. Native installed-app backgrounding and folding still need a device check.
+Set `CHROME` to a Chromium executable if it is outside Playwright's usual cache. The check covers the five Duo viewport sizes plus desktop, navigation, populated pages, the run view with an open log, short-screen editor actions, changes in reported safe-area insets, and visibility/page restoration with a pending event stream. It saves screenshots for visual inspection. Native installed-app backgrounding and folding still need a device check.
 
 ## Container
 
@@ -175,6 +175,9 @@ All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's ses
 | `GET /api/events` | Server-sent events: a `change` event after anything is written (an API write or a scheduler tick that changed state). The UI reloads its lists on each one. |
 | `POST /api/attempts/:id/reconcile` | Look for the run of an unknown or unlinked accepted attempt. |
 | `POST /api/attempts/:id/resolve` | Body `{"outcome":"not_dispatched"}` or `{"outcome":"dispatched","runId":123}`. |
+| `GET /api/runs?repository=&workflow=&branch=&event=&limit=` | Recent [workflow runs](#following-runs) of every workflow in the repository, newest first (default 30, max 100). `workflow` is a file name or ID. |
+| `GET /api/runs/:id?repository=` | One run and the jobs of its latest attempt, with their steps. |
+| `GET /api/jobs/:id/log?repository=` | A finished job's log as `text/plain`, at most its last 512 KB. `409` while the job is still running; `503` with `Retry-After` while four other logs are downloading. |
 | `GET /api/tokens` | Unrevoked API tokens. Operator only, like every `/api/tokens` route. |
 | `POST /api/tokens` | Issue a token. Returns `{token, secret}`. |
 | `PUT /api/tokens/:id` | Replace `name`, `permissions`, `repositories` and `limits`. Leaving `limits` out keeps the current ones. |
@@ -183,7 +186,7 @@ All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's ses
 | `GET /healthz` | Liveness, no auth. |
 | `GET /readyz` | Database reachable, last tick time; no auth. |
 
-`/api/workflows` and `/api/refs` return `404` when the App is not installed on the repository, which is also the answer when `repository` is missing or outside an API token's list. They return `503` when the installed repositories can't be loaded, and `502` when GitHub can't list the workflows or refs.
+`/api/workflows`, `/api/refs`, `/api/runs` and `/api/jobs` return `404` when the App is not installed on the repository, which is also the answer when `repository` is missing or outside an API token's list. They return `503` when the installed repositories can't be loaded, and `502` when GitHub can't answer.
 
 ```sh
 curl -H "Authorization: Bearer $OPERATOR_TOKEN" -H "Content-Type: application/json" \
@@ -214,6 +217,7 @@ The secret appears only in the response to `POST /api/tokens` and `POST /api/tok
 | `trigger` | `none`, `own`, `all` | Manual dispatch. |
 | `delete` | `none`, `own`, `all` | Deleting a schedule and its history. |
 | `attempts` | `none`, `own`, `all` | Reconciling and resolving attempts. |
+| `runs` | `true`, `false` | Reading workflow runs, their jobs and logs, in its repositories. |
 
 `own` means schedules this token created; `createdByToken` on a schedule names its creator and is `null` when the operator created it. The workflow and ref lists need `create` or `edit` to be granted. `GET /api/meta` and `GET /api/cron-preview` work for any token.
 
@@ -272,8 +276,17 @@ Lowering a limit doesn't change existing schedules, which keep running. It appli
 | `list_occurrences(scheduleId?, limit?)` | `GET /api/occurrences` |
 | `reconcile_attempt(id)` | `POST /api/attempts/:id/reconcile` |
 | `resolve_attempt(id, outcome, runId?)` | `POST /api/attempts/:id/resolve` |
+| `list_runs(repository, workflow?, branch?, event?, limit?)` | `GET /api/runs` |
+| `get_run(id, repository)` | `GET /api/runs/:id` |
+| `get_job_log(id, repository)` | `GET /api/jobs/:id/log` |
 
 `/api/events` and `/api/tokens` have no tools. There are no MCP resources, prompts or subscriptions, and no MCP OAuth.
+
+## Following runs
+
+The Runs page (`/runs`) follows workflow runs without leaving Scheduler: every workflow and event in a repository, not only the runs Scheduler dispatched. Choose a repository, then a run, to see its status, event, branch or tag, commit and duration, and each job of its latest attempt with its steps. "Show log" loads a finished job's log, scrolled to its end. While anything shown is queued or in progress, the page reads it again every 10 seconds, and stops once everything has finished or the page is hidden. Run links on History and the schedule detail open here; "Open on GitHub" is one click away. `?repository=&run=` keeps the choice in the URL.
+
+Runs, jobs and logs are read from GitHub on every request with the same Actions token that dispatches, so the App needs no extra permission. GitHub hands a log out as a redirect to short-lived storage; Scheduler fetches it without its token and streams it through a 512 KB tail buffer, so a long log costs no more memory than a short one. At most four logs download at once. GitHub's REST API has no log for a job still running.
 
 ## Persistence and backup
 

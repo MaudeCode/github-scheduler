@@ -173,9 +173,18 @@ main { min-width: 0; display: flex; flex-direction: column; }
 .block { margin-top: var(--space-5); }
 .block-head { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); margin-bottom: var(--space-2); }
 .block-head a { font-size: var(--text-sm); }
-.upcoming { list-style: none; margin: 0; padding: 0; }
-.upcoming li { display: flex; justify-content: space-between; gap: var(--space-3); padding: var(--space-2) 0; border-bottom: 1px solid var(--line); }
-.upcoming li span:last-child { color: var(--fg-muted); font-size: var(--text-sm); }
+/* Rows: one line per item, text left, a muted aside right. Upcoming runs, a job's steps. */
+.rows { list-style: none; margin: 0; padding: 0; }
+.rows li { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-2) 0; border-bottom: 1px solid var(--line); }
+.rows li > span:last-child { margin-left: auto; color: var(--fg-muted); font-size: var(--text-sm); white-space: nowrap; }
+.rows .dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--tone, var(--neutral)); }
+.rows .label { min-width: 0; overflow-wrap: anywhere; }
+
+/* A run's jobs: each a head line, its steps, and its log once asked for. */
+.job + .job { margin-top: var(--space-5); }
+.job .block-head { align-items: center; flex-wrap: wrap; }
+.job .block-head strong { font-weight: 600; margin-right: auto; overflow-wrap: anywhere; }
+.log { margin-top: var(--space-3); padding: var(--space-3); max-height: 60vh; overflow: auto; white-space: pre; overflow-wrap: normal; font-size: var(--text-xs); line-height: 1.5; background: var(--bg-sunken); border: 1px solid var(--line); border-radius: var(--radius); }
 
 /* 5. Timeline: dispatches in order, newest first ---------------------------------------------- */
 .day { margin-top: var(--space-5); }

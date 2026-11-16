@@ -4,8 +4,8 @@ import { MINUTE, OPERATOR_TOKEN, REPOS, harness, type Harness } from "./harness"
 let h: Harness;
 afterEach(() => h?.cleanup());
 
-const EVERYTHING = { read: "all", create: true, edit: "all", pause: "all", trigger: "all", delete: "all", attempts: "all" };
-const NO_PERMISSIONS = { read: "none", create: false, edit: "none", pause: "none", trigger: "none", delete: "none", attempts: "none" };
+const EVERYTHING = { read: "all", create: true, edit: "all", pause: "all", trigger: "all", delete: "all", attempts: "all", runs: true };
+const NO_PERMISSIONS = { read: "none", create: false, edit: "none", pause: "none", trigger: "none", delete: "none", attempts: "none", runs: false };
 const FIELDS = { name: "Nightly", repository: REPOS[0], workflow: "nightly.yml", ref: "main", cron: "0 3 * * *", timezone: "UTC", inputs: {} };
 
 const bearer = (secret: string) => ({ authorization: `Bearer ${secret}` });

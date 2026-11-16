@@ -11,6 +11,8 @@ export type FakeRun = {
   id: number;
   repository: string;
   workflow: string;
+  /** What started it; workflow_dispatch when left out. */
+  event?: string;
   ref: string;
   inputs: Record<string, unknown>;
   status: string;
@@ -63,6 +65,10 @@ export class FakeGitHub {
   private nextWorkflowId = 7_000_001;
   /** Whether the installation was granted Contents: read; without it GitHub refuses contents tokens. */
   contentsGranted = true;
+  /** While true, log downloads hang until the client gives up. */
+  holdLogs = false;
+  /** A job's log text by job ID, in place of the generated one. */
+  readonly jobLogs = new Map<number, string>();
   /** Every request received, as "METHOD /path", in order. */
   readonly requests: string[] = [];
   /** Blob SHAs read through /git/blobs, in order. */
@@ -86,6 +92,9 @@ export class FakeGitHub {
       for (const r of repositories) {
         this.setWorkflows(r, DEMO_WORKFLOWS);
         this.setRefs(r, DEMO_REFS);
+        const hour = 60 * 60_000;
+        this.addRun({ repository: r, workflow: "nightly.yml", event: "schedule", ref: "main", status: "completed", conclusion: "failure", createdAt: this.now() - 20 * hour });
+        this.addRun({ repository: r, workflow: "ci.yml", event: "push", ref: "main", status: "completed", conclusion: "success", createdAt: this.now() - 2 * hour });
       }
     }
   }
@@ -142,6 +151,13 @@ export class FakeGitHub {
     this.tokens.clear();
   }
 
+  /** A run GitHub started on its own, such as a push. */
+  addRun(run: Omit<FakeRun, "id" | "inputs"> & { inputs?: Record<string, unknown> }): FakeRun {
+    const added: FakeRun = { inputs: {}, ...run, id: this.nextRunId++ };
+    this.runs.push(added);
+    return added;
+  }
+
   completeRun(id: number, conclusion = "success"): void {
     const run = this.runs.find((r) => r.id === id);
     if (run) Object.assign(run, { status: "completed", conclusion });
@@ -172,16 +188,44 @@ export class FakeGitHub {
       if (age >= this.autoCompleteMs) Object.assign(run, { status: "completed", conclusion: "success" });
       else if (age >= 5_000) run.status = "in_progress";
     }
+    const workflow = this.workflows.get(run.repository)?.find((w) => w.path.endsWith(`/${run.workflow}`) || String(w.id) === run.workflow);
     return {
       id: run.id,
+      name: workflow?.name ?? run.workflow,
+      display_title: `${workflow?.name ?? run.workflow} on ${run.ref}`,
       url: `${this.url}/repos/${run.repository}/actions/runs/${run.id}`,
       html_url: `${this.url}/${run.repository}/actions/runs/${run.id}`,
       status: run.status,
       conclusion: run.conclusion,
-      event: "workflow_dispatch",
+      event: run.event ?? "workflow_dispatch",
       head_branch: run.ref,
+      head_sha: createHash("sha1").update(`${run.repository}#${run.id}`).digest("hex"),
+      run_attempt: 1,
       created_at: new Date(run.createdAt).toISOString(),
+      updated_at: new Date(run.createdAt + (run.status === "completed" ? 60_000 : 0)).toISOString(),
     };
+  }
+
+  /** A run's one job, ID `run.id * 10 + 1`, with steps that follow the run: a failed run fails its middle step. */
+  private job(run: FakeRun) {
+    const { status, conclusion } = this.view(run);
+    const at = (ms: number) => new Date(run.createdAt + ms).toISOString();
+    const step = (number: number, name: string, s: string, c: string | null) => ({ number, name, status: s, conclusion: c, started_at: s === "queued" ? null : at(number * 1000), completed_at: s === "completed" ? at(number * 2000) : null });
+    const done = status === "completed";
+    const steps =
+      status === "queued"
+        ? []
+        : [
+            step(1, "Set up job", "completed", "success"),
+            step(2, "Run", done ? "completed" : "in_progress", done ? (conclusion === "success" ? "success" : "failure") : null),
+            step(3, "Complete job", done ? "completed" : "queued", done ? "success" : null),
+          ];
+    const id = run.id * 10 + 1;
+    return { id, run_id: run.id, name: "build", status, conclusion, started_at: status === "queued" ? null : at(0), completed_at: done ? at(60_000) : null, html_url: `${this.url}/${run.repository}/actions/runs/${run.id}/job/${id}`, steps };
+  }
+
+  private jobRun(repository: string, jobId: number): FakeRun | undefined {
+    return jobId % 10 === 1 ? this.runs.find((r) => r.repository === repository && r.id === (jobId - 1) / 10) : undefined;
   }
 
   /** One page of `all` per GitHub's page/per_page parameters, with a Link header to the next page. */
@@ -248,6 +292,14 @@ export class FakeGitHub {
       return Response.json({ token: value, expires_at: new Date(expiresAt).toISOString() }, { status: 201 });
     }
 
+    // Log storage: where a job's logs URL redirects. Like GitHub's, it is signed by the URL alone and takes no token.
+    if ((m = path.match(/^\/_logs\/(\d+)$/)) && req.method === "GET") {
+      if (req.headers.has("authorization")) return Response.json({ message: "Authorization is not accepted here" }, { status: 400 });
+      if (this.holdLogs) return this.hang();
+      const jobId = Number(m[1]);
+      return new Response(this.jobLogs.get(jobId) ?? `2026-01-01T00:00:00.0000000Z Job ${jobId}\n2026-01-01T00:00:01.0000000Z Done\n`, { headers: { "Content-Type": "text/plain" } });
+    }
+
     m = path.match(/^\/repos\/([^/]+)\/([^/]+)(?:\/(.+))?$/);
     if (!m) return Response.json({ message: "Not Found" }, { status: 404 });
     const [, owner, repo, rest = ""] = m as unknown as [string, string, string, string?];
@@ -304,11 +356,32 @@ export class FakeGitHub {
       return Response.json({ workflow_run_id: run.id, run_url: view.url, html_url: view.html_url });
     }
 
-    if ((m = rest.match(/^actions\/workflows\/([^/]+)\/runs$/)) && req.method === "GET") {
-      const workflow = decodeURIComponent(m[1]!);
+    if ((m = rest.match(/^actions(?:\/workflows\/([^/]+))?\/runs$/)) && req.method === "GET") {
+      const workflow = m[1] && decodeURIComponent(m[1]);
       const since = Date.parse((url.searchParams.get("created") ?? ">=1970-01-01T00:00:00Z").replace(/^>=/, ""));
-      const runs = this.runs.filter((r) => r.repository === repository && r.workflow === workflow && r.createdAt >= since);
+      const branch = url.searchParams.get("branch");
+      const event = url.searchParams.get("event");
+      const runs = this.runs
+        .filter((r) => r.repository === repository && (!workflow || r.workflow === workflow) && r.createdAt >= since)
+        .filter((r) => (!branch || r.ref === branch) && (!event || (r.event ?? "workflow_dispatch") === event))
+        .sort((a, b) => b.createdAt - a.createdAt || b.id - a.id)
+        .slice(0, Number(url.searchParams.get("per_page") ?? 30));
       return Response.json({ total_count: runs.length, workflow_runs: runs.map((r) => this.view(r)) });
+    }
+
+    if ((m = rest.match(/^actions\/runs\/(\d+)\/jobs$/)) && req.method === "GET") {
+      const run = this.runs.find((r) => r.repository === repository && r.id === Number(m![1]));
+      if (!run) return Response.json({ message: "Not Found" }, { status: 404 });
+      return Response.json({ total_count: 1, jobs: [this.job(run)] });
+    }
+
+    if ((m = rest.match(/^actions\/jobs\/(\d+)(\/logs)?$/)) && req.method === "GET") {
+      const jobId = Number(m[1]);
+      const run = this.jobRun(repository, jobId);
+      if (!run) return Response.json({ message: "Not Found" }, { status: 404 });
+      if (!m[2]) return Response.json(this.job(run));
+      if (this.view(run).status !== "completed") return Response.json({ message: "Not Found" }, { status: 404 });
+      return new Response(null, { status: 302, headers: { Location: `${this.url}/_logs/${jobId}` } });
     }
 
     if ((m = rest.match(/^actions\/runs\/(\d+)$/)) && req.method === "GET") {
