@@ -5,7 +5,7 @@ import { $, api, button, cell, el, formDialog, groupRepositories, moment, notify
 const SCOPED = { read: "Read", edit: "Edit", pause: "Pause and resume", trigger: "Trigger", delete: "Delete", attempts: "Resolve attempts" };
 const SCOPED_KEYS = /** @type {(keyof typeof SCOPED)[]} */ (Object.keys(SCOPED));
 /** The permissions no schedule scopes: one checkbox and one chip each. */
-const FLAGS = { create: "Create schedules", runs: "Read workflow runs" };
+const FLAGS = { create: "Create schedules", runs: "Read workflow runs", release: "Cut releases" };
 const FLAG_KEYS = /** @type {(keyof typeof FLAGS)[]} */ (Object.keys(FLAGS));
 
 const count = (/** @type {number} */ n, /** @type {string} */ noun) => `${n} ${noun}${n === 1 ? "" : "s"}`;

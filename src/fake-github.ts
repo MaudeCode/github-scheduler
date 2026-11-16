@@ -67,6 +67,16 @@ export class FakeGitHub {
   contentsGranted = true;
   /** While true, log downloads hang until the client gives up. */
   holdLogs = false;
+  /** Whether it was granted Contents: write as well, which creating tags needs. */
+  contentsWriteGranted = true;
+  /** When set, creating a tag ref is refused with this message, as a tag ruleset would. */
+  refuseRefs: string | null = null;
+  /** Default-branch commits per repository, oldest first. */
+  private history = new Map<string, { sha: string; message: string; date: number }[]>();
+  /** Tag refs per repository: tag name to the object it points at, a commit or an annotated tag. */
+  private tagRefs = new Map<string, Map<string, { sha: string; type: "commit" | "tag" }>>();
+  /** Annotated tag objects by SHA. */
+  private tagObjects = new Map<string, { tag: string; commit: string; message: string }>();
   /** A job's log text by job ID, in place of the generated one. */
   readonly jobLogs = new Map<number, string>();
   /** Every request received, as "METHOD /path", in order. */
@@ -92,6 +102,9 @@ export class FakeGitHub {
       for (const r of repositories) {
         this.setWorkflows(r, DEMO_WORKFLOWS);
         this.setRefs(r, DEMO_REFS);
+        // Two commits since the last release, so the demo has something to release.
+        this.commit(r, "Show the next run in the schedule list");
+        this.commit(r, "Fix the history filter on narrow screens");
         const hour = 60 * 60_000;
         this.addRun({ repository: r, workflow: "nightly.yml", event: "schedule", ref: "main", status: "completed", conclusion: "failure", createdAt: this.now() - 20 * hour });
         this.addRun({ repository: r, workflow: "ci.yml", event: "push", ref: "main", status: "completed", conclusion: "success", createdAt: this.now() - 2 * hour });
@@ -106,8 +119,33 @@ export class FakeGitHub {
     );
   }
 
+  /** Branches, and tags created at the current default-branch head. */
   setRefs(repository: string, refs: FakeRefs): void {
     this.refs.set(repository, refs);
+    const head = this.head(repository).sha;
+    this.tagRefs.set(repository, new Map(refs.tags.map((t) => [t, { sha: head, type: "commit" as const }])));
+  }
+
+  /** Add a commit to the default branch and return its SHA. */
+  commit(repository: string, message: string): string {
+    const commits = this.history.get(repository) ?? [];
+    const sha = createHash("sha1").update(`${repository}\n${commits.length}\n${message}`).digest("hex");
+    commits.push({ sha, message, date: this.now() });
+    this.history.set(repository, commits);
+    return sha;
+  }
+
+  /** The default branch's newest commit; a repository starts with one. */
+  head(repository: string) {
+    if (!this.history.get(repository)?.length) this.commit(repository, "Initial commit");
+    return this.history.get(repository)!.at(-1)!;
+  }
+
+  /** The commit a tag names, through an annotated tag object. */
+  taggedCommit(repository: string, tag: string): string | null {
+    const ref = this.tagRefs.get(repository)?.get(tag);
+    if (!ref) return null;
+    return ref.type === "commit" ? ref.sha : (this.tagObjects.get(ref.sha)?.commit ?? null);
   }
 
   /** Install the App on a repository; each owner gets one installation. */
@@ -279,7 +317,7 @@ export class FakeGitHub {
       if (fault) return this.hang();
       if (![...this.installationIds.values()].includes(installation)) return Response.json({ message: "Not Found" }, { status: 404 });
       if (this.suspended.has(installation)) return Response.json({ message: "This installation has been suspended" }, { status: 403 });
-      if (body.permissions?.contents && !this.contentsGranted) {
+      if ((body.permissions?.contents && !this.contentsGranted) || (body.permissions?.contents === "write" && !this.contentsWriteGranted)) {
         return Response.json({ message: "The permissions requested are not granted to this installation." }, { status: 422 });
       }
       const names = this.reposOf(installation).map((r) => r.split("/")[1]!);
@@ -313,7 +351,7 @@ export class FakeGitHub {
     const workflows = this.workflows.get(repository) ?? [];
     const blobSha = (content: string) => createHash("sha1").update(content).digest("hex");
 
-    if (rest === "" && req.method === "GET") return Response.json({ full_name: repository, default_branch: refs.defaultBranch });
+    if (rest === "" && req.method === "GET") return Response.json({ full_name: repository, default_branch: refs.defaultBranch, html_url: `${this.url}/${repository}` });
 
     if (rest === "actions/workflows" && req.method === "GET") {
       if (!token.permissions.actions) return denied();
@@ -321,18 +359,73 @@ export class FakeGitHub {
     }
 
     if ((rest === "branches" || rest === "tags") && req.method === "GET") {
-      if (token.permissions.contents !== "read") return denied();
-      return this.page(url, refs[rest], (page) => page.map((name) => ({ name })));
+      if (!token.permissions.contents) return denied();
+      return this.page(url, rest === "tags" ? [...(this.tagRefs.get(repository)?.keys() ?? [])] : refs.branches, (page) => page.map((name) => ({ name })));
+    }
+
+    // Git data for releases. Reads need Contents: read; creating tags needs write.
+    if (rest.startsWith("commits/") || rest.startsWith("compare/") || rest.startsWith("git/matching-refs/") || rest.startsWith("git/ref/") || rest.startsWith("git/tags") || rest === "git/refs") {
+      if (!token.permissions.contents || (req.method !== "GET" && token.permissions.contents !== "write")) return denied();
+      const tags = this.tagRefs.get(repository) ?? new Map<string, { sha: string; type: "commit" | "tag" }>();
+      this.tagRefs.set(repository, tags);
+      const head = this.head(repository);
+      const notFound = () => Response.json({ message: "Not Found" }, { status: 404 });
+      const tagRef = (name: string) => ({ ref: `refs/tags/${name}`, object: tags.get(name) });
+
+      if ((m = rest.match(/^commits\/(.+)$/)) && req.method === "GET") {
+        const commits = this.history.get(repository)!;
+        const wanted = decodeURIComponent(m[1]!);
+        const c = wanted === refs.defaultBranch ? head : commits.find((x) => x.sha === wanted);
+        if (!c) return notFound();
+        return Response.json({ sha: c.sha, html_url: `${this.url}/${repository}/commit/${c.sha}`, commit: { message: c.message, committer: { date: new Date(c.date).toISOString() } } });
+      }
+      if ((m = rest.match(/^compare\/(.+)\.\.\.(.+)$/)) && req.method === "GET") {
+        const commits = this.history.get(repository)!.map((c) => c.sha);
+        const resolve = (x: string) => commits.indexOf(this.taggedCommit(repository, decodeURIComponent(x)) ?? decodeURIComponent(x));
+        const [base, tip] = [resolve(m[1]!), resolve(m[2]!)];
+        if (base < 0 || tip < 0) return notFound();
+        return Response.json({ ahead_by: Math.max(tip - base, 0), behind_by: Math.max(base - tip, 0) });
+      }
+      if ((m = rest.match(/^git\/matching-refs\/tags\/(.*)$/)) && req.method === "GET") {
+        return Response.json([...tags.keys()].filter((t) => t.startsWith(decodeURIComponent(m![1]!))).map(tagRef));
+      }
+      if ((m = rest.match(/^git\/ref\/tags\/(.+)$/)) && req.method === "GET") {
+        const name = decodeURIComponent(m[1]!);
+        return tags.has(name) ? Response.json(tagRef(name)) : notFound();
+      }
+      if ((m = rest.match(/^git\/tags\/([0-9a-f]+)$/)) && req.method === "GET") {
+        const o = this.tagObjects.get(m[1]!);
+        return o ? Response.json({ sha: m[1], tag: o.tag, message: o.message, object: { sha: o.commit, type: "commit" } }) : notFound();
+      }
+      if (rest === "git/tags" && req.method === "POST") {
+        const body = (await req.json()) as { tag: string; message: string; object: string; type: string };
+        if (body.type !== "commit" || !this.history.get(repository)!.some((c) => c.sha === body.object)) return Response.json({ message: "Object does not exist" }, { status: 422 });
+        const sha = createHash("sha1").update(`tag ${body.tag} ${body.object} ${this.tagObjects.size}`).digest("hex");
+        this.tagObjects.set(sha, { tag: body.tag, commit: body.object, message: body.message });
+        return Response.json({ sha, tag: body.tag, message: body.message, object: { sha: body.object, type: "commit" } }, { status: 201 });
+      }
+      if (rest === "git/refs" && req.method === "POST") {
+        const body = (await req.json()) as { ref: string; sha: string };
+        const name = body.ref.replace(/^refs\/tags\//, "");
+        if (this.refuseRefs) return Response.json({ message: this.refuseRefs }, { status: 422 });
+        if (tags.has(name)) return Response.json({ message: "Reference already exists" }, { status: 422 });
+        if (!this.tagObjects.has(body.sha)) return Response.json({ message: "Object does not exist" }, { status: 422 });
+        tags.set(name, { sha: body.sha, type: "tag" });
+        // Like a pushed tag, a v* tag starts the repository's tag-triggered release workflow.
+        if (name.startsWith("v")) this.addRun({ repository, workflow: "release.yml", event: "push", ref: name, status: "queued", conclusion: null, createdAt: this.now() });
+        return Response.json({ ref: body.ref, object: { sha: body.sha, type: "tag" } }, { status: 201 });
+      }
+      return notFound();
     }
 
     if (rest === "contents/.github/workflows" && req.method === "GET") {
-      if (token.permissions.contents !== "read") return denied();
+      if (!token.permissions.contents) return denied();
       const files = workflows.filter((w) => w.content !== undefined && w.path.startsWith(".github/workflows/"));
       return Response.json(files.map((w) => ({ type: "file", name: w.path.split("/").pop(), path: w.path, sha: blobSha(w.content!) })));
     }
 
     if ((m = rest.match(/^git\/blobs\/([0-9a-f]+)$/)) && req.method === "GET") {
-      if (token.permissions.contents !== "read") return denied();
+      if (!token.permissions.contents) return denied();
       const file = workflows.find((w) => w.content !== undefined && blobSha(w.content) === m![1]);
       if (!file) return Response.json({ message: "Not Found" }, { status: 404 });
       return Response.json({ sha: m[1], encoding: "base64", content: Buffer.from(file.content!).toString("base64") });

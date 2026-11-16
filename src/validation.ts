@@ -138,3 +138,65 @@ export function validateToken(
   if (Object.keys(errors).length) return { ok: false, errors };
   return { ok: true, value: { name, permissions, repositories, limits: limits as TokenLimits } };
 }
+
+/** A release tag: `v`, a semantic version with an optional prerelease, and no build metadata. */
+const RELEASE_TAG = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?$/;
+const COMMIT = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+
+type Version = { core: [number, number, number]; pre: string[] };
+
+/** The version a release tag names, or null when the tag is not one. */
+export function parseVersion(tag: string): Version | null {
+  const m = tag.match(RELEASE_TAG);
+  return m ? { core: [Number(m[1]), Number(m[2]), Number(m[3])], pre: m[4]?.split(".") ?? [] } : null;
+}
+
+/** Semantic Versioning 2.0 precedence: negative when `a` comes first. */
+export function compareVersions(a: Version, b: Version): number {
+  for (let i = 0; i < 3; i++) if (a.core[i] !== b.core[i]) return a.core[i]! - b.core[i]!;
+  // A release follows its prereleases.
+  if (!a.pre.length || !b.pre.length) return b.pre.length - a.pre.length;
+  for (let i = 0; i < Math.min(a.pre.length, b.pre.length); i++) {
+    const [x, y] = [a.pre[i]!, b.pre[i]!];
+    if (x === y) continue;
+    const [nx, ny] = [/^\d+$/.test(x), /^\d+$/.test(y)];
+    if (nx && ny) return Number(x) - Number(y);
+    if (nx !== ny) return nx ? -1 : 1;
+    return x < y ? -1 : 1;
+  }
+  return a.pre.length - b.pre.length;
+}
+
+/** The highest release tag among `tags`, or null. */
+export function latestRelease(tags: string[]): string | null {
+  let best: { tag: string; v: Version } | null = null;
+  for (const tag of tags) {
+    const v = parseVersion(tag);
+    if (v && (!best || compareVersions(v, best.v) > 0)) best = { tag, v };
+  }
+  return best?.tag ?? null;
+}
+
+/** The next patch, minor and major tags after `latest`. A prerelease's patch is its own release. */
+export function nextReleases(latest: string | null) {
+  const v = latest ? parseVersion(latest) : null;
+  if (!v) return { patch: "v0.0.1", minor: "v0.1.0", major: "v1.0.0" };
+  const [major, minor, patch] = v.core;
+  return { patch: `v${major}.${minor}.${v.pre.length ? patch : patch + 1}`, minor: `v${major}.${minor + 1}.0`, major: `v${major + 1}.0.0` };
+}
+
+export type ReleaseFields = { repository: string; tag: string; sha: string };
+
+/** The shape of a release request; whether it is the head and a later version is checked against GitHub. */
+export function validateRelease(body: unknown, canonicalRepository: (r: string) => string | null): Validation<ReleaseFields> {
+  const input = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
+  const errors: FieldErrors<ReleaseFields> = {};
+  const repository = canonicalRepository(text(input.repository));
+  if (!repository) errors.repository = "Choose a repository the GitHub App is installed on";
+  const tag = text(input.tag);
+  if (!parseVersion(tag)) errors.tag = "Enter a version tag such as v1.2.3 or v1.2.3-rc.1";
+  const sha = text(input.sha).toLowerCase();
+  if (!COMMIT.test(sha)) errors.sha = "Send the full commit SHA of the default branch head";
+  if (Object.keys(errors).length) return { ok: false, errors };
+  return { ok: true, value: { repository: repository!, tag, sha } };
+}

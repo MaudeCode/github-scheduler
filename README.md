@@ -178,6 +178,8 @@ All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's ses
 | `GET /api/runs?repository=&workflow=&branch=&event=&limit=` | Recent [workflow runs](#following-runs) of every workflow in the repository, newest first (default 30, max 100). `workflow` is a file name or ID. |
 | `GET /api/runs/:id?repository=` | One run and the jobs of its latest attempt, with their steps. |
 | `GET /api/jobs/:id/log?repository=` | A finished job's log as `text/plain`, at most its last 512 KB. `409` while the job is still running; `503` with `Retry-After` while four other logs are downloading. |
+| `GET /api/releases?repository=` | What a [release](#cutting-releases) would start from: `defaultBranch`, `head` (`sha`, first line of `message`, `committedAt`, `url`), `latest` release tag and its `url`, `unreleased` commit count and `compareUrl`, suggested `next` `patch`, `minor` and `major` tags, and the `runs` the latest tag started. |
+| `POST /api/releases` | Cut a release. Body `{repository, tag, sha}`: `sha` must be the current head, and `tag` a version after the latest. `201` with `{release: {repository, tag, sha, tagUrl}}`; a retry of a release that exists returns `200`. |
 | `GET /api/tokens` | Unrevoked API tokens. Operator only, like every `/api/tokens` route. |
 | `POST /api/tokens` | Issue a token. Returns `{token, secret}`. |
 | `PUT /api/tokens/:id` | Replace `name`, `permissions`, `repositories` and `limits`. Leaving `limits` out keeps the current ones. |
@@ -186,7 +188,7 @@ All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's ses
 | `GET /healthz` | Liveness, no auth. |
 | `GET /readyz` | Database reachable, last tick time; no auth. |
 
-`/api/workflows`, `/api/refs`, `/api/runs` and `/api/jobs` return `404` when the App is not installed on the repository, which is also the answer when `repository` is missing or outside an API token's list. They return `503` when the installed repositories can't be loaded, and `502` when GitHub can't answer.
+`/api/workflows`, `/api/refs`, `/api/runs`, `/api/jobs` and `/api/releases` return `404` when the App is not installed on the repository, which is also the answer when `repository` is missing or outside an API token's list. They return `503` when the installed repositories can't be loaded, and `502` when GitHub can't answer.
 
 ```sh
 curl -H "Authorization: Bearer $OPERATOR_TOKEN" -H "Content-Type: application/json" \
@@ -218,6 +220,7 @@ The secret appears only in the response to `POST /api/tokens` and `POST /api/tok
 | `delete` | `none`, `own`, `all` | Deleting a schedule and its history. |
 | `attempts` | `none`, `own`, `all` | Reconciling and resolving attempts. |
 | `runs` | `true`, `false` | Reading workflow runs, their jobs and logs, in its repositories. |
+| `release` | `true`, `false` | Reading a repository's release state, including the latest tag's runs, and cutting releases, in its repositories. |
 
 `own` means schedules this token created; `createdByToken` on a schedule names its creator and is `null` when the operator created it. The workflow and ref lists need `create` or `edit` to be granted. `GET /api/meta` and `GET /api/cron-preview` work for any token.
 
@@ -279,6 +282,8 @@ Lowering a limit doesn't change existing schedules, which keep running. It appli
 | `list_runs(repository, workflow?, branch?, event?, limit?)` | `GET /api/runs` |
 | `get_run(id, repository)` | `GET /api/runs/:id` |
 | `get_job_log(id, repository)` | `GET /api/jobs/:id/log` |
+| `get_release(repository)` | `GET /api/releases` |
+| `cut_release(repository, tag, sha)` | `POST /api/releases` |
 
 `/api/events` and `/api/tokens` have no tools. There are no MCP resources, prompts or subscriptions, and no MCP OAuth.
 
@@ -287,6 +292,19 @@ Lowering a limit doesn't change existing schedules, which keep running. It appli
 The Runs page (`/runs`) follows workflow runs without leaving Scheduler: every workflow and event in a repository, not only the runs Scheduler dispatched. Choose a repository, then a run, to see its status, event, branch or tag, commit and duration, and each job of its latest attempt with its steps. "Show log" loads a finished job's log, scrolled to its end. While anything shown is queued or in progress, the page reads it again every 10 seconds, and stops once everything has finished or the page is hidden. Run links on History and the schedule detail open here; "Open on GitHub" is one click away. `?repository=&run=` keeps the choice in the URL.
 
 Runs, jobs and logs are read from GitHub on every request with the same Actions token that dispatches, so the App needs no extra permission. GitHub hands a log out as a redirect to short-lived storage; Scheduler fetches it without its token and streams it through a 512 KB tail buffer, so a long log costs no more memory than a short one. At most four logs download at once. GitHub's REST API has no log for a job still running.
+
+## Cutting releases
+
+Across these repositories a release is the same act: push a `vX.Y.Z` tag on a default-branch commit, and a workflow triggered by `push: tags: v*` builds and publishes it. The Releases page (`/releases`) does that push. Choose a repository to see the latest release tag, the head of the default branch, and how many commits are unreleased. Pick Patch, Minor or Major, each showing its tag, or Custom for any `vX.Y.Z` with an optional prerelease such as `v1.5.0-rc.1`, then "Cut". After a confirmation, Scheduler creates an annotated tag at the head (message `<repo> X.Y.Z`) and then its ref. GitHub treats that like a pushed tag, so the release workflow starts. The page then follows the runs the latest tag started, each opening in the [run view](#following-runs), and reads again every 10 seconds until they finish, or for up to two minutes while GitHub has started none yet.
+
+The rules, checked against GitHub at the moment of the cut:
+
+- **The head that was shown is the head that is tagged.** The request carries the commit SHA; if the default branch has moved since, it is refused with `409` and the new head, so nothing is released unseen.
+- **Versions only go up.** A release tag is `v` plus a [semantic version](https://semver.org) without build metadata. It must come after the highest such tag in the repository, by semantic-version precedence (`v1.2.0-rc.1` comes before `v1.2.0`). Other tags (`nightly`, `app-v1.0.0`) are ignored.
+- **A retry is the same release.** If the tag already points at that commit, the answer is `200` with the release and nothing is written. The same tag at another commit is a `409`.
+- GitHub refusing the tag (a ruleset, a missing permission) is a `409` with GitHub's message. A timeout or GitHub error is a `502`; retrying is safe.
+
+Each cut is logged with the repository, tag, commit and who cut it. Repositories whose release workflow requires a signed tag (verified by GitHub against a person's key) can't be released from here, because a tag made through the API is not signed by a person.
 
 ## Persistence and backup
 
@@ -300,7 +318,8 @@ Copying the files directly is only safe while the service is stopped, and must i
 
 ## Live provisioning (not done by this repository)
 
-1. Create a GitHub App with repository permission **Actions: Read and write** (Metadata read is implied). Optionally add **Contents: Read-only**: the schedule form then lists only workflows with a `workflow_dispatch` trigger and offers branches and tags for the ref. Without it, the form lists every active workflow and the ref is typed. Dispatch never uses this permission. No webhooks or events are needed.
+1. Create a GitHub App with repository permission **Actions: Read and write** (Metadata read is implied). Optionally add **Contents**: with **Read-only**, the schedule form lists only workflows with a `workflow_dispatch` trigger and offers branches and tags for the ref; without it, the form lists every active workflow and the ref is typed. **Read and write** also lets Scheduler [cut releases](#cutting-releases); only that uses write, with a token limited to the one repository. Dispatch never uses Contents. No webhooks or events are needed.
+   If a repository restricts who may create `v*` tags with a ruleset, add the App as a bypass actor on that ruleset, or cutting a release there is refused.
 2. Install it with **Only select repositories** and pick the repositories you want to schedule, then download a private key.
 3. Ensure each target workflow has an `on: workflow_dispatch` trigger with the inputs your schedules send.
 4. Store the operator token and App private key as secrets mounted as files. Deploy one replica with a persistent volume at `/data`, behind TLS.

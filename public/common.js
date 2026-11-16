@@ -76,7 +76,7 @@ export function relative(iso) {
   /** @type {[Intl.RelativeTimeFormatUnit, number][]} */
   const units = [["year", 31_536_000], ["month", 2_592_000], ["week", 604_800], ["day", 86_400], ["hour", 3600], ["minute", 60]];
   for (const [unit, size] of units) if (Math.abs(seconds) >= size) return RELATIVE.format(Math.trunc(seconds / size), unit);
-  return seconds < 0 ? "just now" : "in under a minute";
+  return seconds <= 0 ? "just now" : "in under a minute";
 }
 
 /** An element showing how far `iso` is from now, kept current by `tick()`. @param {string} iso @param {string} [className] */
@@ -319,6 +319,88 @@ export function runLink(run, repository) {
   const a = el("a", `#${run.id}`);
   a.href = runHref(repository, run.id);
   return a;
+}
+
+/** Remember the repository last chosen on a page, where the browser allows it. @param {string} key @param {string} repository */
+export function rememberRepository(key, repository) {
+  try {
+    localStorage.setItem(key, repository);
+  } catch {}
+}
+
+/**
+ * Fill a repository `select` from /api/meta, organizations as groups, and pick the one the URL's `?repository=` names,
+ * else the one last chosen on this page, else the first. Resolves to the pick, or "" when there is none.
+ * @param {HTMLSelectElement} select @param {string} key where the page remembers its choice
+ */
+export async function loadRepositoryChoice(select, key) {
+  const meta = await api("GET", "/api/meta");
+  if (meta.repositoriesError) throw new Error(meta.repositoriesError);
+  /** @type {string[]} */
+  const listed = meta.repositories;
+  if (!listed.length) {
+    select.replaceChildren(new Option("No repositories", ""));
+    return "";
+  }
+  select.replaceChildren(
+    ...groupRepositories(listed).map(({ owner, repositories }) => {
+      const group = document.createElement("optgroup");
+      group.label = owner;
+      group.append(...repositories.map((r) => new Option(repositoryName(r), r)));
+      return group;
+    }),
+  );
+  let remembered = "";
+  try {
+    remembered = localStorage.getItem(key) ?? "";
+  } catch {}
+  const wanted = [new URLSearchParams(location.search).get("repository") ?? "", remembered].find((w) => w && listed.some((r) => sameName(r, w)));
+  return listed.find((r) => sameName(r, wanted ?? "")) ?? listed[0] ?? "";
+}
+
+/** A dot in a badge's tone, with its label for screen readers. @param {{label: string, tone: string}} b */
+export function toneDot(b) {
+  const d = el("span", undefined, `dot tone-${b.tone}`);
+  d.title = b.label;
+  return [d, el("span", b.label, "sr-only")];
+}
+
+/** One run in a `.pick-list`, opening the run view: workflow, title and event, start time and branch or tag. @param {any} r @param {string} repository @param {boolean} [current] */
+export function runItem(r, repository, current = false) {
+  const a = el("a");
+  a.href = runHref(repository, r.id);
+  if (current) a.setAttribute("aria-current", "true");
+  const next = el("span", undefined, "next");
+  const at = el("strong");
+  at.append(relativeEl(r.createdAt));
+  next.append(at, r.branch ?? "");
+  a.append(...toneDot(r.badge), el("span", r.workflow ?? `Run ${r.id}`, "name"), el("span", `${r.title ?? ""} · ${r.event}`, "sub"), next);
+  a.title = r.badge.label;
+  const li = el("li");
+  li.append(a);
+  return li;
+}
+
+/** Runs still queued or in progress are read again this often while the page is visible. */
+const FOLLOW_MS = 10_000;
+
+/**
+ * A page load that keeps following GitHub: while `read` resolves true, the page reloads every 10 seconds.
+ * A failed read keeps the last answer, so a GitHub hiccup only delays the next reload.
+ * @param {() => Promise<boolean>} read
+ */
+export function following(read) {
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let timer;
+  let active = false;
+  return async () => {
+    clearTimeout(timer);
+    try {
+      active = await read();
+    } finally {
+      if (active) timer = setTimeout(() => !document.hidden && void refresh(), FOLLOW_MS);
+    }
+  };
 }
 
 /** A link styled as a button that leaves for GitHub. @param {string} href @param {string} label */

@@ -33,6 +33,8 @@ const TOOLS: Record<string, "read" | "destructive" | undefined> = {
   list_runs: "read",
   get_run: "read",
   get_job_log: "read",
+  get_release: "read",
+  cut_release: undefined,
 };
 
 async function issue(permissions: object = {}, repositories: string[] | null = null) {
@@ -133,6 +135,16 @@ describe("the current protocol", () => {
     expect((await tool(client, "list_runs", { repository: REPOS[0], branch: "v1.0.0", event: "push" })).json().runs.map((r: { id: number }) => r.id)).toEqual([run.id]);
     const [job] = (await tool(client, "get_run", { id: run.id, repository: REPOS[0] })).json().jobs;
     expect((await tool(client, "get_job_log", { id: job.id, repository: REPOS[0] })).text).toBe("released\n");
+  });
+
+  test("the release tools cut a release from the head get_release returns, then follow its runs", async () => {
+    h = harness();
+    h.fake.setRefs(REPOS[0], { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0"] });
+    h.fake.commit(REPOS[0], "Change");
+    const client = await connect((await issue({ release: true })).secret);
+    const { head, next } = (await tool(client, "get_release", { repository: REPOS[0] })).json();
+    expect((await tool(client, "cut_release", { repository: REPOS[0], tag: next.minor, sha: head.sha })).json().release.tag).toBe("v1.1.0");
+    expect((await tool(client, "get_release", { repository: REPOS[0] })).json().runs.map((r: { branch: string }) => r.branch)).toEqual(["v1.1.0"]);
   });
 
   test("the operator token works through the same path", async () => {

@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <!--app-head-->
+    <title>Releases · GitHub Scheduler</title>
+    <link rel="icon" type="image/png" href="/favicon.png" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/releases.js"></script>
+  </head>
+  <body>
+    <!--header-->
+    <main>
+      <div class="page release-page">
+        <div class="page-head">
+          <h2 id="releases-heading">Releases</h2>
+          <label class="inline">Repository <select id="release-repository"><option value="">Loading…</option></select></label>
+        </div>
+        <p id="status" role="status" aria-live="polite"></p>
+        <div id="release-facts"></div>
+
+        <section class="block" id="cut" aria-labelledby="cut-heading" hidden>
+          <div class="block-head"><h3 id="cut-heading">Cut a release</h3></div>
+          <form id="cut-form" novalidate>
+            <fieldset>
+              <legend class="sr-only">Version</legend>
+              <div class="check-row" id="versions">
+                <label class="check"><input type="radio" name="bump" value="patch" checked data-1p-ignore /> Patch <code data-tag="patch"></code></label>
+                <label class="check"><input type="radio" name="bump" value="minor" data-1p-ignore /> Minor <code data-tag="minor"></code></label>
+                <label class="check"><input type="radio" name="bump" value="major" data-1p-ignore /> Major <code data-tag="major"></code></label>
+                <label class="check"><input type="radio" name="bump" value="custom" data-1p-ignore /> Custom</label>
+              </div>
+            </fieldset>
+            <div class="field" id="custom-field" hidden>
+              <label for="f-tag">Version tag</label>
+              <input id="f-tag" class="mono" placeholder="v1.2.3-rc.1" autocomplete="off" spellcheck="false" autocapitalize="off" data-1p-ignore />
+            </div>
+            <p class="field-error" id="e-tag"></p>
+            <p class="field-hint" id="h-cut"></p>
+            <div class="cut-actions"><button type="submit" class="primary" id="cut-button"><svg aria-hidden="true"><use href="/icons.svg#tag"></use></svg><span>Cut release</span></button></div>
+          </form>
+        </section>
+
+        <section class="block" id="release-runs" aria-labelledby="runs-heading" hidden>
+          <div class="block-head"><h3 id="runs-heading">Runs</h3><a id="all-runs" href="/runs">All runs</a></div>
+          <ul class="pick-list flush" id="release-run-list"></ul>
+          <p class="muted small" id="release-runs-empty" hidden></p>
+        </section>
+      </div>
+    </main>
+    <!--data-->
+  </body>
+</html>
