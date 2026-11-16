@@ -19,7 +19,7 @@ describe("authentication", () => {
       const ui = await h.call("GET", path, undefined, { authorization: "" });
       expect(ui.text).toContain('action="/login"');
       expect(ui.text).toContain('href="/favicon.png"');
-      expect(ui.text).not.toContain("/app.js");
+      expect(ui.text).not.toContain("/schedules.js");
       expect(ui.text).not.toContain('id="first-view"');
     }
     const icon = await h.app.fetch(new Request("http://scheduler.test/favicon.png"));
@@ -36,7 +36,7 @@ describe("authentication", () => {
     expect(signedIn.headers.get("set-cookie")).toContain("HttpOnly; SameSite=Lax; Max-Age=43200");
 
     const session = { authorization: "", cookie };
-    expect((await h.call("GET", "/", undefined, session)).text).toContain("/app.js");
+    expect((await h.call("GET", "/", undefined, session)).text).toContain("/schedules.js");
     expect((await h.call("POST", "/api/schedules", VALID, { ...session, "content-type": "text/plain" })).status).toBe(415);
     expect((await h.call("POST", "/api/schedules", VALID, session)).status).toBe(201);
     h.restart(); // an image update keeps the session

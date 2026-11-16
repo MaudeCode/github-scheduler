@@ -1,5 +1,12 @@
 // @ts-check
-import { $, api, badge, block, button, CRON_SHAPES, describeCron, dispatchItem, el, factList, formDialog, groupRepositories, notify, refresh, relativeEl, repositoryName, repositoryOwner, sameName, showCount, skeletonItems, start, textButton, transition, when } from "./common.js";
+import { skeletonItems } from "./ui/list.js";
+import { api, refresh, start } from "./lib/api.js";
+import { CRON_SHAPES, describeCron, groupRepositories, repositoryName, repositoryOwner, sameName, when } from "./lib/format.js";
+import { block, factList } from "./ui/detail.js";
+import { formDialog } from "./ui/dialog.js";
+import { $, badge, button, el, relativeEl, showCount, textButton, transition } from "./ui/elements.js";
+import { notify } from "./ui/notify.js";
+import { dispatchItem } from "./ui/timeline.js";
 
 const FIELDS = ["name", "repository", "workflow", "ref", "cron", "timezone", "inputs"];
 

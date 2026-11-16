@@ -1,6 +1,12 @@
 // @ts-check
 // Workflow runs of one repository, and the chosen run's jobs, steps and logs, read from GitHub through /api.
-import { $, api, badge, block, button, el, factList, following, githubLink, keep, loadRepositoryChoice, notify, recall, refresh, relativeEl, runItem, show, skeletonItems, start, textButton, toneDot, transition, when } from "./common.js";
+import { api, following, keep, recall, refresh, start } from "./lib/api.js";
+import { when } from "./lib/format.js";
+import { block, factList } from "./ui/detail.js";
+import { $, badge, button, el, githubLink, relativeEl, show, textButton, toneDot, transition } from "./ui/elements.js";
+import { runItem, skeletonItems } from "./ui/list.js";
+import { notify } from "./ui/notify.js";
+import { loadRepositoryChoice } from "./ui/repositories.js";
 
 const repositorySelect = /** @type {HTMLSelectElement} */ ($("run-repository"));
 /** The last repository chosen here, so the page reopens on it. */

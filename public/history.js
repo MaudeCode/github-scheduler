@@ -1,5 +1,8 @@
 // @ts-check
-import { $, api, button, dayLabel, dispatchItem, el, refresh, start } from "./common.js";
+import { api, refresh, start } from "./lib/api.js";
+import { dayLabel } from "./lib/format.js";
+import { $, button, el } from "./ui/elements.js";
+import { dispatchItem } from "./ui/timeline.js";
 
 const filter = /** @type {HTMLSelectElement} */ ($("history-filter"));
 const PAGE = 100;

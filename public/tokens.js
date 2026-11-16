@@ -1,5 +1,11 @@
 // @ts-check
-import { $, api, button, cell, checkbox, el, formDialog, moment, notify, refresh, repositoryPicker, rowActions, sameName, showCount, start, when } from "./common.js";
+import { api, refresh, start } from "./lib/api.js";
+import { sameName, when } from "./lib/format.js";
+import { formDialog } from "./ui/dialog.js";
+import { $, button, checkbox, el, moment, showCount } from "./ui/elements.js";
+import { notify } from "./ui/notify.js";
+import { repositoryPicker } from "./ui/repositories.js";
+import { cell, rowActions } from "./ui/table.js";
 
 /** The permissions a token holds per schedule: none, own or all. `create` is a checkbox of its own. */
 const SCOPED = { read: "Read", edit: "Edit", pause: "Pause and resume", trigger: "Trigger", delete: "Delete", attempts: "Resolve attempts" };

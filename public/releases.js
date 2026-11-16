@@ -1,7 +1,14 @@
 // @ts-check
 // The repositories the operator added, each with its latest release and what is unreleased. The chosen one shows
 // its unreleased commits, cuts a release (a tag on the default branch head) and follows the runs that tag started.
-import { $, api, block, bone, button, el, following, formDialog, githubLink, keep, notify, recall, refresh, relativeEl, repositoryName, repositoryOwner, repositoryPicker, runItem, sameName, show, showCount, skeletonItems, start, toneDot, transition } from "./common.js";
+import { block } from "./ui/detail.js";
+import { api, following, keep, recall, refresh, start } from "./lib/api.js";
+import { repositoryName, repositoryOwner, sameName } from "./lib/format.js";
+import { formDialog } from "./ui/dialog.js";
+import { $, bone, button, el, githubLink, relativeEl, show, showCount, toneDot, transition } from "./ui/elements.js";
+import { runItem, skeletonItems } from "./ui/list.js";
+import { notify } from "./ui/notify.js";
+import { repositoryPicker } from "./ui/repositories.js";
 
 const form = /** @type {HTMLFormElement} */ ($("cut-form"));
 const customTag = /** @type {HTMLInputElement} */ ($("f-tag"));

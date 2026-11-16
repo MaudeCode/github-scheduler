@@ -1,4 +1,5 @@
-import { join } from "node:path";
+import { readdirSync } from "node:fs";
+import { extname, join } from "node:path";
 import { Auth, mintTokenSecret, type Identity, type Principal } from "./auth";
 import type { Config } from "./config";
 import { GitHubClient, GitHubError, LOG_LIMIT_BYTES } from "./github";
@@ -12,32 +13,36 @@ import { Store, type Permissions, type ScheduleFields, type ScheduleRow, type To
 import { compareVersions, latestRelease, nextReleases, parseVersion, validateRelease, validateSchedule, validateTiming, validateToken, workflowReference, type ReleaseFields, type Validation } from "./validation";
 
 const PUBLIC_DIR = join(import.meta.dir, "..", "public");
-const STATIC: Record<string, string> = {
-  "/app.js": "text/javascript",
-  "/common.js": "text/javascript",
-  "/history.js": "text/javascript",
-  "/runs.js": "text/javascript",
-  "/reveal.js": "text/javascript",
-  "/releases.js": "text/javascript",
-  "/tokens.js": "text/javascript",
-  "/style.css": "text/css",
-  "/icons.svg": "image/svg+xml",
-  "/favicon.png": "image/png",
-  "/apple-touch-icon.png": "image/png",
-  "/icon-192.png": "image/png",
-  "/icon-512.png": "image/png",
-  "/manifest.webmanifest": "application/manifest+json",
-};
+/**
+ * Everything in `public/` a browser may fetch, found once at startup, so a new script or image needs no entry here.
+ * Page templates (.html) are not in it: they are rendered by `page`, never served as files.
+ */
+const TYPES: Record<string, string> = { ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png", ".webmanifest": "application/manifest+json" };
+const STATIC = new Map<string, string>(
+  (readdirSync(PUBLIC_DIR, { recursive: true }) as string[]).flatMap((file) => {
+    const type = TYPES[extname(file)];
+    return type ? [[`/${file.replaceAll("\\", "/")}`, type] as [string, string]] : [];
+  }),
+);
+/** Scripts and styles are linked under this prefix plus the version, so a release's files can be cached for good. */
+const VERSIONED = /^\/v\/[^/]+(\/.+)$/;
+const TITLE = "GitHub Scheduler";
 const SECURITY_HEADERS = {
   "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'",
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "no-referrer",
 };
 
+/** A template in `public/`, read once: the files of a running build do not change. */
+const templates = new Map<string, Promise<string>>();
+function template(file: string): Promise<string> {
+  if (!templates.has(file)) templates.set(file, Bun.file(join(PUBLIC_DIR, file)).text());
+  return templates.get(file)!;
+}
+
 const escapeHtml = (text: string) => text.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 /** A release build's version, which links to its release notes; a dev build has none. */
 const RELEASE = /^\d+\.\d+\.\d+$/;
-let sprite: string | undefined;
 
 function signedInDocument(returnTo: string): string {
   const href = escapeHtml(returnTo);
@@ -51,14 +56,6 @@ const RUNS_LIMIT = 30;
 const LOG_DOWNLOADS = 4;
 const encoder = new TextEncoder();
 const OIDC_SIGN_IN = `<a class="button primary" href="/auth/oidc/login">Sign in with Pocket ID</a><p class="divider">or</p>`;
-const APP_HEAD = `<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=contain" />
-    <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-title" content="Scheduler" />
-    <meta name="theme-color" content="#f4f4f2" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#0f1214" media="(prefers-color-scheme: dark)" />
-    <link rel="manifest" href="/manifest.webmanifest" />
-    <script src="/reveal.js"></script>`;
-
 function sessionView(identity: Identity) {
   return identity.method === "oidc" ? { method: "oidc", label: `Signed in as ${identity.name}` } : { method: "token", label: "Signed in with the operator token" };
 }
@@ -362,34 +359,34 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   }
 
   /** The signed-in pages in navigation order. `data` is what the page shows, so its first paint needs no request. */
-  const PAGES: Record<string, { file: string; label: string; data(url: URL): object }> = {
-    "/": { file: "index.html", label: "Schedules", data: () => ({ schedules: schedulesView() }) },
+  const PAGES: Record<string, { name: string; label: string; icon: string; data(url: URL): object }> = {
+    "/": { name: "schedules", label: "Schedules", icon: "calendar-sync", data: () => ({ schedules: schedulesView() }) },
     "/history": {
-      file: "history.html",
+      name: "history",
       label: "History",
+      icon: "history",
       data(url) {
         const filter = historyFilter(url);
         return { schedules: schedulesView(), filter, occurrences: historyView(filter === null ? undefined : [filter]) };
       },
     },
     // Runs come from GitHub, so the page asks for them after its first paint.
-    "/runs": { file: "runs.html", label: "Runs", data: (url) => ({ known: known("runs", url.searchParams.get("repository") ?? "") ?? null }) },
-    "/releases": { file: "releases.html", label: "Releases", data() {
+    "/runs": { name: "runs", label: "Runs", icon: "activity", data: (url) => ({ known: known("runs", url.searchParams.get("repository") ?? "") ?? null }) },
+    "/releases": { name: "releases", label: "Releases", icon: "tag", data() {
         const repositories = store.listReleaseRepositories();
         return { repositories, known: Object.fromEntries(repositories.flatMap((r) => (known("release", r) ? [[r, known("release", r)]] : []))) };
       },
     },
-    "/tokens": { file: "tokens.html", label: "Tokens", data: () => ({ tokens: store.listTokens().map(tokenView) }) },
+    "/tokens": { name: "tokens", label: "Tokens", icon: "key-round", data: () => ({ tokens: store.listTokens().map(tokenView) }) },
   };
 
-  const ICONS: Record<string, string> = { "/": "calendar-sync", "/history": "history", "/runs": "activity", "/releases": "tag", "/tokens": "key-round" };
   /** The sidebar of every signed-in page. */
   function header(current: string, session: string): string {
     const links = Object.entries(PAGES).map(
       // The name is on the link itself, so it survives the narrow widths where the stylesheet hides the label.
-      ([path, { label }]) => `<a href="${path}" aria-label="${label}" title="${label}"${path === current ? ' aria-current="page"' : ""}><svg aria-hidden="true"><use href="/icons.svg#${ICONS[path]}"></use></svg><span>${label}</span></a>`,
+      ([path, { label, icon }]) => `<a href="${path}" aria-label="${label}" title="${label}"${path === current ? ' aria-current="page"' : ""}><svg aria-hidden="true"><use href="#i-${icon}"></use></svg><span>${label}</span></a>`,
     );
-    return `<aside class="side"><a class="brand" href="/"><svg aria-hidden="true"><use href="/icons.svg#calendar-sync"></use></svg><h1>GitHub Scheduler</h1></a><nav aria-label="Pages">${links.join("")}</nav><div class="session"><span id="signed-in-as">${escapeHtml(session)}</span><form method="post" action="/logout"><button type="submit" class="icon quiet" aria-label="Sign out" title="Sign out"><svg aria-hidden="true"><use href="/icons.svg#log-out"></use></svg></button></form><span id="version">${RELEASE.test(config.version) ? `<a href="https://github.com/MaudeCode/github-scheduler/releases/tag/v${config.version}">v${config.version}</a>` : `v${escapeHtml(config.version)}`}</span></div></aside>`;
+    return `<aside class="side"><a class="brand" href="/"><svg aria-hidden="true"><use href="#i-calendar-sync"></use></svg><h1>${TITLE}</h1></a><nav aria-label="Pages">${links.join("")}</nav><div class="session"><span id="signed-in-as">${escapeHtml(session)}</span><form method="post" action="/logout"><button type="submit" class="icon quiet" aria-label="Sign out" title="Sign out"><svg aria-hidden="true"><use href="#i-log-out"></use></svg></button></form><span id="version">${RELEASE.test(config.version) ? `<a href="https://github.com/MaudeCode/github-scheduler/releases/tag/v${config.version}">v${config.version}</a>` : `v${escapeHtml(config.version)}`}</span></div></aside>`;
   }
 
   // Live updates: every open page holds an event stream and reloads its lists when the database changed.
@@ -719,7 +716,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     } catch (err) {
       const code = (err as { code?: unknown }).code;
       log.warn("OIDC provider unavailable", { error: typeof code === "string" ? code : (err as Error).name });
-      const res = await page("login.html", 502, "Pocket ID is unavailable. Sign in with the operator token.");
+      const res = await page("login", 502, "Pocket ID is unavailable. Sign in with the operator token.");
       if (options.silent) res.headers.append("Set-Cookie", auth.ssoCookie(false));
       return res;
     }
@@ -741,8 +738,12 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         ready ? 200 : 503,
       );
     }
-    if (method === "GET" && STATIC[path]) {
-      return new Response(Bun.file(join(PUBLIC_DIR, path.slice(1))), { headers: { "Content-Type": STATIC[path]! } });
+    const file = path.match(VERSIONED)?.[1] ?? path;
+    const type = method === "GET" ? STATIC.get(file) : undefined;
+    if (type) {
+      // A release never changes, so its versioned files are kept; anything else is checked with the server each time.
+      const keep = file !== path && RELEASE.test(config.version);
+      return new Response(Bun.file(join(PUBLIC_DIR, file.slice(1))), { headers: { "Content-Type": type, "Cache-Control": keep ? "public, max-age=31536000, immutable" : "no-cache" } });
     }
     if (method === "POST" && path === "/login") {
       const form = await req.formData().catch(() => null);
@@ -755,7 +756,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         return new Response(null, { status: 303, headers });
       }
       log.warn("Sign-in", { method: "token", outcome: "rejected" });
-      return page("login.html", 401, "Invalid token");
+      return page("login", 401, "Invalid token");
     }
     if (method === "GET" && path === "/auth/oidc/login" && oidc) {
       return beginOidc();
@@ -763,7 +764,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     if (method === "GET" && path === CALLBACK_PATH && oidc) {
       const result = await oidc.complete(req);
       if (!result.ok) {
-        const res = await page("login.html", result.status, result.message);
+        const res = await page("login", result.status, result.message);
         res.headers.append("Set-Cookie", oidc.clearLoginCookie());
         if (result.silent) res.headers.append("Set-Cookie", auth.ssoCookie(false));
         return res;
@@ -786,11 +787,11 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       // An API token can't load a page, only the operator can.
       if (auth.authenticate(req)?.kind !== "operator") {
         if (oidc && auth.prefersSso(req)) return beginOidc({ silent: true, returnTo: url.pathname + url.search });
-        return page("login.html");
+        return page("login");
       }
       const identity = auth.identity(req) ?? { method: "token" };
       const firstView = { session: sessionView(identity), version: config.version, ...signedInPage.data(url) };
-      const res = await page(signedInPage.file, 200, undefined, firstView, header(path, firstView.session.label));
+      const res = await page(signedInPage.name, 200, undefined, firstView, header(path, firstView.session.label));
       // Existing OIDC sessions acquire the recovery hint without another sign-in after an upgrade.
       if (identity.method === "oidc" && !auth.prefersSso(req)) res.headers.append("Set-Cookie", auth.ssoCookie(true));
       return res;
@@ -814,20 +815,31 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return json({ error: "Not found" }, 404);
   }
 
-  /** Serve a static page; `error` must be fixed server text, never request data. `data` is embedded as inert JSON. */
-  async function page(file: string, status = 200, error?: string, data?: unknown, top?: string): Promise<Response> {
-    let html = await Bun.file(join(PUBLIC_DIR, file)).text();
-    html = html.replace("<!--app-head-->", APP_HEAD);
-    // "<" is escaped so no stored text (a schedule name) can close the script element, and the
-    // replacement is a function so "$`" in that text is not expanded into the page around it.
-    if (data) html = html.replace("<!--data-->", () => `<script id="first-view" type="application/json">${JSON.stringify(data).replace(/</g, "\\u003c")}</script>`);
-    if (top) html = html.replace("<!--header-->", top);
-    if (error) html = html.replace("<!--error-->", `<p class="error" role="alert">${error}</p>`);
-    if (oidc) html = html.replace("<!--oidc-->", OIDC_SIGN_IN);
-    // Icons are part of the page, so they are there at its first paint and are never asked for again.
-    sprite ??= (await Bun.file(join(PUBLIC_DIR, "icons.svg")).text()).replace("<svg ", '<svg class="sprite" aria-hidden="true" ').replaceAll('<symbol id="', '<symbol id="i-');
-    // The prefix keeps an icon's name apart from the page's own element IDs.
-    html = html.replaceAll('href="/icons.svg#', 'href="#i-').replace(/<body[^>]*>/, (body) => body + sprite);
+  /**
+   * Render a page: its fragment from `public/pages` inside the one layout. `error` must be fixed server text, never
+   * request data. `data` is embedded as inert JSON, and `top` is the sidebar of a signed-in page.
+   */
+  async function page(name: string, status = 200, error?: string, data?: unknown, top = ""): Promise<Response> {
+    const [layout, fragment, icons] = await Promise.all([template("layout.html"), template(`pages/${name}.html`), template("icons.svg")]);
+    const signedIn = Object.values(PAGES).find((p) => p.name === name);
+    // Linked under the version, so a release's script, what it imports and the stylesheet are downloaded once.
+    const versioned = `/v/${encodeURIComponent(config.version)}`;
+    const parts: Record<string, string> = {
+      title: signedIn ? (signedIn.name === "schedules" ? TITLE : `${signedIn.label} · ${TITLE}`) : `Sign in · ${TITLE}`,
+      script: signedIn ? `<script type="module" src="${versioned}/${name}.js"></script>` : "",
+      body: signedIn ? "" : ' class="login-page"',
+      // Icons are part of the page, so they are there at its first paint. The prefix keeps their names apart from element IDs.
+      sprite: icons.replace("<svg ", '<svg class="sprite" aria-hidden="true" ').replaceAll('<symbol id="', '<symbol id="i-'),
+      header: top,
+      page: fragment.replaceAll('href="/icons.svg#', 'href="#i-'),
+      // "<" is escaped so no stored text (a schedule name) can close the script element.
+      data: data ? `<script id="first-view" type="application/json">${JSON.stringify(data).replace(/</g, "\\u003c")}</script>` : "",
+      error: error ? `<p class="error" role="alert">${error}</p>` : "",
+      oidc: oidc ? OIDC_SIGN_IN : "",
+    };
+    // One pass, with a function, so text put in (a name with "$&" in it) is never read as a pattern, and nothing put in is itself filled in.
+    const fill = (html: string) => html.replace(/<!--([a-z]+)-->/g, (marker, key: string) => parts[key] ?? marker);
+    const html = fill(layout.replace("<!--page-->", () => fill(parts.page!))).replace('href="/style.css"', `href="${versioned}/style.css"`);
     return new Response(html, { status, headers: { "Content-Type": "text/html; charset=utf-8" } });
   }
 

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { groupRepositories } from "../public/common.js";
+import { groupRepositories } from "../public/lib/format.js";
 import { harness } from "./harness";
 
 test("groupRepositories sorts owners and repositories case-insensitively, merges owners differing only in case, and keeps full names", () => {

@@ -1,0 +1,97 @@
+<main>
+  <div class="page">
+  <div class="page-head">
+    <h2 id="tokens-heading">Tokens<span class="count" id="tokens-count"></span></h2>
+    <button type="button" id="new-token" class="primary"><svg aria-hidden="true"><use href="/icons.svg#plus"></use></svg>New token</button>
+  </div>
+  <p id="status" role="status" aria-live="polite"></p>
+
+  <div class="table-wrap">
+    <table id="tokens" role="table" aria-labelledby="tokens-heading">
+      <thead>
+        <tr>
+          <th scope="col">Token</th>
+          <th scope="col">Access</th>
+          <th scope="col">Repositories</th>
+          <th scope="col">Last used</th>
+          <th scope="col"><span class="sr-only">Actions</span></th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <div id="tokens-empty" class="empty" hidden>
+    <p>No tokens yet</p>
+    <button type="button" class="primary" data-new-token><svg aria-hidden="true"><use href="/icons.svg#plus"></use></svg>New token</button>
+  </div>
+  </div>
+</main>
+
+<dialog id="editor" aria-labelledby="editor-heading">
+  <form novalidate>
+    <div class="dialog-head">
+      <h2 id="editor-heading">New token</h2>
+      <button type="button" class="icon quiet" data-cancel aria-label="Close" title="Close"><svg aria-hidden="true"><use href="/icons.svg#x"></use></svg></button>
+    </div>
+    <div class="dialog-body">
+      <div class="field">
+        <label for="f-name">Name</label>
+        <input id="f-name" name="name" required maxlength="100" autocomplete="off" autofocus data-1p-ignore />
+        <p class="field-error" id="e-name"></p>
+      </div>
+
+      <fieldset>
+        <legend>Permissions</legend>
+        <p class="field-hint">A token can only act on schedules it can read.</p>
+        <table class="matrix" id="scoped-permissions">
+          <thead><tr><th scope="col"><span class="sr-only">Permission</span></th><th scope="col">None</th><th scope="col">Own schedules</th><th scope="col">All schedules</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <div id="permission-flags"></div>
+        <p class="field-error" id="e-permissions"></p>
+      </fieldset>
+
+      <fieldset id="repository-scope">
+        <legend>Repositories</legend>
+        <div class="check-row">
+          <label class="check"><input type="radio" name="scope" value="all" checked data-1p-ignore /> <span id="scope-all-label">All installed repositories</span></label>
+          <label class="check"><input type="radio" name="scope" value="selected" data-1p-ignore /> <span id="scope-selected-label">Selected</span></label>
+        </div>
+        <div id="repository-list" class="repository-list" hidden></div>
+        <p class="field-error" id="e-repositories"></p>
+      </fieldset>
+
+      <fieldset>
+        <legend>Limits</legend>
+        <p class="field-hint">Blank means no limit.</p>
+        <div class="field-grid" id="limits"></div>
+        <p class="field-error" id="e-limits"></p>
+      </fieldset>
+    </div>
+    <div class="actions">
+      <button type="button" class="quiet" data-cancel>Cancel</button>
+      <button type="submit" class="primary">Save token</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="secret" aria-labelledby="secret-heading">
+  <div class="dialog-body-wrap">
+    <div class="dialog-head">
+      <h2 id="secret-heading"></h2>
+      <button type="button" id="close-secret" class="icon quiet" aria-label="Close" title="Close"><svg aria-hidden="true"><use href="/icons.svg#x"></use></svg></button>
+    </div>
+    <div class="dialog-body">
+      <div class="field">
+        <label for="secret-value">Token</label>
+        <div class="copy-field">
+          <input id="secret-value" class="mono" readonly autocomplete="off" spellcheck="false" data-1p-ignore />
+          <button type="button" id="copy-secret" class="icon" aria-label="Copy" title="Copy"><svg aria-hidden="true"><use href="/icons.svg#copy"></use></svg></button>
+        </div>
+        <p class="field-hint">Shown once. Copy it now.</p>
+        <p class="field-hint" id="copy-status" role="status"></p>
+      </div>
+    </div>
+  </div>
+</dialog>
+  

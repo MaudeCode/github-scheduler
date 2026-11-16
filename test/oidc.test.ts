@@ -74,7 +74,7 @@ describe("OIDC sign-in", () => {
     expect(setCookie(callback, "gs_oidc")).toContain("Max-Age=0");
 
     const cookie = `gs_session=${cookieValue(session)}`;
-    expect(await (await browser("/", { cookie })).text()).toContain("/app.js");
+    expect(await (await browser("/", { cookie })).text()).toContain("/schedules.js");
     const meta = await (await browser("/api/meta", { cookie })).json();
     expect(meta.session).toEqual({ method: "oidc", label: "Signed in as Ada Lovelace" });
 

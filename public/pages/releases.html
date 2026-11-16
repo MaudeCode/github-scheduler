@@ -1,0 +1,60 @@
+<main class="split" id="split">
+  <p id="status" role="status" aria-live="polite"></p>
+  <section class="list-pane" aria-labelledby="releases-heading">
+    <div class="page-head">
+      <h2 id="releases-heading">Releases<span class="count" id="releases-count"></span></h2>
+      <button type="button" id="add-repository" class="primary"><svg aria-hidden="true"><use href="/icons.svg#plus"></use></svg>Add</button>
+    </div>
+    <ul id="release-list" class="pick-list"></ul>
+    <div id="releases-empty" class="empty" hidden>
+      <p>No repositories yet</p>
+      <button type="button" class="primary" data-add-repository><svg aria-hidden="true"><use href="/icons.svg#plus"></use></svg>Add repositories</button>
+    </div>
+  </section>
+  <section class="detail-pane idle" id="detail">
+    <p id="detail-idle"></p>
+    <div id="release" hidden>
+      <div id="d-back"></div>
+      <div class="detail-head" id="d-head"></div>
+      <div class="hero" id="d-hero"></div>
+      <section class="block" aria-labelledby="cut-heading">
+        <div class="block-head"><h3 id="cut-heading">Cut a release</h3></div>
+        <form id="cut-form" novalidate>
+          <fieldset class="versions">
+            <legend class="sr-only">Version</legend>
+            <label class="check"><input type="radio" name="bump" value="patch" checked data-1p-ignore /> <span>Patch</span> <code data-tag="patch"></code></label>
+            <label class="check"><input type="radio" name="bump" value="minor" data-1p-ignore /> <span>Minor</span> <code data-tag="minor"></code></label>
+            <label class="check"><input type="radio" name="bump" value="major" data-1p-ignore /> <span>Major</span> <code data-tag="major"></code></label>
+            <label class="check"><input type="radio" name="bump" value="custom" data-1p-ignore /> <span>Custom</span> <input id="f-tag" class="mono" placeholder="v1.2.3-rc.1" aria-label="Version tag" autocomplete="off" spellcheck="false" autocapitalize="off" data-1p-ignore /></label>
+          </fieldset>
+          <p class="field-error" id="e-tag"></p>
+          <div class="cut-actions">
+            <button type="submit" class="primary" id="cut-button" disabled><svg aria-hidden="true"><use href="/icons.svg#tag"></use></svg><span>Cut release</span></button>
+            <span class="muted small" id="h-cut"></span>
+          </div>
+        </form>
+      </section>
+
+      <section class="block" id="d-commits"></section>
+      <section class="block" id="d-runs"></section>
+    </div>
+  </section>
+</main>
+
+<dialog id="adder" aria-labelledby="adder-heading">
+  <form novalidate>
+    <div class="dialog-head">
+      <h2 id="adder-heading">Add repositories</h2>
+      <button type="button" class="icon quiet" data-cancel aria-label="Close" title="Close"><svg aria-hidden="true"><use href="/icons.svg#x"></use></svg></button>
+    </div>
+    <div class="dialog-body">
+      <div id="adder-list" class="repository-list"></div>
+      <p class="field-error" id="e-repository"></p>
+    </div>
+    <div class="actions">
+      <button type="button" class="quiet" data-cancel>Cancel</button>
+      <button type="submit" class="primary" id="adder-submit">Add</button>
+    </div>
+  </form>
+</dialog>
+  
