@@ -1,0 +1,94 @@
+import { afterEach, expect, test } from "bun:test";
+import { compareVersions, latestRelease, nextReleases, parseVersion } from "../src/validation";
+import { REPOS, harness, type Harness } from "./harness";
+
+let h: Harness;
+afterEach(() => h?.cleanup());
+
+const repository = REPOS[0];
+const state = (headers?: Record<string, string>) => h.call("GET", `/api/releases?repository=${repository}`, undefined, headers);
+const cut = (tag: string, sha: string, headers?: Record<string, string>) => h.call("POST", "/api/releases", { repository, tag, sha }, headers);
+const refWrites = () => h.fake.requests.filter((r) => r === `POST /repos/${repository}/git/refs`).length;
+
+/** v1.0.0 and v1.1.0-rc.1 at an older commit, and two commits since. */
+function released() {
+  h = harness();
+  h.fake.setRefs(repository, { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0", "v1.1.0-rc.1", "nightly"] });
+  h.fake.commit(repository, "Add a feature");
+  return h.fake.commit(repository, "Fix a bug\n\nLonger body");
+}
+
+test("a release tags the default branch head with a repository-limited Contents: write token, and its runs follow", async () => {
+  const head = released();
+  const before = await state();
+  expect(before.status).toBe(200);
+  expect(before.body).toMatchObject({
+    defaultBranch: "main",
+    head: { sha: head, message: "Fix a bug" },
+    latest: { tag: "v1.1.0-rc.1" },
+    unreleased: 2,
+    next: { patch: "v1.1.0", minor: "v1.2.0", major: "v2.0.0" },
+    runs: [],
+  });
+
+  const created = await cut("v1.1.0", head);
+  expect(created.status).toBe(201);
+  expect(created.body.release).toMatchObject({ repository, tag: "v1.1.0", sha: head });
+  expect(h.fake.taggedCommit(repository, "v1.1.0")).toBe(head);
+  expect(h.fake.tokenRequests.at(-1)).toMatchObject({ repositories: ["api"], permissions: { contents: "write" } });
+
+  // The tag started the release workflow, and the release view follows it.
+  const after = await state();
+  expect(after.body).toMatchObject({ latest: { tag: "v1.1.0" }, unreleased: 0, next: { patch: "v1.1.1" } });
+  expect(after.body.runs).toMatchObject([{ branch: "v1.1.0", event: "push", active: true }]);
+
+  // A retry, say after a lost answer, is the same release and writes nothing.
+  const retried = await cut("v1.1.0", head);
+  expect([retried.status, retried.body.release.tag]).toEqual([200, "v1.1.0"]);
+  expect(refWrites()).toBe(1);
+});
+
+test("a release is refused, and nothing is tagged, for a malformed or older version, a moved head, a taken tag, or GitHub's refusal", async () => {
+  const head = released();
+  const refused = async (tag: string, sha: string, status: number, error: string) => {
+    const res = await cut(tag, sha);
+    expect([tag, res.status, res.body.fields?.tag ?? res.body.fields?.sha ?? res.body.error]).toEqual([tag, status, expect.stringContaining(error)]);
+  };
+  await refused("1.2.0", head, 400, "Enter a version tag");
+  await refused("v1.2.0+build", head, 400, "Enter a version tag");
+  await refused("v1.2.0", "abc123", 400, "full commit SHA");
+  await refused("v1.1.0-rc.0", head, 400, "Choose a version after v1.1.0-rc.1");
+  await refused("v1.0.0", head, 409, "v1.0.0 already exists");
+
+  const moved = h.fake.commit(repository, "Land something else");
+  await refused("v1.1.0", head, 409, `main has moved to ${moved.slice(0, 7)}`);
+
+  h.fake.contentsWriteGranted = false;
+  await refused("v1.1.0", moved, 409, "The permissions requested are not granted");
+  h.fake.contentsWriteGranted = true;
+  h.fake.refuseRefs = "Repository rule violations found\n\nCannot create ref due to creations being restricted.";
+  await refused("v1.1.0", moved, 409, "GitHub refused v1.1.0: Creating the tag failed: HTTP 422 Repository rule violations found");
+  expect(refWrites()).toBe(1); // the one the ruleset refused
+  expect(h.fake.taggedCommit(repository, "v1.1.0")).toBeNull();
+});
+
+test("API tokens need the release permission and stay inside their repositories", async () => {
+  const head = released();
+  const issue = async (name: string, permissions: object) => ({ authorization: `Bearer ${(await h.call("POST", "/api/tokens", { name, permissions, repositories: [REPOS[1]] })).body.secret}` });
+  const none = await issue("none", { runs: true });
+  for (const res of [await state(none), await cut("v1.1.0", head, none)]) expect([res.status, res.body.error]).toEqual([403, "This token needs the release permission"]);
+  const releaser = await issue("releaser", { release: true });
+  expect((await state(releaser)).status).toBe(404);
+  expect((await cut("v1.1.0", head, releaser)).body.fields.repository).toBe("Choose a repository the GitHub App is installed on");
+  expect((await h.call("GET", `/api/releases?repository=${REPOS[1]}`, undefined, releaser)).status).toBe(200);
+});
+
+test("versions order by Semantic Versioning precedence, ignoring tags that are not versions", () => {
+  const ordered = ["v1.0.0-alpha", "v1.0.0-alpha.1", "v1.0.0-alpha.beta", "v1.0.0-beta", "v1.0.0-beta.2", "v1.0.0-beta.11", "v1.0.0-rc.1", "v1.0.0", "v1.0.1", "v1.10.0", "v2.0.0"];
+  for (let i = 1; i < ordered.length; i++) expect([ordered[i - 1], compareVersions(parseVersion(ordered[i - 1]!)!, parseVersion(ordered[i]!)!) < 0]).toEqual([ordered[i - 1], true]);
+  expect(latestRelease(["v1.10.0", "v1.9.0", "v2.0.0-rc.1", "nightly", "v3", "release-set-abc"])).toBe("v2.0.0-rc.1");
+  expect(latestRelease(["nightly"])).toBeNull();
+  expect(nextReleases(null)).toEqual({ patch: "v0.0.1", minor: "v0.1.0", major: "v1.0.0" });
+  expect(parseVersion("v01.0.0")).toBeNull();
+  expect(parseVersion("v1.0.0-01")).toBeNull();
+});

@@ -26,8 +26,8 @@ export type ScheduleRow = ScheduleFields & {
 
 /** What a permission reaches: nothing, the schedules this token created, or every schedule in its repositories. */
 export type Scope = "none" | "own" | "all";
-export type Permissions = { read: Scope; create: boolean; edit: Scope; pause: Scope; trigger: Scope; delete: Scope; attempts: Scope; runs: boolean };
-export const NO_PERMISSIONS: Permissions = { read: "none", create: false, edit: "none", pause: "none", trigger: "none", delete: "none", attempts: "none", runs: false };
+export type Permissions = { read: Scope; create: boolean; edit: Scope; pause: Scope; trigger: Scope; delete: Scope; attempts: Scope; runs: boolean; release: boolean };
+export const NO_PERMISSIONS: Permissions = { read: "none", create: false, edit: "none", pause: "none", trigger: "none", delete: "none", attempts: "none", runs: false, release: false };
 
 export const LIMIT_KEYS = ["minIntervalMinutes", "maxSchedules", "triggerCooldownMinutes"] as const;
 /** What the operator set for one token. An absent key means unlimited. */

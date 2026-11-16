@@ -38,9 +38,9 @@ Page width `--page` is 1200 px, left aligned.
 
 ## Shell
 
-- **Sidebar** `.side`: 220 px, sticky, full height, `--bg-side`. Brand on top, the four pages as icon-and-label links with the current one raised, and at the bottom the session label, sign out and version. Under 1100 px it becomes a content-sized top bar in a column flex shell, including unfolded landscape. Under 520 px only the current page keeps its label. The shared viewport uses `viewport-fit=contain`, so Safari owns the safe content rectangle. The shell does not add system insets again; the bar never stretches to fill spare height. Session metadata stays in the desktop sidebar.
+- **Sidebar** `.side`: 220 px, sticky, full height, `--bg-side`. Brand on top, the five pages as icon-and-label links with the current one raised, and at the bottom the session label, sign out and version. Under 1100 px it becomes a content-sized top bar in a column flex shell, including unfolded landscape. Under 680 px only the current page keeps its label, and under 520 px the bar and the current link tighten their spacing so all five pages and sign-out fit 382 px with 44 px targets. The shared viewport uses `viewport-fit=contain`, so Safari owns the safe content rectangle. The shell does not add system insets again; the bar never stretches to fill spare height. Session metadata stays in the desktop sidebar.
 - **Widths that must work**: 382 px wide and 368 px tall are the floor (a foldable's outer display), 385 px is a foldable split-view column, and 951 × 585 is an unfolded foldable in landscape. Every phone layout is checked at those before it ships.
-- **Plain page** `.page`: heading row `.page-head` (an `h2` with an optional `.count`, and the page's one primary action or filter on the right), then content. History and Tokens.
+- **Plain page** `.page`: heading row `.page-head` (an `h2` with an optional `.count`, and the page's one primary action or filter on the right), then content. History, Releases and Tokens.
 - **Split page** `.split`: a 320 px `.list-pane` beside a `.detail-pane`. Schedules and Runs. On a phone one pane shows at a time; `.has-selection` on the split picks the detail, and a `.back` button returns to the list.
 - **Status line** `#status`: one line under the heading, tinted accent-soft or error. Empty means hidden. Errors stay until replaced; confirmations fade after six seconds.
 - **Relative times** are rendered by `relativeEl()` and re-rendered every minute by `tick()`, so "in 10 minutes" never goes stale between server changes.
@@ -53,6 +53,10 @@ Page width `--page` is 1200 px, left aligned.
 ## Runs page
 
 A split page. The list pane holds the repository `select` (organizations as `optgroup`s, the last choice remembered per browser) and a `.pick-list` of runs, newest first: a dot in the run's tone, the workflow name, the run title and event under it, and the relative start time with the branch or tag on the right. The detail pane: `.detail-head` (workflow name, run title, and "Open on GitHub" as the toolbar), `.facts` (Status, Event, Branch or tag, Commit, Started, Took or Running for, Attempt when retried), then the Jobs block. Each `.job` is a `.block-head` line (name, badge, duration, Show log or Hide log), its steps as `.rows` with a dot each, and its `pre.log` once opened. `?repository=&run=` holds the choice; on a wide screen the newest run shows until one is chosen.
+
+## Releases page
+
+A plain page 900 px wide. The heading row holds the repository `select` (the same picker as Runs, remembered separately). Then `.facts` (Latest release, Head of the default branch with its short SHA, message and age, Unreleased commits linking to the comparison), the "Cut a release" block (a `.check-row` of Patch, Minor, Major and Custom radios, each showing its tag in muted code; a version field only for Custom; the one primary button naming the tag it will cut; a hint when nothing is unreleased), and the runs the latest tag started as a flush `.pick-list` built by the same `runItem()` as Runs. The cut asks for confirmation naming the branch, commit, message and tag.
 
 ## Timeline
 
@@ -95,7 +99,7 @@ Under 900 px the same token rows stack their cells, retaining the name and actio
 Selects use a drawn chevron, so they look the same in every browser. `.combobox` is a text input with a filtered `[role=listbox]` below, following the WAI-ARIA 1.2 pattern. `#repository-list` is the scrolling tree of organizations and repositories in the token editor.
 
 ### Permission matrix
-`.matrix`: a table with one row per permission and a radio per scope (None, Own schedules, All schedules). Every grant is visible at once and changes in one click. Booleans that are not scoped (Create schedules, Read workflow runs) are checkboxes under it, from one table in `tokens.js`.
+`.matrix`: a table with one row per permission and a radio per scope (None, Own schedules, All schedules). Every grant is visible at once and changes in one click. Booleans that are not scoped (Create schedules, Read workflow runs, Cut releases) are checkboxes under it, from one table in `tokens.js`.
 
 ### Repository scope
 Radios for "All installed repositories (n)" or "Selected (n)", with the counts live. Selected opens `#repository-list`: a filter box, then one `details` per organization with a tri-state checkbox and tally in its summary and a checkbox per repository inside.

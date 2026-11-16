@@ -9,7 +9,7 @@ import { jobView, occurrenceViews, runView, scheduleView, tokenView } from "./pr
 import { occurrences, parseCron, runsCloserThan } from "./cron";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
 import { Store, type Permissions, type ScheduleFields, type ScheduleRow, type TokenRow } from "./store";
-import { validateSchedule, validateTiming, validateToken, workflowReference, type Validation } from "./validation";
+import { compareVersions, latestRelease, nextReleases, parseVersion, validateRelease, validateSchedule, validateTiming, validateToken, workflowReference, type ReleaseFields, type Validation } from "./validation";
 
 const PUBLIC_DIR = join(import.meta.dir, "..", "public");
 const STATIC: Record<string, string> = {
@@ -17,6 +17,7 @@ const STATIC: Record<string, string> = {
   "/common.js": "text/javascript",
   "/history.js": "text/javascript",
   "/runs.js": "text/javascript",
+  "/releases.js": "text/javascript",
   "/tokens.js": "text/javascript",
   "/style.css": "text/css",
   "/icons.svg": "image/svg+xml",
@@ -110,6 +111,8 @@ const TOKEN_ROUTES = new Set([
   "GET runs",
   "GET runs/:id",
   "GET jobs/:id/log",
+  "GET releases",
+  "POST releases",
 ]);
 
 type Action = keyof Permissions;
@@ -178,6 +181,67 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       log.warn(`Loading ${what} failed`, { error: err });
       throw new HttpError(502, { error: `Could not load ${what} from GitHub: ${(err as Error).message}` });
     }
+  }
+
+  /** What releasing a repository would start from: its head, latest release, what is unreleased, and that release's runs. */
+  async function releaseView(repository: string) {
+    const state = await fromGitHub("the repository's releases", () => github.releaseState(repository));
+    const latest = latestRelease(state.tags);
+    const [unreleased, runs] = await Promise.all([
+      latest ? fromGitHub("unreleased commits", () => github.aheadBy(repository, latest, state.head.sha)) : null,
+      latest ? fromGitHub("the release's runs", () => github.listRuns(repository, { branch: latest, event: "push", limit: 10 })) : [],
+    ]);
+    return {
+      repository,
+      defaultBranch: state.defaultBranch,
+      head: state.head,
+      latest: latest && { tag: latest, url: `${state.htmlUrl}/releases/tag/${encodeURIComponent(latest)}` },
+      unreleased,
+      compareUrl: latest && `${state.htmlUrl}/compare/${encodeURIComponent(latest)}...${state.head.sha}`,
+      next: nextReleases(latest),
+      runs: runs.map(runView),
+    };
+  }
+
+  /**
+   * Tag the default branch's head, which starts the repository's tag-triggered release workflow. Safe to retry:
+   * a tag already at that commit is the same release. What was reviewed is what gets tagged, and versions only go up.
+   */
+  async function cutRelease(principal: Principal, { repository, tag, sha }: ReleaseFields): Promise<Response> {
+    const [existing, state] = await Promise.all([
+      fromGitHub("the tag", () => github.taggedCommit(repository, tag)),
+      fromGitHub("the repository's releases", () => github.releaseState(repository)),
+    ]);
+    const release = { repository, tag, sha, tagUrl: `${state.htmlUrl}/releases/tag/${encodeURIComponent(tag)}` };
+    const alreadyAt = (commit: string) => new HttpError(409, { error: `${tag} already exists at ${commit.slice(0, 7)}`, fields: { tag: `${tag} already exists` } });
+    if (existing !== null) {
+      if (existing === sha) return json({ release });
+      throw alreadyAt(existing);
+    }
+    if (state.head.sha !== sha) {
+      throw new HttpError(409, { error: `${state.defaultBranch} has moved to ${state.head.sha.slice(0, 7)}. Review it and cut the release again.`, head: state.head });
+    }
+    const latest = latestRelease(state.tags);
+    if (latest && compareVersions(parseVersion(tag)!, parseVersion(latest)!) <= 0) {
+      return json({ error: "Invalid release", fields: { tag: `Choose a version after ${latest}` } }, 400);
+    }
+    let outcome: "created" | "exists";
+    try {
+      outcome = await github.createTag(repository, tag, sha, `${repository.split("/")[1]} ${tag.slice(1)}`);
+    } catch (err) {
+      const refused = err instanceof GitHubError && err.status !== null && err.status >= 400 && err.status < 500 && err.retryAt === undefined;
+      log.warn("Creating a release tag failed", { repository, tag, error: err });
+      if (refused) throw new HttpError(409, { error: `GitHub refused ${tag}: ${err.message}` });
+      throw new HttpError(502, { error: `Could not create ${tag}: ${(err as Error).message}. Retrying is safe.` });
+    }
+    if (outcome === "exists") {
+      // Created by a concurrent request or an earlier try whose answer was lost.
+      const commit = await fromGitHub("the tag", () => github.taggedCommit(repository, tag));
+      if (commit !== sha) throw alreadyAt(commit ?? "an unknown commit");
+      return json({ release });
+    }
+    log.info("Release tag created", { repository, tag, sha, by: principal.kind === "token" ? `token ${principal.token.name}` : "operator" });
+    return json({ release }, 201);
   }
 
   /** Validate a schedule body against the repositories and shortest run interval this caller can use. */
@@ -293,10 +357,11 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     },
     // Runs come from GitHub, so the page asks for them after its first paint.
     "/runs": { file: "runs.html", label: "Runs", data: () => ({}) },
+    "/releases": { file: "releases.html", label: "Releases", data: () => ({}) },
     "/tokens": { file: "tokens.html", label: "Tokens", data: () => ({ tokens: store.listTokens().map(tokenView) }) },
   };
 
-  const ICONS: Record<string, string> = { "/": "calendar-sync", "/history": "history", "/runs": "activity", "/tokens": "key-round" };
+  const ICONS: Record<string, string> = { "/": "calendar-sync", "/history": "history", "/runs": "activity", "/releases": "tag", "/tokens": "key-round" };
   /** The sidebar of every signed-in page. */
   function header(current: string): string {
     const links = Object.entries(PAGES).map(
@@ -450,6 +515,17 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       const { text, truncated } = read;
       const head = truncated ? `[The last ${LOG_LIMIT_BYTES / 1024} KB of the log]\n` : "";
       return new Response(head + text, { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
+    }
+
+    if (resource === "releases" && parts.length === 1 && (method === "GET" || method === "POST")) {
+      authorize(principal, "release");
+      if (method === "GET") return json(await releaseView(await repositoryParam(principal, url)));
+      const body = await readJson(req);
+      const name = (body as { repository?: unknown })?.repository;
+      const repository = typeof name === "string" && name.trim() ? await reachableRepository(principal, name.trim()) : null;
+      const v = validateRelease(body, () => repository);
+      if (!v.ok) return json({ error: "Invalid release", fields: v.errors }, 400);
+      return cutRelease(principal, v.value);
     }
 
     if (resource === "schedules" && parts.length === 1) {

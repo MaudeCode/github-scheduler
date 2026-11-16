@@ -15,6 +15,8 @@ type Permissions = Record<string, "read" | "write">;
 const DISPATCH: Permissions = { actions: "write" };
 /** Reads workflow files, branches and tags. Optional: without it those lists fall back. */
 const CONTENTS: Permissions = { contents: "read" };
+/** Creates release tags. Only cutting a release asks for it. */
+const CONTENTS_WRITE: Permissions = { contents: "write" };
 
 /** A repository the App is installed on, as GitHub spells it, and its installation. */
 type Installed = { fullName: string; installation: number };
@@ -42,6 +44,14 @@ export type WorkflowRun = {
 
 export type WorkflowStep = { number: number; name: string; status: string; conclusion: string | null; startedAt: string | null; completedAt: string | null };
 export type WorkflowJob = { id: number; name: string; status: string; conclusion: string | null; startedAt: string | null; completedAt: string | null; htmlUrl: string | null; steps: WorkflowStep[] };
+export type ReleaseState = {
+  defaultBranch: string;
+  /** The repository's page on GitHub, the base of its tag and compare links. */
+  htmlUrl: string;
+  head: { sha: string; message: string; committedAt: string | null; url: string | null };
+  /** Every tag name starting with "v". */
+  tags: string[];
+};
 export type RunFilter = { workflow?: string; branch?: string; event?: string; limit: number };
 /** The most of a job log that is returned: its end, where a failure is. */
 export const LOG_LIMIT_BYTES = 512 * 1024;
@@ -450,6 +460,57 @@ export class GitHubClient {
 
   async getRun(repository: string, runId: number): Promise<WorkflowRun> {
     return toRun(await this.get<RawRun>(repository, `/actions/runs/${runId}`, "Reading workflow run failed"));
+  }
+
+  /** The default branch's head and the repository's v* tags, read fresh. Needs Contents: read. */
+  async releaseState(repository: string): Promise<ReleaseState> {
+    const target = await this.installedOrThrow(repository);
+    const repo = await this.get<{ default_branch: string; html_url: string }>(target, "", "Reading repository failed");
+    const [commit, refs] = await Promise.all([
+      this.get<{ sha: string; html_url?: string; commit: { message: string; committer?: { date?: string } } }>(target, `/commits/${encodeURIComponent(repo.default_branch)}`, "Reading the default branch failed", CONTENTS),
+      this.paginate(`${repoPath(target)}/git/matching-refs/tags/v?per_page=100`, await this.installationToken(target, CONTENTS), (b) => b as { ref: string }[], "Listing tags failed"),
+    ]);
+    return {
+      defaultBranch: repo.default_branch,
+      htmlUrl: repo.html_url,
+      head: { sha: commit.sha, message: commit.commit.message.split("\n")[0]!, committedAt: commit.commit.committer?.date ?? null, url: commit.html_url ?? null },
+      tags: refs.items.map((r) => r.ref.replace(/^refs\/tags\//, "")),
+    };
+  }
+
+  /** How many commits `head` is ahead of `base`. */
+  async aheadBy(repository: string, base: string, head: string): Promise<number> {
+    const path = `/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}`;
+    return (await this.get<{ ahead_by: number }>(repository, path, "Comparing commits failed", CONTENTS)).ahead_by;
+  }
+
+  /** The commit a tag points at, through an annotated tag object; null when there is no such tag. */
+  async taggedCommit(repository: string, tag: string): Promise<string | null> {
+    let ref: { object: { sha: string; type: string } };
+    try {
+      ref = await this.get(repository, `/git/ref/tags/${encodeURIComponent(tag)}`, "Reading tag failed", CONTENTS);
+    } catch (err) {
+      if (err instanceof GitHubError && err.status === 404) return null;
+      throw err;
+    }
+    if (ref.object.type !== "tag") return ref.object.sha;
+    return (await this.get<{ object: { sha: string } }>(repository, `/git/tags/${ref.object.sha}`, "Reading tag failed", CONTENTS)).object.sha;
+  }
+
+  /**
+   * Create annotated tag `tag` at `sha`: the tag object, then its ref, which is what starts a tag-triggered workflow.
+   * "exists" when the ref is already there. Any other refusal throws with GitHub's message.
+   */
+  async createTag(repository: string, tag: string, sha: string, message: string): Promise<"created" | "exists"> {
+    const target = await this.installedOrThrow(repository);
+    const token = await this.installationToken(target, CONTENTS_WRITE);
+    const object = await this.request("POST", `${repoPath(target)}/git/tags`, token, { tag, message, object: sha, type: "commit" });
+    if (!object.ok) throw await this.fail(object, "Creating the tag failed");
+    const ref = await this.request("POST", `${repoPath(target)}/git/refs`, token, { ref: `refs/tags/${tag}`, sha: ((await object.json()) as { sha: string }).sha });
+    if (ref.ok) return "created";
+    const error = await this.fail(ref, "Creating the tag failed");
+    if (ref.status === 422 && /already exists/i.test(error.message)) return "exists";
+    throw error;
   }
 
   /** Recent runs of every workflow, or of one, newest first. Always read fresh: a run's state is what's being followed. */

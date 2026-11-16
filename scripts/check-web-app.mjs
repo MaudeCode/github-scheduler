@@ -22,7 +22,10 @@ await h.call("POST", `/api/schedules/${schedule.id}/trigger`);
 h.fake.setWorkflows("example-org/api", [{ name: "Nightly", path: ".github/workflows/nightly.yml" }, { name: "Release", path: ".github/workflows/release.yml" }, { name: "CI", path: ".github/workflows/ci.yml" }]);
 const failed = h.fake.addRun({ repository: "example-org/api", workflow: "ci.yml", event: "push", ref: "main", status: "completed", conclusion: "failure", createdAt: Date.now() - 3_600_000 });
 h.fake.jobLogs.set(failed.id * 10 + 1, Array.from({ length: 200 }, (_, i) => `2026-11-16T12:00:${String(i % 60).padStart(2, "0")}.0000000Z line ${i} of a long build log that is wider than any phone screen`).join("\n") + "\nError: tests failed\n");
-h.fake.addRun({ repository: "example-org/api", workflow: "release.yml", event: "push", ref: "v1.4.0", status: "in_progress", conclusion: null, createdAt: Date.now() - 120_000 });
+h.fake.setRefs("example-org/api", { defaultBranch: "main", branches: ["main"], tags: ["v1.3.0", "v1.4.0"] });
+h.fake.addRun({ repository: "example-org/api", workflow: "release.yml", event: "push", ref: "v1.4.0", status: "completed", conclusion: "success", createdAt: Date.now() - 120_000 });
+h.fake.commit("example-org/api", "Show the next run in the schedule list");
+h.fake.commit("example-org/api", "Fix the history filter on narrow screens");
 await h.call("POST", "/api/tokens", { name: "Factory integration agent", permissions: { read: "all", edit: "all", pause: "all", trigger: "all", delete: "all", attempts: "all", create: true }, repositories: ["example-org/api", "example-org/web"] });
 const sizes = [[382, 580], [594, 368], [385, 571], [669, 867], [951, 585], [1440, 900]];
 try {
@@ -41,7 +44,7 @@ try {
       await Promise.all([page.waitForURL(origin + "/"), page.getByRole("button", { name: "Sign in", exact: true }).click()]);
       for (const [width, height] of sizes) {
         await page.setViewportSize({ width, height });
-        for (const path of ["/", "/history", "/runs", "/tokens"]) {
+        for (const path of ["/", "/history", "/runs", "/releases", "/tokens"]) {
           await page.goto(origin + path);
           const label = page.locator('nav [aria-current="page"] span');
           assert(await label.isVisible(), `${engine} ${width} ${path}: current page must have a visible label`);
@@ -50,7 +53,9 @@ try {
             viewport: innerWidth,
             bar: document.querySelector(".side").getBoundingClientRect().height,
             control: document.querySelector("nav a").getBoundingClientRect().height,
+            navFits: document.querySelector(".side nav").scrollWidth <= document.querySelector(".side nav").clientWidth,
           }));
+          assert(geometry.navFits, `${engine} ${width} ${path}: navigation overflows its bar`);
           assert(geometry.width <= geometry.viewport, `${engine} ${width} ${path}: horizontal overflow`);
           if (width <= 1100) assert(geometry.bar <= geometry.control + 20, `${engine} ${width} ${path}: enlarged top bar`);
           if (cdp && width <= 1100) {
@@ -62,9 +67,19 @@ try {
             await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 0, right: 0, bottom: 0, left: 0 } });
           }
           if (path === "/runs") await page.locator("#run-list a").first().waitFor();
+          if (path === "/releases") await page.locator("#release-run-list a").first().waitFor();
           await page.screenshot({ path: `${out}/${engine}-${width}-${path.slice(1) || "schedules"}.png`, fullPage: true });
           if (path === "/history") {
             assert.match(await page.locator("#history .run a").first().getAttribute("href"), /^\/runs\?repository=/, "History opens runs in the site");
+            continue;
+          }
+          if (path === "/releases") {
+            assert.equal(await page.locator("#cut-button").textContent(), `Cut ${await page.locator('code[data-tag="patch"]').textContent()}`, `${engine} ${width}: patch is the default`);
+            await page.locator(`input[name="bump"][value="custom"]`).check();
+            await page.locator("#f-tag").fill("v1.5.0-rc.1");
+            const cutButton = await page.locator("#cut-button").boundingBox();
+            assert(cutButton && cutButton.x + cutButton.width <= width, `${engine} ${width}: cut button off screen`);
+            await page.screenshot({ path: `${out}/${engine}-${width}-releases-custom.png`, fullPage: true });
             continue;
           }
           if (path === "/runs") {
@@ -87,6 +102,18 @@ try {
           await page.locator("#editor [data-cancel]").first().click();
         }
         console.log(`${engine} ${width}x${height}: navigation, content and editor fit`);
+      }
+      if (engine === "chromium") {
+        // Cut a release and follow the run its tag starts.
+        await page.goto(origin + "/releases?repository=example-org/api");
+        await page.locator("#release-run-list a").first().waitFor();
+        page.once("dialog", dialog => dialog.accept());
+        await page.locator("#cut-button").click();
+        await page.locator("#runs-heading", { hasText: "Runs for v1.4.1" }).waitFor();
+        await page.locator("#release-run-list a", { hasText: "v1.4.1" }).waitFor();
+        assert.equal(h.fake.taggedCommit("example-org/api", "v1.4.1"), (await h.call("GET", "/api/releases?repository=example-org/api")).body.head.sha);
+        await page.screenshot({ path: `${out}/${engine}-1440-release-cut.png`, fullPage: true });
+        console.log(`${engine}: a release is cut from the page and its run is followed`);
       }
       await page.goto(origin + "/");
       await page.locator("#new-schedule").click();

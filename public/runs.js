@@ -1,10 +1,8 @@
 // @ts-check
 // Workflow runs of one repository, and the chosen run's jobs, steps and logs, read from GitHub through /api.
-import { $, api, badge, block, button, el, factList, githubLink, groupRepositories, notify, refresh, relativeEl, runHref, sameName, start, textButton, when } from "./common.js";
+import { $, api, badge, block, button, el, factList, following, githubLink, loadRepositoryChoice, notify, refresh, relativeEl, rememberRepository, runItem, start, textButton, toneDot, when } from "./common.js";
 
 const repositorySelect = /** @type {HTMLSelectElement} */ ($("run-repository"));
-/** A run still queued or in progress is read again this often while the page is visible. */
-const POLL_MS = 10_000;
 /** The last repository chosen here, so the page reopens on it. */
 const REMEMBERED = "runs.repository";
 
@@ -17,10 +15,6 @@ let runs = [];
 let detail = null;
 /** Open logs by job ID. The element is kept across reloads, so its scroll position survives them. @type {Map<number, HTMLPreElement>} */
 const logs = new Map();
-/** @type {ReturnType<typeof setTimeout> | undefined} */
-let pollTimer;
-/** Whether the last successful read showed anything queued or in progress. A failed read keeps it, so a GitHub hiccup only delays the next poll. */
-let following = false;
 
 /** "45s", "3m 05s", "1h 12m". @param {string | null} from @param {string | null} [to] */
 function duration(from, to) {
@@ -29,13 +23,6 @@ function duration(from, to) {
   if (s < 60) return `${s}s`;
   if (s < 3600) return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
   return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
-}
-
-/** A dot in a badge's tone, with its label for screen readers. @param {{label: string, tone: string}} b */
-function dot(b) {
-  const d = el("span", undefined, `dot tone-${b.tone}`);
-  d.title = b.label;
-  return [d, el("span", b.label, "sr-only")];
 }
 
 /** Keep the URL on the repository and run shown, so a reload or shared link opens them. @param {boolean} [push] */
@@ -61,22 +48,13 @@ function renderList() {
   $("runs-empty").hidden = !repository || runs.length > 0;
   $("run-list").replaceChildren(
     ...runs.map((r) => {
-      const a = el("a");
-      a.href = runHref(repository, r.id);
-      if (r.id === selectedId) a.setAttribute("aria-current", "true");
-      const next = el("span", undefined, "next");
-      const at = el("strong");
-      at.append(relativeEl(r.createdAt));
-      next.append(at, r.branch ?? "");
-      a.append(...dot(r.badge), el("span", r.workflow ?? `Run ${r.id}`, "name"), el("span", `${r.title ?? ""} · ${r.event}`, "sub"), next);
-      a.title = r.badge.label;
-      a.addEventListener("click", (e) => {
-        if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
+      const li = runItem(r, repository, r.id === selectedId);
+      li.firstElementChild?.addEventListener("click", (e) => {
+        const click = /** @type {MouseEvent} */ (e);
+        if (click.metaKey || click.ctrlKey || click.shiftKey || click.button !== 0) return;
         e.preventDefault();
         choose(r.id, true);
       });
-      const li = el("li");
-      li.append(a);
       return li;
     }),
   );
@@ -106,7 +84,7 @@ function jobSection(job) {
   steps.append(
     ...job.steps.map((/** @type {any} */ s) => {
       const li = el("li");
-      li.append(...dot(s.badge), el("span", s.name, "label"), el("span", duration(s.startedAt, s.completedAt)));
+      li.append(...toneDot(s.badge), el("span", s.name, "label"), el("span", duration(s.startedAt, s.completedAt)));
       return li;
     }),
   );
@@ -150,26 +128,17 @@ function renderDetail() {
   pane.replaceChildren(back, head, facts, jobBlock);
 }
 
-/** Read the list again, and the chosen run, then keep following while anything can still change, failed reads included. */
-async function load() {
-  clearTimeout(pollTimer);
-  try {
-    await read();
-  } finally {
-    if (following) pollTimer = setTimeout(() => !document.hidden && void refresh(), POLL_MS);
-  }
-}
-
+/** Read the list again, and the chosen run. True while anything shown can still change. */
 async function read() {
   if (!repository) {
-    following = false;
-    return renderList();
+    renderList();
+    return false;
   }
   const query = new URLSearchParams({ repository });
   const wanted = selectedId;
   const one = (/** @type {number} */ id) => api("GET", `/api/runs/${id}?${query}`).catch((err) => ({ error: err.message }));
   const [list, chosen] = await Promise.all([api("GET", `/api/runs?${query}`), wanted ? one(wanted) : null]);
-  if (query.get("repository") !== repository || wanted !== selectedId) return; // Changed while loading; that change reloads.
+  if (query.get("repository") !== repository || wanted !== selectedId) return false; // Changed while loading; that change reloads.
   runs = list.runs;
   detail = chosen;
   // Beside the list there is room for a run, so the newest shows until one is chosen. A phone shows the list alone.
@@ -180,7 +149,7 @@ async function read() {
   }
   renderList();
   renderDetail();
-  following = runs.some((r) => r.active) || Boolean(detail && "run" in detail && detail.run.active);
+  return runs.some((r) => r.active) || Boolean(detail && "run" in detail && detail.run.active);
 }
 
 /** @param {string} value */
@@ -188,36 +157,16 @@ function setRepository(value) {
   repository = value;
   repositorySelect.value = value;
   runs = [];
-  try {
-    localStorage.setItem(REMEMBERED, value);
-  } catch {}
+  rememberRepository(REMEMBERED, value);
 }
 
 async function loadRepositories() {
-  const meta = await api("GET", "/api/meta");
-  if (meta.repositoriesError) return notify(meta.repositoriesError, true);
-  /** @type {string[]} */
-  const listed = meta.repositories;
-  if (!listed.length) return repositorySelect.replaceChildren(new Option("No repositories", ""));
-  repositorySelect.replaceChildren(
-    ...groupRepositories(listed).map(({ owner, repositories }) => {
-      const group = document.createElement("optgroup");
-      group.label = owner;
-      group.append(...repositories.map((r) => new Option(r.slice(owner.length + 1), r)));
-      return group;
-    }),
-  );
-  let remembered = "";
-  try {
-    remembered = localStorage.getItem(REMEMBERED) ?? "";
-  } catch {}
-  const wanted = [new URLSearchParams(location.search).get("repository") ?? "", remembered].find((w) => w && listed.some((r) => sameName(r, w)));
-  setRepository(listed.find((r) => sameName(r, wanted ?? "")) ?? listed[0] ?? "");
+  setRepository(await loadRepositoryChoice(repositorySelect, REMEMBERED));
   syncUrl();
   await refresh();
 }
 
-start(load);
+start(following(read));
 selectedId = Number(new URLSearchParams(location.search).get("run")) || null;
 repositorySelect.addEventListener("change", () => {
   setRepository(repositorySelect.value);
