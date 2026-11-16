@@ -1,6 +1,7 @@
 // @ts-check
 // The repositories the operator added, each with its latest release and what is unreleased. The chosen one shows
 // its unreleased commits, cuts a release (a tag on the default branch head) and follows the runs that tag started.
+import { confirmAction } from "./ui/confirm.js";
 import { listFilters } from "./ui/filters.js";
 import { splitPage } from "./ui/split.js";
 import { block, detailHead, hero } from "./ui/detail.js";
@@ -142,7 +143,7 @@ function renderDetail() {
       "Remove from Releases",
       "trash-2",
       async () => {
-        if (!confirm(`Remove ${repository} from Releases? Its tags and releases on GitHub stay.`)) return;
+        if (!(await confirmAction({ title: `Remove ${repositoryName(repository)}?`, body: `${repository} leaves this page. Its tags and releases on GitHub stay as they are.`, action: "Remove", danger: true }))) return;
         ({ repositories } = await api("DELETE", `/api/release-repositories?${new URLSearchParams({ repository })}`));
         split.choose(null);
       },
@@ -231,7 +232,8 @@ async function cut() {
   const v = view();
   const repository = split.selected;
   if (!v || !tag || !repository) return;
-  if (!confirm(`Tag ${v.defaultBranch} at ${v.head.sha.slice(0, 7)} (“${v.head.message}”) as ${tag} in ${repository}? This starts the repository's release workflow.`)) return;
+  const body = `This tags ${v.defaultBranch} at ${v.head.sha.slice(0, 7)} (“${v.head.message}”) in ${repository} and starts its release workflow. A release tag can't be moved afterwards.`;
+  if (!(await confirmAction({ title: `Cut ${tag}?`, body, action: `Cut ${tag}` }))) return;
   cutting = tag;
   syncForm();
   try {

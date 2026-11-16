@@ -48,7 +48,8 @@ export class FakeGitHub {
   readonly privateKeyPem: string;
   private publicKey: KeyObject;
   private server!: ReturnType<typeof Bun.serve>;
-  private nextRunId = 9_000_001;
+  /** As long as GitHub's own run numbers are now, so a layout that holds here holds there. */
+  private nextRunId = 43_800_000_001;
   private tokens = new Map<string, IssuedToken>();
   private hanging: Array<() => void> = [];
 
@@ -122,7 +123,7 @@ export class FakeGitHub {
    *   run with a long log, and a passed nightly.
    * - `example-org/web`: v2.0.0 is being released right now (its run is in progress for the next 40 seconds).
    * - `example-org/mobile`: its last release run failed, and one commit is unreleased.
-   * - `acme-labs/site`: commits but no release yet.
+   * - `acme-labs/site`: commits but no release yet, and a run on a branch with a very long name.
    * - `acme-labs/docs`: nothing but the first commit and no runs.
    */
   private seedDemo(): void {
@@ -155,6 +156,8 @@ export class FakeGitHub {
     this.commit(site, "Add the pricing page");
     this.commit(site, "Tighten the hero copy");
     done(site, "ci.yml", "push", "main", "success", 3 * 60);
+    // A branch name longer than a list row, as dependency bots make them.
+    done(site, "ci.yml", "pull_request", "fast-update/ghcr.io-example-org-github-scheduler-1.x", "success", 25);
   }
 
   setWorkflows(repository: string, workflows: FakeWorkflow[]): void {
@@ -320,8 +323,27 @@ export class FakeGitHub {
     return { id, run_id: run.id, name: "build", status, conclusion, started_at: status === "queued" ? null : at(0), completed_at: done ? at(60_000) : null, html_url: `${this.web}/${run.repository}/actions/runs/${run.id}/job/${id}`, steps };
   }
 
+  /** A run's jobs: `build`, which follows the run, and `lint` (ID `run.id * 10 + 2`), which is quick and passes. */
+  private jobs(run: FakeRun) {
+    const build = this.job(run);
+    const started = build.status !== "queued";
+    const at = (ms: number) => new Date(run.createdAt + ms).toISOString();
+    const step = (number: number, name: string) => ({ number, name, status: "completed", conclusion: "success", started_at: at(number * 1000), completed_at: at(number * 2000) });
+    const lint = {
+      ...build,
+      id: run.id * 10 + 2,
+      name: "lint",
+      status: started ? "completed" : "queued",
+      conclusion: started ? "success" : null,
+      completed_at: started ? at(15_000) : null,
+      html_url: `${this.web}/${run.repository}/actions/runs/${run.id}/job/${run.id * 10 + 2}`,
+      steps: started ? [step(1, "Set up job"), step(2, "Run lint"), step(3, "Complete job")] : [],
+    };
+    return [build, lint];
+  }
+
   private jobRun(repository: string, jobId: number): FakeRun | undefined {
-    return jobId % 10 === 1 ? this.runs.find((r) => r.repository === repository && r.id === (jobId - 1) / 10) : undefined;
+    return [1, 2].includes(jobId % 10) ? this.runs.find((r) => r.repository === repository && r.id === Math.floor(jobId / 10)) : undefined;
   }
 
   /** One page of `all` per GitHub's page/per_page parameters, with a Link header to the next page. */
@@ -526,15 +548,16 @@ export class FakeGitHub {
     if ((m = rest.match(/^actions\/runs\/(\d+)\/jobs$/)) && req.method === "GET") {
       const run = this.runs.find((r) => r.repository === repository && r.id === Number(m![1]));
       if (!run) return Response.json({ message: "Not Found" }, { status: 404 });
-      return Response.json({ total_count: 1, jobs: [this.job(run)] });
+      return Response.json({ total_count: 2, jobs: this.jobs(run) });
     }
 
     if ((m = rest.match(/^actions\/jobs\/(\d+)(\/logs)?$/)) && req.method === "GET") {
       const jobId = Number(m[1]);
       const run = this.jobRun(repository, jobId);
       if (!run) return Response.json({ message: "Not Found" }, { status: 404 });
-      if (!m[2]) return Response.json(this.job(run));
-      if (this.view(run).status !== "completed") return Response.json({ message: "Not Found" }, { status: 404 });
+      const job = this.jobs(run).find((j) => j.id === jobId)!;
+      if (!m[2]) return Response.json(job);
+      if (job.status !== "completed") return Response.json({ message: "Not Found" }, { status: 404 });
       return new Response(null, { status: 302, headers: { Location: `${this.url}/_logs/${jobId}` } });
     }
 

@@ -1,5 +1,6 @@
 // @ts-check
 // One dispatch on a timeline.
+import { askFor, confirmAction } from "./confirm.js";
 import { api, refresh } from "../lib/api.js";
 import { DATE_TIME, TIME, when } from "../lib/format.js";
 import { badge, button, el, relativeEl, runLink } from "./elements.js";
@@ -38,13 +39,13 @@ export function dispatchItem(o, { compact = false } = {}) {
   if (a?.needsReview) {
     actions.append(
       button("Link run…", "link", async () => {
-        const value = prompt("GitHub run ID created by this dispatch");
+        const value = await askFor({ title: "Link a run", label: "ID of the GitHub run this dispatch created", action: "Link run", inputMode: "numeric" });
         if (!value) return;
         await api("POST", `/api/attempts/${a.id}/resolve`, { outcome: "dispatched", runId: Number(value) });
         await refresh();
       }),
       button("Mark not dispatched", "ban", async () => {
-        if (!confirm("Confirm GitHub has no run for this dispatch. It will not be retried automatically.")) return;
+        if (!(await confirmAction({ title: "Mark as not dispatched?", body: "This records that GitHub has no run for this dispatch. It is not retried by itself.", action: "Mark not dispatched" }))) return;
         await api("POST", `/api/attempts/${a.id}/resolve`, { outcome: "not_dispatched" });
         await refresh();
       }),

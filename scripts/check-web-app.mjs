@@ -69,6 +69,9 @@ try {
           if (path === "/runs") {
             // Runs of every repository; the one filter button holds the search box and the repository picker.
             await page.locator("#run-list a", { hasText: "example-org/web" }).first().waitFor();
+            // A run on a long branch name keeps its own name readable: the row's right side never crowds it out.
+            const squeezed = await page.locator("#run-list a").evaluateAll(rows => rows.filter(a => a.querySelector(".name").getBoundingClientRect().width < 60 || a.scrollWidth > a.clientWidth).length);
+            assert.equal(squeezed, 0, `${engine} ${width}: every run's name has room`);
             const listTop = (await page.locator("#run-list").boundingBox()).y;
             await page.locator("#run-filter-button").click();
             const panel = await page.locator("#run-filters").boundingBox();
@@ -96,6 +99,12 @@ try {
           if (path === "/releases") await page.locator("#release-list strong", { hasText: "v1.4" }).waitFor();
           await page.screenshot({ path: `${out}/${engine}-${width}-${path.slice(1) || "schedules"}.png`, fullPage: true });
           if (path === "/history") {
+            // A run number is eleven digits now; it keeps clear of the result beside it.
+            const crowded = await page.locator("#history .timeline li").evaluateAll(rows => rows.filter(li => {
+              const run = li.querySelector(".run a")?.getBoundingClientRect(), result = li.querySelector(".result .badge")?.getBoundingClientRect();
+              return run && result && run.bottom > result.top && run.top < result.bottom && run.right > result.left - 4;
+            }).length);
+            assert.equal(crowded, 0, `${engine} ${width}: a run number does not run into its result`);
             // The same filter button as Runs: a schedule picker and a search box, in a popup.
             const rows = await page.locator("#history .timeline li").count();
             await page.locator("#history-filter-button").click();
@@ -144,7 +153,13 @@ try {
             assert.equal(new URL(page.url()).searchParams.get("repository"), "example-org/api", `${engine} ${width}: Forward restores the repository filter with its run`);
             if (width <= 900) await page.locator(".back").click();
             await page.locator("#run-list a").filter({ hasText: "CI" }).click();
-            await page.getByRole("button", { name: "Show log" }).click();
+            // A failed job is open and the passing one folded to its line; the tally says how they stand.
+            await page.locator("#detail .job").first().waitFor();
+            assert.deepEqual(await page.locator("#detail .job").evaluateAll(jobs => jobs.map(j => [j.querySelector("strong").textContent, j.open])), [["build", true], ["lint", false]], `${engine} ${width}: a failed job opens by itself`);
+            assert.match(await page.locator("#detail .block-head .muted").first().textContent(), /2 of 2 done · 1 failed/, `${engine} ${width}: the jobs' tally`);
+            await page.locator("#detail .job", { hasText: "lint" }).locator("summary strong").click();
+            assert.equal(await page.locator("#detail .job[open]").count(), 2, `${engine} ${width}: a job opens to its steps`);
+            await page.locator("#detail .job", { hasText: "build" }).getByRole("button", { name: "Show log" }).click();
             const log = page.locator("pre.log");
             await log.waitFor();
             assert(await log.evaluate(el => el.textContent.includes("Error: tests failed") && el.scrollTop > 0), `${engine} ${width}: the log opens at its end`);
@@ -192,13 +207,18 @@ try {
         await page.locator("#run-list a").first().waitFor();
         assert(await page.locator("#detail h2").isVisible(), `${engine}: the newest run shows from the list while its jobs load`);
         await page.locator("#detail .job").first().waitFor();
-        // A return visit: both pages have their content before GitHub has answered anything.
+        // A return visit: both pages have their content before GitHub has answered anything. GitHub is held back for
+        // seconds, so content that shows within them cannot have come from it, however slow the machine running this.
+        const settled = () => page.waitForFunction(() => !document.querySelector(".bone, .skeleton"), null, { timeout: 15_000 });
+        await settled();
+        h.fake.latencyMs = 4_000;
         for (const [path, content] of [["/releases?repository=example-org/api", "#d-runs a"], ["/runs?repository=example-org/api", "#run-list a"]]) {
-          const asked = h.fake.requests.length;
+          const answered = h.fake.requests.length;
           await page.goto(origin + path, { waitUntil: "commit" });
-          await page.locator(content).first().waitFor({ timeout: 100 });
-          assert.equal(h.fake.requests.length, asked, `${engine} ${path}: the return visit painted before GitHub answered`);
+          await page.locator(content).first().waitFor({ timeout: 3_000 });
+          assert.equal(h.fake.requests.length, answered, `${engine} ${path}: the return visit painted before GitHub answered`);
         }
+        h.fake.latencyMs = 150;
         // A poll that brings nothing new leaves the page's elements alone.
         await page.locator("#detail .job").first().waitFor();
         await page.evaluate(() => (document.querySelector("#run-list a").dataset.kept = "1"));
@@ -235,8 +255,14 @@ try {
         await page.locator("#release-list a", { hasText: "web" }).waitFor();
         await page.locator("#release-list a", { hasText: "api" }).click();
         await page.locator("#d-runs a").first().waitFor();
-        page.once("dialog", dialog => dialog.accept());
+        // The site's own dialog asks first; Cancel changes nothing.
         await page.locator("#cut-button:not([disabled])").click();
+        await page.locator("#ask .dialog-head h2", { hasText: "Cut v1.4.1?" }).waitFor();
+        await page.locator("#ask .actions button", { hasText: "Cancel" }).click();
+        assert.equal(h.fake.taggedCommit("example-org/api", "v1.4.1"), null, "Cancelling the question cuts nothing");
+        await page.locator("#cut-button:not([disabled])").click();
+        await page.screenshot({ path: `${out}/${engine}-1440-confirm.png` });
+        await page.locator("#ask-submit", { hasText: "Cut v1.4.1" }).click();
         await page.locator("#d-runs h3", { hasText: "Runs for v1.4.1" }).waitFor();
         await page.locator("#d-runs a", { hasText: "v1.4.1" }).waitFor();
         assert.equal(h.fake.taggedCommit("example-org/api", "v1.4.1"), (await h.call("GET", "/api/releases?repository=example-org/api")).body.head.sha);

@@ -1,4 +1,5 @@
 // @ts-check
+import { confirmAction } from "./ui/confirm.js";
 import { repositoryChoices, repositoryLink } from "./ui/repositories.js";
 import { listFilters } from "./ui/filters.js";
 import { splitPage } from "./ui/split.js";
@@ -255,7 +256,7 @@ function scheduleActions(s) {
       "Delete",
       "trash-2",
       async () => {
-        if (!confirm(`Delete “${s.name}” and its history?`)) return;
+        if (!(await confirmAction({ title: `Delete ${s.name}?`, body: "The schedule and its dispatch history are removed. Runs it started stay on GitHub.", action: "Delete", danger: true }))) return;
         await api("DELETE", `/api/schedules/${s.id}`);
         notify(`Deleted ${s.name}`);
         split.choose(null);
