@@ -163,7 +163,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   const store = new Store(config.dbPath);
   const github = new GitHubClient({ ...config.github, timeoutMs: config.dispatchTimeoutMs, now, log });
   const scheduler = new Scheduler(store, github, now, log);
-  const auth = new Auth(config.operatorToken, config.cookieSecure, now, store);
+  const auth = new Auth(config.operatorToken, config.cookieSecure, now, store, config.sessionMs);
   const oidc = config.oidc && new Oidc(config.oidc, config.cookieSecure, now, log);
   if (config.oidc) log.addSecret(config.oidc.clientSecret);
   const REPOSITORIES_UNAVAILABLE = "Could not load repositories from GitHub";
@@ -857,6 +857,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       const identity = auth.identity(req) ?? { method: "token" };
       const firstView = { session: sessionView(identity), version: config.version, ...signedInPage.data(url) };
       const res = await page(signedInPage.name, 200, undefined, firstView, header(path, firstView.session.label));
+      const renewed = auth.renewSession(req);
+      if (renewed) res.headers.append("Set-Cookie", renewed);
       // Existing OIDC sessions acquire the recovery hint without another sign-in after an upgrade.
       if (identity.method === "oidc" && !auth.prefersSso(req)) res.headers.append("Set-Cookie", auth.ssoCookie(true));
       return res;

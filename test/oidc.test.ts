@@ -70,7 +70,7 @@ describe("OIDC sign-in", () => {
     expect(callback.status).toBe(200);
     expect(await callback.text()).toContain('<meta http-equiv="refresh" content="0;url=/">');
     const session = setCookie(callback, "gs_session");
-    expect(session).toContain("HttpOnly; SameSite=Lax; Max-Age=43200");
+    expect(session).toContain("HttpOnly; SameSite=Lax; Max-Age=2592000");
     expect(setCookie(callback, "gs_oidc")).toContain("Max-Age=0");
 
     const cookie = `gs_session=${cookieValue(session)}`;
@@ -90,7 +90,7 @@ describe("OIDC sign-in", () => {
     const oldSession = `gs_session=${cookieValue(setCookie(callback, "gs_session"))}`;
     const upgraded = local === "legacy" ? await browser("/", { cookie: oldSession }) : callback;
     const hint = `gs_sso=${cookieValue(setCookie(upgraded, "gs_sso"))}`;
-    h.clock.advance(12 * 60 * MINUTE);
+    h.clock.advance(30 * 24 * 60 * MINUTE);
     h.restart();
     const cookie = local === "missing" ? hint : `${hint}; ${oldSession}`;
     const returning = await browser("/history?schedule=7&limit=25", { cookie });
@@ -103,7 +103,7 @@ describe("OIDC sign-in", () => {
     expect(await restored.text()).toContain('content="0;url=/history?schedule=7&amp;limit=25"');
     const fresh = `gs_session=${cookieValue(setCookie(restored, "gs_session"))}`;
     expect((await browser("/api/meta", { cookie: fresh })).status).toBe(200);
-    expect(setCookie(restored, "gs_session")).toContain("Max-Age=43200");
+    expect(setCookie(restored, "gs_session")).toContain("Max-Age=2592000");
     expect(setCookie(restored, "gs_sso")).toContain("HttpOnly; SameSite=Lax");
   });
 
@@ -146,7 +146,7 @@ describe("OIDC sign-in", () => {
     expect(setCookie(res, "gs_sso")).toContain("Max-Age=0");
     expect(setCookie(res, "gs_oidc")).toContain("Max-Age=0");
     const cookie = `gs_session=${cookieValue(setCookie(res, "gs_session"))}`;
-    h.clock.advance(12 * 60 * MINUTE);
+    h.clock.advance(30 * 24 * 60 * MINUTE);
     expect(await (await browser("/", { cookie })).text()).toContain('action="/login"');
   });
 

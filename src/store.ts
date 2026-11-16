@@ -269,6 +269,11 @@ export class Store {
     return row?.identity ?? null;
   }
 
+  /** Move a live session's expiry out to `expiresAt`, unless it already runs past `unless`. True when it moved. */
+  renewSession(idHash: string, now: number, expiresAt: number, unless: number): boolean {
+    return this.db.query("UPDATE sessions SET expires_at = ? WHERE id_hash = ? AND expires_at > ? AND expires_at <= ?").run(expiresAt, idHash, now, unless).changes === 1;
+  }
+
   deleteSession(idHash: string): void {
     this.db.query("DELETE FROM sessions WHERE id_hash = ?").run(idHash);
   }

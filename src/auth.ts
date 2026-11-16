@@ -2,7 +2,8 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Store, TokenRow } from "./store";
 
 const COOKIE = "gs_session";
-const SESSION_MS = 12 * 60 * 60_000;
+/** A session is renewed at most this often, so loading a page is rarely a database write. */
+const RENEW_EVERY_MS = 24 * 60 * 60_000;
 const SSO_COOKIE = "gs_sso";
 // This remembers a sign-in method, never an authorization or provider-session lifetime.
 const SSO_HINT_SECONDS = 365 * 24 * 60 * 60;
@@ -41,7 +42,8 @@ export function cookieHeader(
 /**
  * Authentication for both UI and API. The operator uses a bearer token, or a session cookie
  * issued after signing in with the token or through OIDC. Sessions are stored in the database
- * by the hash of their cookie value, so they survive restarts. API tokens are bearer-only, so
+ * by the hash of their cookie value, so they survive restarts. A session lasts `sessionMs` from the
+ * last page it loaded, so it ends after that long unused, not that long after signing in. API tokens are bearer-only, so
  * they can't open a session.
  */
 export class Auth {
@@ -52,6 +54,7 @@ export class Auth {
     private cookieSecure: boolean,
     private now: () => number,
     private store: Store,
+    private sessionMs: number,
   ) {
     this.expected = digest(operatorToken);
   }
@@ -101,8 +104,19 @@ export class Auth {
 
   startSession(identity: Identity): Headers {
     const id = randomBytes(32).toString("base64url");
-    this.store.insertSession(digestHex(id), JSON.stringify(identity), this.now() + SESSION_MS, this.now());
-    return this.sessionHeaders(this.cookie(id, SESSION_MS / 1000), identity.method === "oidc");
+    this.store.insertSession(digestHex(id), JSON.stringify(identity), this.now() + this.sessionMs, this.now());
+    return this.sessionHeaders(this.cookie(id, this.sessionMs / 1000), identity.method === "oidc");
+  }
+
+  /**
+   * A visit keeps the session going: its full length starts again from now. The cookie to send back, or null
+   * when there is no live session or it was renewed within the last day.
+   */
+  renewSession(req: Request): string | null {
+    const id = readCookie(req, COOKIE);
+    const now = this.now();
+    if (!id || !this.store.renewSession(digestHex(id), now, now + this.sessionMs, now + this.sessionMs - RENEW_EVERY_MS)) return null;
+    return this.cookie(id, this.sessionMs / 1000);
   }
 
   endSession(req: Request): Headers {
