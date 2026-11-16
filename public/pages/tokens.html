@@ -27,13 +27,8 @@
   </div>
 </main>
 
-<dialog id="editor" aria-labelledby="editor-heading">
+<dialog id="editor" data-title="New token" data-submit="Save token">
   <form novalidate>
-    <div class="dialog-head">
-      <h2 id="editor-heading">New token</h2>
-      <button type="button" class="icon quiet" data-cancel aria-label="Close" title="Close"><svg aria-hidden="true"><use href="/icons.svg#x"></use></svg></button>
-    </div>
-    <div class="dialog-body">
       <div class="field">
         <label for="f-name">Name</label>
         <input id="f-name" name="name" required maxlength="100" autocomplete="off" autofocus data-1p-ignore />
@@ -67,31 +62,18 @@
         <div class="field-grid" id="limits"></div>
         <p class="field-error" id="e-limits"></p>
       </fieldset>
-    </div>
-    <div class="actions">
-      <button type="button" class="quiet" data-cancel>Cancel</button>
-      <button type="submit" class="primary">Save token</button>
-    </div>
   </form>
 </dialog>
 
-<dialog id="secret" aria-labelledby="secret-heading">
-  <div class="dialog-body-wrap">
-    <div class="dialog-head">
-      <h2 id="secret-heading"></h2>
-      <button type="button" id="close-secret" class="icon quiet" aria-label="Close" title="Close"><svg aria-hidden="true"><use href="/icons.svg#x"></use></svg></button>
+<dialog id="secret" data-title="">
+  <div class="field">
+    <label for="secret-value">Token</label>
+    <div class="copy-field">
+      <input id="secret-value" class="mono" readonly autocomplete="off" spellcheck="false" data-1p-ignore />
+      <button type="button" id="copy-secret" class="icon" aria-label="Copy" title="Copy"><svg aria-hidden="true"><use href="/icons.svg#copy"></use></svg></button>
     </div>
-    <div class="dialog-body">
-      <div class="field">
-        <label for="secret-value">Token</label>
-        <div class="copy-field">
-          <input id="secret-value" class="mono" readonly autocomplete="off" spellcheck="false" data-1p-ignore />
-          <button type="button" id="copy-secret" class="icon" aria-label="Copy" title="Copy"><svg aria-hidden="true"><use href="/icons.svg#copy"></use></svg></button>
-        </div>
-        <p class="field-hint">Shown once. Copy it now.</p>
-        <p class="field-hint" id="copy-status" role="status"></p>
-      </div>
-    </div>
+    <p class="field-hint">Shown once. Copy it now.</p>
+    <p class="field-hint" id="copy-status" role="status"></p>
   </div>
 </dialog>
   

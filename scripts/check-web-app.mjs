@@ -105,7 +105,7 @@ try {
           assert(await page.locator("#editor .dialog-body").evaluate(el => el.clientHeight > 0), "Editor body must remain scrollable");
           assert(await page.locator("#editor .dialog-body").evaluate(el => el.scrollWidth <= el.clientWidth), "Editor fields must fit without horizontal scrolling");
           if (width === 594) await page.screenshot({ path: `${out}/${engine}-landscape-${path === "/" ? "schedule" : "token"}-editor.png` });
-          await page.locator("#editor [data-cancel]").first().click();
+          await page.locator("#editor .dialog-head button").first().click();
         }
         console.log(`${engine} ${width}x${height}: navigation, content and editor fit`);
       }
@@ -182,7 +182,7 @@ try {
       assert(await page.locator("#editor").isVisible(), "Return must preserve the dialog");
       assert.deepEqual(errors, [], "No browser errors");
       console.log(`${engine}: visible return and page restoration refresh without an event connection`);
-      await page.locator("#editor [data-cancel]").first().click();
+      await page.locator("#editor .dialog-head button").first().click();
       await page.goto("about:blank");
       await context.clearCookies();
       idp.autoApproveAs = { sub: "user-ada", name: "Ada", groups: ["admins"] };

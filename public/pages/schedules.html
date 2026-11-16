@@ -16,13 +16,8 @@
   <section class="detail-pane idle" id="detail" aria-live="polite"></section>
 </main>
 
-<dialog id="editor" aria-labelledby="editor-heading">
+<dialog id="editor" data-title="New schedule" data-submit="Save schedule">
   <form novalidate>
-    <div class="dialog-head">
-      <h2 id="editor-heading">New schedule</h2>
-      <button type="button" class="icon quiet" data-cancel aria-label="Close" title="Close"><svg aria-hidden="true"><use href="/icons.svg#x"></use></svg></button>
-    </div>
-    <div class="dialog-body">
       <div class="field">
         <label for="f-name">Name</label>
         <input id="f-name" name="name" required maxlength="100" autocomplete="off" autofocus data-1p-ignore />
@@ -122,11 +117,6 @@
           </div>
         </div>
       </div>
-    </div>
-    <div class="actions">
-      <button type="button" class="quiet" data-cancel>Cancel</button>
-      <button type="submit" class="primary">Save schedule</button>
-    </div>
   </form>
 </dialog>
   

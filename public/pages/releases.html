@@ -41,20 +41,10 @@
   </section>
 </main>
 
-<dialog id="adder" aria-labelledby="adder-heading">
+<dialog id="adder" data-title="Add repositories" data-submit="Add">
   <form novalidate>
-    <div class="dialog-head">
-      <h2 id="adder-heading">Add repositories</h2>
-      <button type="button" class="icon quiet" data-cancel aria-label="Close" title="Close"><svg aria-hidden="true"><use href="/icons.svg#x"></use></svg></button>
-    </div>
-    <div class="dialog-body">
       <div id="adder-list" class="repository-list"></div>
       <p class="field-error" id="e-repository"></p>
-    </div>
-    <div class="actions">
-      <button type="button" class="quiet" data-cancel>Cancel</button>
-      <button type="submit" class="primary" id="adder-submit">Add</button>
-    </div>
   </form>
 </dialog>
   

@@ -1,7 +1,7 @@
 // @ts-check
 import { api, refresh, start } from "./lib/api.js";
 import { plural, sameName, when } from "./lib/format.js";
-import { formDialog } from "./ui/dialog.js";
+import { dialogChrome, formDialog } from "./ui/dialog.js";
 import { $, button, checkbox, el, moment, showCount } from "./ui/elements.js";
 import { notify } from "./ui/notify.js";
 import { repositoryPicker } from "./ui/repositories.js";
@@ -147,6 +147,7 @@ function openEditor(t) {
 }
 
 const secretDialog = /** @type {HTMLDialogElement} */ ($("secret"));
+dialogChrome(secretDialog);
 const secretValue = /** @type {HTMLInputElement} */ ($("secret-value"));
 
 /** The one time a secret is on screen. It lives only in this field, until the dialog closes. @param {string} name @param {string} secret */
@@ -224,7 +225,6 @@ $("limits").append(
 for (const b of document.querySelectorAll("#new-token, [data-new-token]")) b.addEventListener("click", () => openEditor());
 $("repository-scope").addEventListener("change", () => syncRepositoryScope(form));
 $("copy-secret").addEventListener("click", () => void copySecret());
-$("close-secret").addEventListener("click", () => secretDialog.close());
 secretDialog.addEventListener("close", () => {
   secretValue.value = "";
   $("copy-status").textContent = "";
