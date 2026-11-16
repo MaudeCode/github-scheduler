@@ -76,7 +76,7 @@ Every secret can be given directly or as `<NAME>_FILE` pointing at a file.
 | `PORT` / `HOST` | `8080` / `0.0.0.0` | Listen address. |
 | `COOKIE_SECURE` | `true` | Set `false` only when serving plain HTTP outside localhost. |
 | `TICK_SECONDS` | `15` | Scheduler loop interval. Occurrences fire within one tick of their time. |
-| `SESSION_DAYS` | `30` | How long a UI session lasts without a visit. Each page load starts the count again. |
+| `SESSION_DAYS` | `30` | How long a UI session lasts unused. Every request from the signed-in browser starts the count again. |
 | `DISPATCH_TIMEOUT_SECONDS` | `15` | Per-request GitHub timeout. A dispatch that times out becomes `unknown`. |
 | `FAKE_GITHUB` | unset | `1` uses the in-process fake GitHub API (demo and tests). |
 | `FAKE_GITHUB_LATENCY_MS` | `0` | With `FAKE_GITHUB=1`, how long each fake GitHub answer takes. |
@@ -90,7 +90,7 @@ Logs are JSON lines on stdout. Registered secrets (operator token, private key, 
 
 ## Signing in
 
-The UI offers up to two ways to sign in, and both create the same session cookie (HttpOnly, SameSite=Lax, Secure unless `COOKIE_SECURE=false`). A session lasts while it is used: it ends after `SESSION_DAYS` (30 by default) without loading a page, and every page load starts that count again (recorded at most once a day). Sessions are stored in the database (only a hash of the cookie value), so restarts and image updates keep you signed in. Closing the page and returning through a link also keeps you signed in until the session expires or you sign out.
+The UI offers up to two ways to sign in, and both create the same session cookie (HttpOnly, SameSite=Lax, Secure unless `COOKIE_SECURE=false`). A session lasts while it is used: it ends after `SESSION_DAYS` (30 by default) without a request from that browser, and every request, a page load or the ones an open page makes, starts that count again (recorded at most once a day). Sessions are stored in the database (only a hash of the cookie value), so restarts and image updates keep you signed in. Closing the page and returning through a link also keeps you signed in until the session expires or you sign out.
 
 - **Operator token.** Always available. It also works as an API credential (`Authorization: Bearer`), and is the break-glass sign-in when the identity provider is down.
 - **Pocket ID (OIDC).** Shown when `OIDC_ISSUER_URL` is set. The service uses the authorization code flow with PKCE (S256), state and nonce, and verifies the ID token's signature against the provider's JWKS, plus its issuer, audience and expiry. Login state is single-use and expires after 10 minutes. A user outside `OIDC_ALLOWED_GROUPS` is refused. Provider tokens are not stored and are not accepted by the API. Sign-out ends the local session only.

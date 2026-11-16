@@ -146,9 +146,12 @@ test("a session lasts while it is used: each visit starts its 30 days again, and
   h.clock.advance(20 * DAY);
   expect((await visit()).headers.get("set-cookie")).toContain(`${session.cookie}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`);
 
-  // So twenty days after that, past the first expiry, the session still stands.
+  // So twenty days after that, past the first expiry, the session still stands. A page left open loads nothing
+  // new, so the requests it makes renew the session as well.
   h.clock.advance(20 * DAY);
-  expect((await h.call("GET", "/api/schedules", undefined, session)).status).toBe(200);
+  const background = await h.call("GET", "/api/schedules", undefined, session);
+  expect([background.status, background.headers.get("set-cookie")]).toEqual([200, expect.stringContaining("Max-Age=2592000")]);
+  h.clock.advance(20 * DAY);
   expect((await visit()).text).toContain("/schedules.js");
 
   // Left alone for longer than the window, it is over.

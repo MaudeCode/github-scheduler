@@ -1,6 +1,6 @@
 import { readdirSync } from "node:fs";
 import { extname, join } from "node:path";
-import { Auth, mintTokenSecret, type Identity, type Principal } from "./auth";
+import { Auth, SESSION_COOKIE, mintTokenSecret, type Identity, type Principal } from "./auth";
 import type { Config } from "./config";
 import { GitHubClient, GitHubError, LOG_LIMIT_BYTES, type WorkflowRun } from "./github";
 import { Logger } from "./log";
@@ -857,8 +857,6 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       const identity = auth.identity(req) ?? { method: "token" };
       const firstView = { session: sessionView(identity), version: config.version, ...signedInPage.data(url) };
       const res = await page(signedInPage.name, 200, undefined, firstView, header(path, firstView.session.label));
-      const renewed = auth.renewSession(req);
-      if (renewed) res.headers.append("Set-Cookie", renewed);
       // Existing OIDC sessions acquire the recovery hint without another sign-in after an upgrade.
       if (identity.method === "oidc" && !auth.prefersSso(req)) res.headers.append("Set-Cookie", auth.ssoCookie(true));
       return res;
@@ -935,6 +933,12 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     const started = performance.now();
     const path = new URL(req.url).pathname;
     const res = await respond(req);
+    // Anything a signed-in browser asks for keeps its session going: a page, or the requests an open page makes.
+    // Not when this response already sets the session (signing in or out), which must stand.
+    if (!STATIC.has(path.match(VERSIONED)?.[1] ?? path) && !res.headers.getSetCookie().some((c) => c.startsWith(`${SESSION_COOKIE}=`))) {
+      const renewed = auth.renewSession(req);
+      if (renewed) res.headers.append("Set-Cookie", renewed);
+    }
     for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.headers.set(k, v);
     if (path !== "/healthz" && path !== "/readyz") {
       log.info("request", { method: req.method, path, status: res.status, ms: Math.round(performance.now() - started) });

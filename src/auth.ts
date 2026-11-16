@@ -1,7 +1,8 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Store, TokenRow } from "./store";
 
-const COOKIE = "gs_session";
+export const SESSION_COOKIE = "gs_session";
+const COOKIE = SESSION_COOKIE;
 /** A session is renewed at most this often, so loading a page is rarely a database write. */
 const RENEW_EVERY_MS = 24 * 60 * 60_000;
 const SSO_COOKIE = "gs_sso";
@@ -43,7 +44,7 @@ export function cookieHeader(
  * Authentication for both UI and API. The operator uses a bearer token, or a session cookie
  * issued after signing in with the token or through OIDC. Sessions are stored in the database
  * by the hash of their cookie value, so they survive restarts. A session lasts `sessionMs` from the
- * last page it loaded, so it ends after that long unused, not that long after signing in. API tokens are bearer-only, so
+ * last request it made, so it ends after that long unused, not that long after signing in. API tokens are bearer-only, so
  * they can't open a session.
  */
 export class Auth {
