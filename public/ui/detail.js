@@ -25,3 +25,21 @@ export function factList() {
   };
   return { facts, fact };
 }
+
+/** The top of a detail pane: what is shown, a line about it, and its actions on the right. @param {string} title @param {string} sub @param {...HTMLElement} actions */
+export function detailHead(title, sub, ...actions) {
+  const head = el("div", undefined, "detail-head");
+  const text = el("div");
+  text.append(el("h2", title), el("span", sub, "sub"));
+  const toolbar = el("div", undefined, "toolbar");
+  toolbar.append(...actions);
+  head.append(text, toolbar);
+  return head;
+}
+
+/** The one big thing a detail pane is about: a label, the value at hero size, and a line under it. @param {string} label @param {Node | string} big @param {string} sub @param {{ off?: boolean }} [options] off: the value is absent (paused, none yet) */
+export function hero(label, big, sub, { off = false } = {}) {
+  const value = el("div", undefined, off ? "big off" : "big");
+  value.append(big);
+  return [el("h3", label), value, el("span", sub, "sub")];
+}

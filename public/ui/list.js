@@ -13,18 +13,43 @@ export function skeletonItems(n) {
   });
 }
 
-/** One run in a `.pick-list`, opening the run view: workflow, title and event, start time and branch or tag. @param {any} r @param {string} repository @param {boolean} [current] */
-export function runItem(r, repository, current = false) {
+/**
+ * One row of a `.pick-list`: a dot, a name with a line under it, and on the right a bold lead with a line under it.
+ * Returns the row and its link; a split page makes the link choose the item with `split.link(a, id)`.
+ * @param {object} row
+ * @param {{ label: string, tone: string }} row.status the dot's tone, and what it means for screen readers and the tooltip
+ * @param {string} row.name
+ * @param {string} row.sub
+ * @param {Node | string} [row.lead] the right side's first line, such as a relative time or a version
+ * @param {string} [row.trail] the right side's second line
+ * @param {boolean} [row.off] the right side is not a live value (paused, no release)
+ * @param {string} [row.href]
+ */
+export function pickItem({ status, name, sub, lead, trail = "", off = false, href }) {
   const a = el("a");
-  a.href = runHref(repository, r.id);
-  if (current) a.setAttribute("aria-current", "true");
-  const next = el("span", undefined, "next");
-  const at = el("strong");
-  at.append(relativeEl(r.createdAt));
-  next.append(at, r.branch ?? "");
-  a.append(...toneDot(r.badge), el("span", r.workflow ?? `Run ${r.id}`, "name"), el("span", `${r.title ?? ""} · ${r.event}`, "sub"), next);
-  a.title = r.badge.label;
+  if (href) a.href = href;
+  a.title = status.label;
+  a.append(...toneDot(status), el("span", name, "name"), el("span", sub, "sub"));
+  if (lead !== undefined) {
+    const next = el("span", undefined, off ? "next off" : "next");
+    const strong = el("strong");
+    strong.append(lead);
+    next.append(strong, trail);
+    a.append(next);
+  }
   const li = el("li");
   li.append(a);
-  return li;
+  return { li, a };
+}
+
+/** A run as a pick-list row: workflow, title and event, start time and branch or tag. @param {any} r @param {string} repository */
+export const runItem = (r, repository) =>
+  pickItem({ status: r.badge, name: r.workflow ?? `Run ${r.id}`, sub: `${r.title ?? ""} · ${r.event}`, lead: relativeEl(r.createdAt), trail: r.branch ?? "", href: runHref(repository, r.id) });
+
+/** A list still loading: placeholder rows in an `ol.rows` or a flush `ul.pick-list`. @param {"rows" | "pick-list flush"} kind @param {number} n */
+export function skeletonList(kind, n) {
+  const list = el(kind === "rows" ? "ol" : "ul", undefined, kind);
+  list.ariaBusy = "true";
+  list.append(...skeletonItems(n));
+  return list;
 }

@@ -18,6 +18,25 @@ export function el(tag, text, className) {
   return node;
 }
 
+/** An icon from the sprite in the page. @param {string} name a symbol in icons.svg */
+export function svgIcon(name) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+  use.setAttribute("href", `#i-${name}`);
+  svg.append(use);
+  return svg;
+}
+
+/** A link that leaves the site, in a new tab. @param {string} href @param {string} text */
+export function externalLink(href, text) {
+  const a = el("a", text);
+  a.href = href;
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
+  return a;
+}
+
 /** @param {{label: string, tone: string}} badge */
 export const badge = (badge) => el("span", badge.label, `badge tone-${badge.tone}`);
 
@@ -52,7 +71,7 @@ export function button(label, icon, action, className = "") {
   b.type = "button";
   b.title = label;
   b.setAttribute("aria-label", label);
-  b.innerHTML = `<svg aria-hidden="true"><use href="#i-${icon}"></use></svg>`;
+  b.append(svgIcon(icon));
   b.addEventListener("click", async () => {
     b.disabled = true;
     try {
@@ -86,12 +105,9 @@ export const bone = (size = "w2") => Object.assign(el("span", undefined, `bone $
 
 /** A link styled as a button that leaves for GitHub. @param {string} href @param {string} label */
 export function githubLink(href, label = "Open on GitHub") {
-  const a = el("a", undefined, "button quiet");
-  a.href = href;
-  a.target = "_blank";
-  a.rel = "noopener noreferrer";
-  a.innerHTML = `<svg aria-hidden="true"><use href="#i-external-link"></use></svg>`;
-  a.append(label);
+  const a = externalLink(href, "");
+  a.className = "button quiet";
+  a.append(svgIcon("external-link"), label);
   return a;
 }
 

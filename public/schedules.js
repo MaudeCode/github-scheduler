@@ -1,10 +1,12 @@
 // @ts-check
-import { skeletonItems } from "./ui/list.js";
+import { splitPage } from "./ui/split.js";
+import { Combobox } from "./ui/combobox.js";
+import { pickItem, skeletonItems } from "./ui/list.js";
 import { api, refresh, start } from "./lib/api.js";
 import { CRON_SHAPES, describeCron, groupRepositories, repositoryName, repositoryOwner, sameName, when } from "./lib/format.js";
-import { block, factList } from "./ui/detail.js";
+import { block, detailHead, factList, hero } from "./ui/detail.js";
 import { formDialog } from "./ui/dialog.js";
-import { $, badge, button, el, relativeEl, showCount, textButton, transition } from "./ui/elements.js";
+import { $, badge, button, el, relativeEl, showCount, textButton } from "./ui/elements.js";
 import { notify } from "./ui/notify.js";
 import { dispatchItem } from "./ui/timeline.js";
 
@@ -15,157 +17,7 @@ let schedules = [];
 /** @type {number | null} */
 let editingId = null;
 
-/** @typedef {{ value: string, label: string, detail?: string }} ComboOption */
-
-/**
- * Searchable dropdown following the WAI-ARIA 1.2 combobox pattern. The visible input `f-<field>`
- * filters the listbox `l-<field>`; the hidden input `v-<field>` holds the submitted value.
- * Strict mode accepts only listed values; otherwise typed text is the value.
- */
-class Combobox {
-  /** @param {string} field @param {(value: string) => void} [onChange] */
-  constructor(field, onChange) {
-    this.field = field;
-    this.input = /** @type {HTMLInputElement} */ ($(`f-${field}`));
-    this.hidden = /** @type {HTMLInputElement} */ ($(`v-${field}`));
-    this.list = $(`l-${field}`);
-    this.onChange = onChange;
-    /** @type {ComboOption[]} */
-    this.options = [];
-    /** @type {ComboOption[]} */
-    this.shown = [];
-    this.strict = true;
-    this.active = -1;
-    this.input.addEventListener("focus", () => this.open(""));
-    this.input.addEventListener("click", () => this.open(""));
-    this.input.addEventListener("input", () => {
-      if (!this.strict) this.hidden.value = this.input.value;
-      this.open(this.input.value);
-    });
-    this.input.addEventListener("keydown", (e) => this.key(e));
-    this.input.addEventListener("blur", () => this.commit());
-    // mousedown keeps focus in the input, so blur does not commit before the click selects.
-    this.list.addEventListener("mousedown", (e) => {
-      e.preventDefault();
-      const li = /** @type {HTMLElement} */ (e.target).closest("li[data-index]");
-      if (li) this.choose(this.shown[Number(/** @type {HTMLElement} */ (li).dataset.index)]);
-    });
-  }
-
-  get value() {
-    return this.hidden.value;
-  }
-
-  set value(value) {
-    this.hidden.value = value;
-    this.input.value = this.options.find((o) => o.value === value)?.label ?? value;
-  }
-
-  /** @param {ComboOption[]} options @param {boolean} strict */
-  setOptions(options, strict) {
-    this.options = options;
-    this.strict = strict;
-    this.input.disabled = false;
-    this.input.placeholder = strict ? `Search ${this.list.getAttribute("aria-label")?.toLowerCase()}` : "";
-  }
-
-  /** Empty and disabled, with `text` as the placeholder. @param {string} text */
-  disable(text) {
-    this.close();
-    this.options = [];
-    this.hidden.value = "";
-    this.input.value = "";
-    this.input.placeholder = text;
-    this.input.disabled = true;
-  }
-
-  /** @param {string} query */
-  open(query) {
-    const q = query.trim().toLowerCase();
-    // A query equal to the current label shows everything, so reopening is not pre-filtered.
-    const current = this.options.find((o) => o.value === this.hidden.value)?.label.toLowerCase();
-    this.shown = !q || q === current ? this.options : this.options.filter((o) => `${o.label} ${o.value}`.toLowerCase().includes(q));
-    if (!this.options.length) return this.close();
-    this.active = Math.max(0, this.shown.findIndex((o) => o.value === this.hidden.value));
-    this.render();
-    this.list.hidden = false;
-    this.input.setAttribute("aria-expanded", "true");
-  }
-
-  close() {
-    this.list.hidden = true;
-    this.input.setAttribute("aria-expanded", "false");
-    this.input.removeAttribute("aria-activedescendant");
-  }
-
-  render() {
-    if (!this.shown.length) {
-      this.list.replaceChildren(el("li", "No matches", "none"));
-      this.input.removeAttribute("aria-activedescendant");
-      return;
-    }
-    this.list.replaceChildren(
-      ...this.shown.map((o, i) => {
-        const li = el("li");
-        li.id = `l-${this.field}-${i}`;
-        li.setAttribute("role", "option");
-        li.dataset.index = String(i);
-        li.setAttribute("aria-selected", String(i === this.active));
-        li.append(el("span", o.label));
-        if (o.detail) li.append(el("span", o.detail, "detail"));
-        return li;
-      }),
-    );
-    const active = this.list.children[this.active];
-    if (active) {
-      this.input.setAttribute("aria-activedescendant", active.id);
-      active.scrollIntoView({ block: "nearest" });
-    }
-  }
-
-  /** @param {KeyboardEvent} e */
-  key(e) {
-    const isOpen = !this.list.hidden;
-    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-      e.preventDefault();
-      if (!isOpen) return this.open("");
-      const step = e.key === "ArrowDown" ? 1 : -1;
-      this.active = Math.min(Math.max(this.active + step, 0), this.shown.length - 1);
-      this.render();
-    } else if (e.key === "Enter" && isOpen) {
-      e.preventDefault();
-      if (this.shown[this.active]) this.choose(this.shown[this.active]);
-    } else if (e.key === "Escape" && isOpen) {
-      // Close the list without closing the dialog around it.
-      e.preventDefault();
-      e.stopPropagation();
-      this.commit();
-    }
-  }
-
-  /** @param {ComboOption | undefined} option */
-  choose(option) {
-    if (!option) return;
-    const changed = option.value !== this.hidden.value;
-    this.value = option.value;
-    this.close();
-    if (changed) this.onChange?.(option.value);
-  }
-
-  /** Leave the field showing a valid choice: an exact typed match is taken, anything else reverts. */
-  commit() {
-    this.close();
-    if (!this.strict) return;
-    const typed = this.input.value.trim().toLowerCase();
-    // Text matching the current choice keeps it, so another option with the same label (two workflows
-    // both named "Deploy") cannot take its place on blur or save.
-    const current = this.options.find((o) => o.value === this.hidden.value);
-    if (current && current.label.toLowerCase() === typed) return (this.value = this.hidden.value), undefined;
-    const exact = this.options.find((o) => o.label.toLowerCase() === typed || o.value.toLowerCase() === typed);
-    if (exact && exact.value !== this.hidden.value) this.choose(exact);
-    else this.value = this.hidden.value;
-  }
-}
+/** @typedef {import("./ui/combobox.js").ComboOption} ComboOption */
 
 /** Options with `current` kept selectable, marked as no longer listed. @param {ComboOption[]} options @param {string} current @param {string} [label] */
 function keepCurrent(options, current, label = current) {
@@ -357,22 +209,10 @@ function previewCron() {
   }, 250);
 }
 
-/** The schedule shown in the detail pane. The URL's `?schedule=` keeps it across reloads and shared links. @type {number | null} */
-let selectedId = null;
+const split = splitPage({ param: "schedule", back: "Back to schedules", render: renderPanes });
+/** The schedule shown in the detail pane. */
+const chosen = () => schedules.find((s) => String(s.id) === split.selected);
 let detailLoad = 0;
-
-/** @param {number | null} id @param {boolean} [push] add a history entry, so Back returns to the list on a phone */
-function select(id, push = false) {
-  selectedId = id;
-  const url = new URL(location.href);
-  if (id === null) url.searchParams.delete("schedule");
-  else url.searchParams.set("schedule", String(id));
-  if (url.href !== location.href) history[push ? "pushState" : "replaceState"](null, "", url);
-  transition(() => {
-    renderList();
-    void renderDetail();
-  });
-}
 
 /** @param {any} s */
 function scheduleActions(s) {
@@ -394,7 +234,7 @@ function scheduleActions(s) {
         if (!confirm(`Delete “${s.name}” and its history?`)) return;
         await api("DELETE", `/api/schedules/${s.id}`);
         notify(`Deleted ${s.name}`);
-        select(null);
+        split.choose(null);
         await refresh();
       },
       "danger",
@@ -413,43 +253,35 @@ function filtered() {
 }
 
 function renderList() {
-  const list = $("schedule-list");
-  list.replaceChildren();
   $("schedules-empty").hidden = schedules.length > 0;
   showCount("schedules-count", schedules.length);
-  $("split").classList.toggle("has-selection", selectedId !== null);
   const shown = filtered();
   $("schedule-none").hidden = !schedules.length || shown.length > 0;
-  for (const s of shown) {
-    const a = el("a");
-    a.href = `/?schedule=${s.id}`;
-    if (s.id === selectedId) a.setAttribute("aria-current", "true");
-    const last = s.lastOccurrence;
-    a.append(
-      el("span", undefined, `dot tone-${last ? last.summary.tone : s.enabled ? "ok" : "neutral"}`),
-      el("span", s.name, "name"),
-      el("span", `${s.repository} · ${describeCron(s.cron) ?? s.cron}`, "sub"),
-    );
-    const next = el("span", undefined, `next${s.enabled ? "" : " off"}`);
-    const strong = el("strong");
-    strong.append(s.enabled && s.nextRunAt ? relativeEl(s.nextRunAt) : "Paused");
-    next.append(strong, s.enabled && s.nextRunLocal ? s.nextRunLocal.slice(0, 16) : "");
-    if (last) a.title = `Last dispatch: ${last.summary.label}`;
-    a.append(next);
-    a.addEventListener("click", (e) => {
-      if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
-      e.preventDefault();
-      select(s.id, true);
-    });
-    const li = el("li");
-    li.append(a);
-    list.append(li);
-  }
+  $("schedule-list").replaceChildren(
+    ...shown.map((s) => {
+      const last = s.lastOccurrence;
+      const { li, a } = pickItem({
+        status: last ? { label: `Last dispatch: ${last.summary.label}`, tone: last.summary.tone } : s.state,
+        name: s.name,
+        sub: `${s.repository} · ${describeCron(s.cron) ?? s.cron}`,
+        lead: s.enabled && s.nextRunAt ? relativeEl(s.nextRunAt) : "Paused",
+        trail: s.enabled && s.nextRunLocal ? s.nextRunLocal.slice(0, 16) : "",
+        off: !s.enabled,
+      });
+      split.link(a, s.id);
+      return li;
+    }),
+  );
+}
+
+function renderPanes() {
+  renderList();
+  void renderDetail();
 }
 
 async function renderDetail() {
   const pane = $("detail");
-  const s = schedules.find((x) => x.id === selectedId);
+  const s = chosen();
   const load = ++detailLoad;
   if (!s) {
     document.title = "GitHub Scheduler";
@@ -459,21 +291,13 @@ async function renderDetail() {
   }
   pane.className = "detail-pane";
   document.title = `${s.name} · GitHub Scheduler`;
-  const back = button("Back to schedules", "arrow-left", async () => select(null), "quiet back");
-  const head = el("div", undefined, "detail-head");
-  const title = el("div");
-  title.append(el("h2", s.name), el("span", `${s.repository} · ${s.workflow} @ ${s.ref}`, "sub"));
-  const toolbar = el("div", undefined, "toolbar");
-  toolbar.append(...scheduleActions(s));
-  head.append(title, toolbar);
-
-  const hero = el("div", undefined, "hero");
-  hero.append(el("h3", "Next run"));
-  if (s.enabled && s.nextRunAt) {
-    hero.append(relativeEl(s.nextRunAt, "big"), el("span", `${s.nextRunLocal} · ${when(s.nextRunAt)} local`, "sub"));
-  } else {
-    hero.append(el("div", "Paused", "big off"), el("span", "Resume to schedule the next run.", "sub"));
-  }
+  const head = detailHead(s.name, `${s.repository} · ${s.workflow} @ ${s.ref}`, ...scheduleActions(s));
+  const heroEl = el("div", undefined, "hero");
+  heroEl.append(
+    ...(s.enabled && s.nextRunAt
+      ? hero("Next run", relativeEl(s.nextRunAt), `${s.nextRunLocal} · ${when(s.nextRunAt)} local`)
+      : hero("Next run", "Paused", "Resume to schedule the next run.", { off: true })),
+  );
 
   const { facts, fact } = factList();
   const phrase = describeCron(s.cron);
@@ -501,7 +325,7 @@ async function renderDetail() {
   timeline.append(...skeletonItems(3));
   recent.append(timeline);
 
-  pane.replaceChildren(back, head, hero, facts, ...(s.enabled ? [upcoming] : []), recent);
+  pane.replaceChildren(split.backButton(), head, heroEl, facts, ...(s.enabled ? [upcoming] : []), recent);
 
   const [next, history] = await Promise.allSettled([
     s.enabled ? api("GET", `/api/cron-preview?${new URLSearchParams({ cron: s.cron, timezone: s.timezone })}`) : Promise.resolve({ next: [] }),
@@ -526,12 +350,9 @@ async function renderDetail() {
 }
 
 function renderSchedules() {
-  // A schedule deleted elsewhere falls back to the list.
-  if (selectedId !== null && !schedules.some((s) => s.id === selectedId)) selectedId = null;
-  // Beside the list there is room for a detail, so the soonest schedule shows until one is chosen. A phone shows the list alone.
-  if (selectedId === null && schedules.length && matchMedia("(min-width: 901px)").matches) selectedId = sorted()[0].id;
-  renderList();
-  void renderDetail();
+  // A schedule deleted elsewhere falls back to the list; beside the list the soonest schedule shows until one is chosen.
+  split.settle(sorted().map((s) => s.id));
+  split.render();
 }
 
 async function load() {
@@ -574,20 +395,13 @@ const editor = formDialog("editor", FIELDS, async (form) => {
   const { schedule } = editingId === null ? await api("POST", "/api/schedules", body) : await api("PUT", `/api/schedules/${editingId}`, body);
   editor.close();
   notify(`Saved ${schedule.name}`);
-  selectedId = schedule.id;
+  split.choose(schedule.id);
   await refresh();
 });
 
 function init() {
   schedules = start(load).schedules;
-  const fromUrl = Number(new URLSearchParams(location.search).get("schedule"));
-  selectedId = schedules.some((s) => s.id === fromUrl) ? fromUrl : null;
   renderSchedules();
-  window.addEventListener("popstate", () => {
-    const id = Number(new URLSearchParams(location.search).get("schedule"));
-    selectedId = schedules.some((/** @type {any} */ s) => s.id === id) ? id : null;
-    renderSchedules();
-  });
   for (const id of ["f-repeat", "f-weekday", "f-monthday", "f-time", "f-minute"]) $(id).addEventListener("input", syncCron);
   $("f-cron").addEventListener("input", previewCron);
   repositorySelect.addEventListener("change", () => void loadRepositoryOptions("", ""));

@@ -92,3 +92,15 @@ export function dayLabel(iso) {
 
 /** The run in the site's own run view. @param {string} repository @param {number} id */
 export const runHref = (repository, id) => `/runs?${new URLSearchParams({ repository, run: String(id) })}`;
+
+/** "1 commit", "3 commits". @param {number} n @param {string} noun @param {string} [many] the plural when it is not noun + s */
+export const plural = (n, noun, many = `${noun}s`) => `${n} ${n === 1 ? noun : many}`;
+
+/** How long something took, or has taken so far: "45s", "3m 05s", "1h 12m". @param {string | null} from @param {string | null} [to] */
+export function duration(from, to) {
+  if (!from) return "";
+  const s = Math.max(0, Math.round(((to ? Date.parse(to) : Date.now()) - Date.parse(from)) / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+}

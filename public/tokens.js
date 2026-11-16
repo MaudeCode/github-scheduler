@@ -1,6 +1,6 @@
 // @ts-check
 import { api, refresh, start } from "./lib/api.js";
-import { sameName, when } from "./lib/format.js";
+import { plural, sameName, when } from "./lib/format.js";
 import { formDialog } from "./ui/dialog.js";
 import { $, button, checkbox, el, moment, showCount } from "./ui/elements.js";
 import { notify } from "./ui/notify.js";
@@ -14,12 +14,11 @@ const SCOPED_KEYS = /** @type {(keyof typeof SCOPED)[]} */ (Object.keys(SCOPED))
 const FLAGS = { create: "Create schedules", runs: "Read workflow runs", release: "Cut releases" };
 const FLAG_KEYS = /** @type {(keyof typeof FLAGS)[]} */ (Object.keys(FLAGS));
 
-const count = (/** @type {number} */ n, /** @type {string} */ noun) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 /** The optional limits, each one number field and one line in the access summary. */
 const LIMITS = {
-  minIntervalMinutes: { label: "Minutes between runs", summary: (/** @type {number} */ n) => `Runs at least ${count(n, "minute")} apart` },
-  maxSchedules: { label: "Schedules it can create", summary: (/** @type {number} */ n) => `Creates at most ${count(n, "schedule")}` },
-  triggerCooldownMinutes: { label: "Minutes between triggers", summary: (/** @type {number} */ n) => `Triggers a schedule once every ${count(n, "minute")}` },
+  minIntervalMinutes: { label: "Minutes between runs", summary: (/** @type {number} */ n) => `Runs at least ${plural(n, "minute")} apart` },
+  maxSchedules: { label: "Schedules it can create", summary: (/** @type {number} */ n) => `Creates at most ${plural(n, "schedule")}` },
+  triggerCooldownMinutes: { label: "Minutes between triggers", summary: (/** @type {number} */ n) => `Triggers a schedule once every ${plural(n, "minute")}` },
 };
 const LIMIT_KEYS = /** @type {(keyof typeof LIMITS)[]} */ (Object.keys(LIMITS));
 
