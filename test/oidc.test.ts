@@ -93,7 +93,7 @@ describe("OIDC sign-in", () => {
     expect(callback.status).toBe(200);
     expect(await callback.text()).toContain('<meta http-equiv="refresh" content="0;url=/">');
     const session = setCookie(callback, "gs_session");
-    expect(session).toContain("HttpOnly; SameSite=Lax; Max-Age=2592000");
+    expect(session).toContain("HttpOnly; SameSite=Lax; Max-Age=43200");
     expect(setCookie(callback, "gs_oidc")).toContain("Max-Age=0");
 
     const cookie = `gs_session=${cookieValue(session)}`;
@@ -105,6 +105,19 @@ describe("OIDC sign-in", () => {
     expect(tokenSignIn.status).toBe(303);
     const tokenCookie = `gs_session=${cookieValue(setCookie(tokenSignIn, "gs_session"))}`;
     expect((await (await browser("/api/meta", { cookie: tokenCookie })).json()).session.method).toBe("token");
+  });
+
+  test("a single sign-on session is not kept going by use: after twelve hours the provider is asked again, so a removal from the group takes effect", async () => {
+    await setup();
+    const { callback } = await signIn(ADA);
+    const cookie = `gs_session=${cookieValue(setCookie(callback, "gs_session"))}; gs_sso=1`;
+    h.clock.advance(11 * 60 * MINUTE);
+    const active = await browser("/", { cookie });
+    expect([active.status, setCookie(active, "gs_session")]).toEqual([200, undefined]);
+    h.clock.advance(2 * 60 * MINUTE);
+    const lapsed = await browser("/", { cookie });
+    expect(lapsed.status).toBe(302);
+    expect(new URL(lapsed.headers.get("location")!).searchParams.get("prompt")).toBe("none");
   });
 
   test.each(["expired", "missing", "legacy"])("an %s local session is restored through the still-valid provider session", async (local) => {
@@ -126,7 +139,7 @@ describe("OIDC sign-in", () => {
     expect(await restored.text()).toContain('content="0;url=/history?schedule=7&amp;limit=25"');
     const fresh = `gs_session=${cookieValue(setCookie(restored, "gs_session"))}`;
     expect((await browser("/api/meta", { cookie: fresh })).status).toBe(200);
-    expect(setCookie(restored, "gs_session")).toContain("Max-Age=2592000");
+    expect(setCookie(restored, "gs_session")).toContain("Max-Age=43200");
     expect(setCookie(restored, "gs_sso")).toContain("HttpOnly; SameSite=Lax");
   });
 

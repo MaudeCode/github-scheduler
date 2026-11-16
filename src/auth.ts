@@ -3,6 +3,13 @@ import type { Store, TokenRow } from "./store";
 
 export const SESSION_COOKIE = "gs_session";
 const COOKIE = SESSION_COOKIE;
+/**
+ * How long a single sign-on session stands before the provider is asked again. It is not renewed by use: a local
+ * session is never checked against the provider, so one that slid forever would outlive the person's removal from
+ * the allowed groups. When it ends, the next page load asks the provider silently and, if it still vouches for
+ * them, starts a new one.
+ */
+const SSO_SESSION_MS = 12 * 60 * 60_000;
 /** A session is renewed at most this often, so a request is rarely a database write; a short session renews by its half-life. */
 const RENEW_EVERY_MS = 24 * 60 * 60_000;
 const SSO_COOKIE = "gs_sso";
@@ -43,8 +50,9 @@ export function cookieHeader(
 /**
  * Authentication for both UI and API. The operator uses a bearer token, or a session cookie
  * issued after signing in with the token or through OIDC. Sessions are stored in the database
- * by the hash of their cookie value, so they survive restarts. A session lasts `sessionMs` from the
- * last request it made, so it ends after that long unused, not that long after signing in. API tokens are bearer-only, so
+ * by the hash of their cookie value, so they survive restarts. An operator-token session lasts
+ * `sessionMs` from the last request it made, so it ends after that long unused. A single sign-on
+ * session lasts twelve hours and is then re-verified with the provider. API tokens are bearer-only, so
  * they can't open a session.
  */
 export class Auth {
@@ -105,16 +113,19 @@ export class Auth {
 
   startSession(identity: Identity): Headers {
     const id = randomBytes(32).toString("base64url");
-    this.store.insertSession(digestHex(id), JSON.stringify(identity), this.now() + this.sessionMs, this.now());
-    return this.sessionHeaders(this.cookie(id, this.sessionMs / 1000), identity.method === "oidc");
+    const lasts = identity.method === "oidc" ? SSO_SESSION_MS : this.sessionMs;
+    this.store.insertSession(digestHex(id), JSON.stringify(identity), this.now() + lasts, this.now());
+    return this.sessionHeaders(this.cookie(id, lasts / 1000), identity.method === "oidc");
   }
 
   /**
-   * A visit keeps the session going: its full length starts again from now. The cookie to send back, or null
-   * when there is no live session or it was renewed within the last day.
+   * A request keeps an operator-token session going: its full length starts again from now. The cookie to send
+   * back, or null when there is no such live session or it was renewed lately. A single sign-on session is left
+   * to run out, so the provider is asked again (see SSO_SESSION_MS).
    */
   renewSession(req: Request): string | null {
     const id = readCookie(req, COOKIE);
+    if (this.identity(req)?.method !== "token") return null;
     const now = this.now();
     const every = Math.min(RENEW_EVERY_MS, this.sessionMs / 2);
     if (!id || !this.store.renewSession(digestHex(id), now, now + this.sessionMs, now + this.sessionMs - every)) return null;
