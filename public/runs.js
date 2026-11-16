@@ -1,6 +1,6 @@
 // @ts-check
 // Workflow runs of one repository, and the chosen run's jobs, steps and logs, read from GitHub through /api.
-import { $, api, badge, block, button, el, factList, following, githubLink, loadRepositoryChoice, notify, refresh, relativeEl, rememberRepository, runItem, start, textButton, toneDot, when } from "./common.js";
+import { $, api, badge, block, button, el, factList, following, githubLink, keep, loadRepositoryChoice, notify, recall, refresh, relativeEl, runItem, show, skeletonItems, start, textButton, toneDot, transition, when } from "./common.js";
 
 const repositorySelect = /** @type {HTMLSelectElement} */ ($("run-repository"));
 /** The last repository chosen here, so the page reopens on it. */
@@ -9,10 +9,14 @@ const REMEMBERED = "runs.repository";
 let repository = "";
 /** @type {number | null} */
 let selectedId = null;
-/** @type {any[]} */
-let runs = [];
-/** The chosen run and its jobs, or why it could not be read. @type {{ run: any, jobs: any[] } | { error: string } | null} */
+/** The last list each visit showed, so the next one paints at once. */
+const KEPT = "runs.view";
+/** The repository's runs; null until a read, or the list kept from the last visit, says what they are. @type {any[] | null} */
+let runs = null;
+/** The chosen run, or why it could not be read. Its jobs are null until they arrive. @type {{ run: any, jobs: any[] | null } | { error: string } | null} */
 let detail = null;
+/** Runs read this visit, so choosing one again shows its jobs at once while they are read again. @type {Map<number, { run: any, jobs: any[] }>} */
+const seen = new Map();
 /** Open logs by job ID. The element is kept across reloads, so its scroll position survives them. @type {Map<number, HTMLPreElement>} */
 const logs = new Map();
 
@@ -35,28 +39,38 @@ function syncUrl(push = false) {
 /** Show a run, or the list alone. @param {number | null} id @param {boolean} [push] */
 function choose(id, push = false) {
   selectedId = id;
-  detail = null;
+  // The list already knows the run; only its jobs have to be read.
+  const known = runs?.find((r) => r.id === id);
+  detail = (id !== null && seen.get(id)) || (known ? { run: known, jobs: null } : null);
   logs.clear();
   syncUrl(push);
+  transition(render);
+  void refresh();
+}
+
+function render() {
   renderList();
   renderDetail();
-  void refresh();
 }
 
 function renderList() {
   $("split").classList.toggle("has-selection", selectedId !== null);
-  $("runs-empty").hidden = !repository || runs.length > 0;
-  $("run-list").replaceChildren(
-    ...runs.map((r) => {
-      const li = runItem(r, repository, r.id === selectedId);
-      li.firstElementChild?.addEventListener("click", (e) => {
-        const click = /** @type {MouseEvent} */ (e);
-        if (click.metaKey || click.ctrlKey || click.shiftKey || click.button !== 0) return;
-        e.preventDefault();
-        choose(r.id, true);
-      });
-      return li;
-    }),
+  $("runs-empty").hidden = !runs || runs.length > 0;
+  const list = $("run-list");
+  list.ariaBusy = String(!runs);
+  show(list, [repository, runs, selectedId], () =>
+    !runs
+      ? skeletonItems(6)
+      : runs.map((r) => {
+          const li = runItem(r, repository, r.id === selectedId);
+          li.firstElementChild?.addEventListener("click", (e) => {
+            const click = /** @type {MouseEvent} */ (e);
+            if (click.metaKey || click.ctrlKey || click.shiftKey || click.button !== 0) return;
+            e.preventDefault();
+            choose(r.id, true);
+          });
+          return li;
+        }),
   );
 }
 
@@ -94,92 +108,112 @@ function jobSection(job) {
 
 function renderDetail() {
   const pane = $("detail");
-  if (selectedId === null || !detail) {
-    document.title = "Runs · GitHub Scheduler";
-    pane.className = "detail-pane idle";
-    pane.replaceChildren(el("p", selectedId === null ? (runs.length ? "Choose a run" : "") : "Loading…"));
-    return;
-  }
-  pane.className = "detail-pane";
-  const back = button("Back to runs", "arrow-left", async () => choose(null), "quiet back");
-  if ("error" in detail) return pane.replaceChildren(back, el("p", detail.error, "error"));
-  const { run, jobs } = detail;
-  document.title = `${run.workflow ?? "Run"} #${run.id} · GitHub Scheduler`;
-  const head = el("div", undefined, "detail-head");
-  const title = el("div");
-  title.append(el("h2", run.workflow ?? `Run ${run.id}`), el("span", run.title ?? "", "sub"));
-  const toolbar = el("div", undefined, "toolbar");
-  toolbar.append(githubLink(run.htmlUrl));
-  head.append(title, toolbar);
+  const idle = selectedId === null;
+  pane.className = idle ? "detail-pane idle" : "detail-pane";
+  if (selectedId === null) document.title = "Runs · GitHub Scheduler";
+  show(pane, [repository, selectedId, detail, [...logs.keys()], Boolean(runs?.length)], () => {
+    if (idle) return [el("p", selectedId === null && runs?.length ? "Choose a run" : "")];
+    const back = button("Back to runs", "arrow-left", async () => choose(null), "quiet back");
+    if (!detail) return [back, block("Jobs", undefined, skeletonRows())];
+    if ("error" in detail) return [back, el("p", detail.error, "error")];
+    const { run, jobs } = detail;
+    document.title = `${run.workflow ?? "Run"} #${run.id} · GitHub Scheduler`;
+    const head = el("div", undefined, "detail-head");
+    const title = el("div");
+    title.append(el("h2", run.workflow ?? `Run ${run.id}`), el("span", run.title ?? "", "sub"));
+    const toolbar = el("div", undefined, "toolbar");
+    toolbar.append(githubLink(run.htmlUrl));
+    head.append(title, toolbar);
 
-  const { facts, fact } = factList();
-  fact("Status", [badge(run.badge)]);
-  fact("Event", [run.event]);
-  if (run.branch) fact("Branch or tag", [run.branch]);
-  fact("Commit", [el("code", run.sha.slice(0, 7))]);
-  const started = el("strong");
-  started.append(relativeEl(run.createdAt));
-  fact("Started", [started, el("span", when(run.createdAt), "sub")]);
-  fact(run.active ? "Running for" : "Took", [duration(run.createdAt, run.active ? null : run.updatedAt)]);
-  if (run.attempt > 1) fact("Attempt", [String(run.attempt)]);
+    const { facts, fact } = factList();
+    fact("Status", [badge(run.badge)]);
+    fact("Event", [run.event]);
+    if (run.branch) fact("Branch or tag", [run.branch]);
+    fact("Commit", [el("code", run.sha.slice(0, 7))]);
+    const started = el("strong");
+    started.append(relativeEl(run.createdAt));
+    fact("Started", [started, el("span", when(run.createdAt), "sub")]);
+    fact(run.active ? "Running for" : "Took", [duration(run.createdAt, run.active ? null : run.updatedAt)]);
+    if (run.attempt > 1) fact("Attempt", [String(run.attempt)]);
 
-  const jobBlock = block("Jobs");
-  jobBlock.append(...(jobs.length ? jobs.map(jobSection) : [el("p", "No jobs yet", "muted small")]));
-  pane.replaceChildren(back, head, facts, jobBlock);
+    return [back, head, facts, block("Jobs", undefined, ...(!jobs ? [skeletonRows()] : jobs.length ? jobs.map(jobSection) : [el("p", "No jobs yet", "muted small")]))];
+  });
+}
+
+/** Where a job's steps will be. */
+function skeletonRows() {
+  const rows = el("ol", undefined, "rows");
+  rows.ariaBusy = "true";
+  rows.append(...skeletonItems(3));
+  return rows;
 }
 
 /** Read the list again, and the chosen run. True while anything shown can still change. */
 async function read() {
-  if (!repository) {
-    renderList();
-    return false;
-  }
+  if (!repository) return false;
   const query = new URLSearchParams({ repository });
-  const wanted = selectedId;
-  const one = (/** @type {number} */ id) => api("GET", `/api/runs/${id}?${query}`).catch((err) => ({ error: err.message }));
-  const [list, chosen] = await Promise.all([api("GET", `/api/runs?${query}`), wanted ? one(wanted) : null]);
-  if (query.get("repository") !== repository || wanted !== selectedId) return false; // Changed while loading; that change reloads.
+  const current = () => query.get("repository") === repository;
+  const one = async (/** @type {number} */ id) => {
+    const next = await api("GET", `/api/runs/${id}?${query}`).catch((err) => ({ error: err.message }));
+    if (!current()) return;
+    if ("run" in next) seen.set(id, next);
+    if (id === selectedId) detail = next;
+  };
+  const chosen = selectedId ? one(selectedId) : null;
+  const list = await api("GET", `/api/runs?${query}`);
+  if (!current()) return false; // Another repository was chosen while loading; that choice reloads.
   runs = list.runs;
-  detail = chosen;
-  // Beside the list there is room for a run, so the newest shows until one is chosen. A phone shows the list alone.
-  if (selectedId === null && runs.length && matchMedia("(min-width: 901px)").matches) {
-    selectedId = runs[0].id;
-    syncUrl();
-    detail = await one(runs[0].id);
-  }
-  renderList();
-  renderDetail();
-  return runs.some((r) => r.active) || Boolean(detail && "run" in detail && detail.run.active);
+  keep(KEPT, { repository, runs });
+  showNewest();
+  // The list is ready before a run's jobs are.
+  render();
+  await (chosen ?? (selectedId ? one(selectedId) : null));
+  if (!current()) return false;
+  render();
+  return list.runs.some((/** @type {any} */ r) => r.active) || Boolean(detail && "run" in detail && detail.run.active);
+}
+
+/** Beside the list there is room for a run, so the newest shows until one is chosen. A phone shows the list alone. */
+function showNewest() {
+  if (selectedId !== null || !runs?.length || !matchMedia("(min-width: 901px)").matches) return;
+  selectedId = runs[0].id;
+  detail = { run: runs[0], jobs: null };
+  syncUrl();
 }
 
 /** @param {string} value */
 function setRepository(value) {
   repository = value;
   repositorySelect.value = value;
-  runs = [];
-  rememberRepository(REMEMBERED, value);
+  // What the server last told anyone comes with the page; otherwise what this browser kept.
+  const kept = [first.known, recall(KEPT)].find((k) => k?.repository === value);
+  runs = kept?.runs ?? null;
+  keep(REMEMBERED, value);
 }
 
-async function loadRepositories() {
-  setRepository(await loadRepositoryChoice(repositorySelect, REMEMBERED));
-  syncUrl();
-  await refresh();
-}
-
-start(following(read));
-selectedId = Number(new URLSearchParams(location.search).get("run")) || null;
+const first = start(following(read));
 repositorySelect.addEventListener("change", () => {
   setRepository(repositorySelect.value);
   choose(null);
 });
+const choice = () => Number(new URLSearchParams(location.search).get("run")) || null;
 window.addEventListener("popstate", () => {
-  const q = new URLSearchParams(location.search);
-  if (q.get("repository") && q.get("repository") !== repository) setRepository(q.get("repository") ?? "");
-  selectedId = Number(q.get("run")) || null;
-  detail = null;
-  logs.clear();
-  renderList();
-  renderDetail();
-  void refresh();
+  const wanted = new URLSearchParams(location.search).get("repository");
+  if (wanted && wanted !== repository) setRepository(wanted);
+  choose(choice());
 });
-void loadRepositories().catch((err) => notify(err.message, true));
+// The repository list kept from the last visit picks at once; the fresh one picks again only if it disagrees.
+void loadRepositoryChoice(repositorySelect, REMEMBERED, (picked) => {
+  const first = !repository;
+  setRepository(picked);
+  selectedId = first ? choice() : null;
+  detail = null;
+  showNewest();
+  if (selectedId && !detail) choose(selectedId);
+  else {
+    syncUrl();
+    render();
+    void refresh();
+  }
+}).catch((err) => notify(err.message, true));
+render();

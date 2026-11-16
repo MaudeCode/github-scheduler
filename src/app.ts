@@ -17,6 +17,7 @@ const STATIC: Record<string, string> = {
   "/common.js": "text/javascript",
   "/history.js": "text/javascript",
   "/runs.js": "text/javascript",
+  "/reveal.js": "text/javascript",
   "/releases.js": "text/javascript",
   "/tokens.js": "text/javascript",
   "/style.css": "text/css",
@@ -50,7 +51,8 @@ const APP_HEAD = `<meta name="viewport" content="width=device-width, initial-sca
     <meta name="apple-mobile-web-app-title" content="Scheduler" />
     <meta name="theme-color" content="#f4f4f2" media="(prefers-color-scheme: light)" />
     <meta name="theme-color" content="#0f1214" media="(prefers-color-scheme: dark)" />
-    <link rel="manifest" href="/manifest.webmanifest" />`;
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <script src="/reveal.js"></script>`;
 
 function sessionView(identity: Identity) {
   return identity.method === "oidc" ? { method: "oidc", label: `Signed in as ${identity.name}` } : { method: "token", label: "Signed in with the operator token" };
@@ -188,19 +190,21 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     const state = await fromGitHub("the repository's releases", () => github.releaseState(repository));
     const latest = latestRelease(state.tags);
     const [unreleased, runs] = await Promise.all([
-      latest ? fromGitHub("unreleased commits", () => github.aheadBy(repository, latest, state.head.sha)) : null,
+      latest ? fromGitHub("unreleased commits", () => github.unreleased(repository, latest, state.head.sha)) : null,
       latest ? fromGitHub("the release's runs", () => github.listRuns(repository, { branch: latest, event: "push", limit: 10 })) : [],
     ]);
-    return {
+    return remember("release", repository, {
       repository,
+      htmlUrl: state.htmlUrl,
       defaultBranch: state.defaultBranch,
       head: state.head,
       latest: latest && { tag: latest, url: `${state.htmlUrl}/releases/tag/${encodeURIComponent(latest)}` },
-      unreleased,
+      unreleased: unreleased && unreleased.count,
+      commits: unreleased?.commits ?? [],
       compareUrl: latest && `${state.htmlUrl}/compare/${encodeURIComponent(latest)}...${state.head.sha}`,
       next: nextReleases(latest),
       runs: runs.map(runView),
-    };
+    });
   }
 
   /**
@@ -287,6 +291,14 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   }
   let lastTickAt: number | null = null;
   let logDownloads = 0;
+  /**
+   * The last answer given per repository for its runs list and its release state. A page embeds it, so its first
+   * paint shows something while GitHub is asked again; it is never the answer to an API call.
+   */
+  // ponytail: in memory, one entry per repository and kind; lost on restart, when the browser's own copy still paints.
+  const lastKnown = new Map<string, unknown>();
+  const known = (kind: "runs" | "release", repository: string) => lastKnown.get(`${kind}:${repository.toLowerCase()}`);
+  const remember = <T>(kind: "runs" | "release", repository: string, answer: T): T => (lastKnown.set(`${kind}:${repository.toLowerCase()}`, answer), answer);
 
   scheduler.recover();
 
@@ -356,8 +368,12 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       },
     },
     // Runs come from GitHub, so the page asks for them after its first paint.
-    "/runs": { file: "runs.html", label: "Runs", data: () => ({}) },
-    "/releases": { file: "releases.html", label: "Releases", data: () => ({}) },
+    "/runs": { file: "runs.html", label: "Runs", data: (url) => ({ known: known("runs", url.searchParams.get("repository") ?? "") ?? null }) },
+    "/releases": { file: "releases.html", label: "Releases", data() {
+        const repositories = store.listReleaseRepositories();
+        return { repositories, known: Object.fromEntries(repositories.flatMap((r) => (known("release", r) ? [[r, known("release", r)]] : []))) };
+      },
+    },
     "/tokens": { file: "tokens.html", label: "Tokens", data: () => ({ tokens: store.listTokens().map(tokenView) }) },
   };
 
@@ -486,7 +502,9 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       const filter = Object.fromEntries(["workflow", "branch", "event"].map((k) => [k, url.searchParams.get(k)?.trim() || undefined]));
       const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || RUNS_LIMIT, 1), 100);
       const runs = await fromGitHub("workflow runs", () => github.listRuns(repository, { ...filter, limit }));
-      return json({ repository, runs: runs.map(runView) });
+      const answer = { repository, runs: runs.map(runView) };
+      // Only the plain list is what the page opens on.
+      return json(url.searchParams.size === 1 ? remember("runs", repository, answer) : answer);
     }
 
     if (resource === "runs" && parts.length === 2 && method === "GET") {
@@ -515,6 +533,24 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       const { text, truncated } = read;
       const head = truncated ? `[The last ${LOG_LIMIT_BYTES / 1024} KB of the log]\n` : "";
       return new Response(head + text, { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
+    }
+
+    // The Releases page's list. It is the operator's shortlist, not a limit: what a token may release is its permission and repositories.
+    if (resource === "release-repositories" && parts.length === 1) {
+      if (method === "GET") return json({ repositories: store.listReleaseRepositories() });
+      const name = method === "POST" ? ((await readJson(req)) as { repository?: unknown })?.repository : url.searchParams.get("repository");
+      const repository = typeof name === "string" ? name.trim() : "";
+      if (method === "POST") {
+        const installed = repository ? await installedRepository(repository) : null;
+        if (!installed) return json({ error: "Invalid repository", fields: { repository: "Choose a repository the GitHub App is installed on" } }, 400);
+        store.addReleaseRepository(installed, now());
+        return json({ repositories: store.listReleaseRepositories() }, 201);
+      }
+      if (method === "DELETE") {
+        // By stored name, so a repository the App was removed from can still be taken off the list.
+        if (!store.removeReleaseRepository(repository)) throw new HttpError(404, { error: "That repository is not on the list" });
+        return json({ repositories: store.listReleaseRepositories() });
+      }
     }
 
     if (resource === "releases" && parts.length === 1 && (method === "GET" || method === "POST")) {

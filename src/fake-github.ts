@@ -65,6 +65,8 @@ export class FakeGitHub {
   private nextWorkflowId = 7_000_001;
   /** Whether the installation was granted Contents: read; without it GitHub refuses contents tokens. */
   contentsGranted = true;
+  /** How long every answer takes, to behave like the real API over a network. */
+  latencyMs = 0;
   /** While true, log downloads hang until the client gives up. */
   holdLogs = false;
   /** Whether it was granted Contents: write as well, which creating tags needs. */
@@ -288,6 +290,7 @@ export class FakeGitHub {
   }
 
   private async handle(req: Request): Promise<Response> {
+    if (this.latencyMs) await Bun.sleep(this.latencyMs);
     const url = new URL(req.url);
     const path = url.pathname;
     this.requests.push(`${req.method} ${path}`);
@@ -380,11 +383,13 @@ export class FakeGitHub {
         return Response.json({ sha: c.sha, html_url: `${this.url}/${repository}/commit/${c.sha}`, commit: { message: c.message, committer: { date: new Date(c.date).toISOString() } } });
       }
       if ((m = rest.match(/^compare\/(.+)\.\.\.(.+)$/)) && req.method === "GET") {
-        const commits = this.history.get(repository)!.map((c) => c.sha);
+        const all = this.history.get(repository)!;
+        const commits = all.map((c) => c.sha);
         const resolve = (x: string) => commits.indexOf(this.taggedCommit(repository, decodeURIComponent(x)) ?? decodeURIComponent(x));
         const [base, tip] = [resolve(m[1]!), resolve(m[2]!)];
         if (base < 0 || tip < 0) return notFound();
-        return Response.json({ ahead_by: Math.max(tip - base, 0), behind_by: Math.max(base - tip, 0) });
+        const ahead = all.slice(base + 1, tip + 1).map((c) => ({ sha: c.sha, html_url: `${this.url}/${repository}/commit/${c.sha}`, commit: { message: c.message, author: { name: "Ada", date: new Date(c.date).toISOString() } } }));
+        return Response.json({ ahead_by: Math.max(tip - base, 0), behind_by: Math.max(base - tip, 0), commits: ahead });
       }
       if ((m = rest.match(/^git\/matching-refs\/tags\/(.*)$/)) && req.method === "GET") {
         return Response.json([...tags.keys()].filter((t) => t.startsWith(decodeURIComponent(m![1]!))).map(tagRef));

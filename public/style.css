@@ -132,6 +132,8 @@ main { min-width: 0; display: flex; flex-direction: column; }
 /* 4. Split: a pick list beside a detail pane -------------------------------------------------- */
 .split { flex: 1; display: grid; grid-template-columns: var(--list) minmax(0, 1fr); grid-template-rows: auto 1fr; }
 .split > #status { grid-column: 1 / -1; margin: var(--space-3) var(--space-4) 0; }
+/* The panes take the stretching row whether or not the status line above them is showing. */
+.split > .list-pane, .split > .detail-pane { grid-row: 2; }
 .list-pane { border-right: 1px solid var(--line); display: flex; flex-direction: column; min-width: 0; }
 .list-pane .page-head { padding: var(--space-5) var(--space-4) var(--space-3); margin: 0; }
 .list-pane .page-head h2 { font-size: var(--text-xl); }
@@ -209,16 +211,42 @@ main { min-width: 0; display: flex; flex-direction: column; }
 
 .more { display: flex; justify-content: center; padding: var(--space-5) 0; }
 
-/* Releases: facts, the cut form, then the runs the latest tag started. */
-.release-page { max-width: 900px; }
-.release-page .facts { margin-top: 0; }
-.cut-actions { display: flex; margin-top: var(--space-4); }
-#cut fieldset { margin-top: 0; }
-#versions code { color: var(--fg-muted); }
+/* Releases: the hero's tag is a link in the text colour; versions are one row each with the tag they'd cut. */
+.hero .big a { color: inherit; text-decoration: none; }
+.hero .big a:hover { text-decoration: underline; }
+.versions { margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: var(--space-2); }
+.versions label.check { margin: 0; padding: var(--space-2) var(--space-3); border: 1px solid var(--line); border-radius: var(--radius); cursor: pointer; }
+.versions label.check:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
+.versions label.check span { font-weight: 500; }
+.versions code { margin-left: auto; color: var(--fg-muted); }
+.versions input.mono { min-width: 0; flex: 1; min-height: 28px; padding: 0 var(--space-2); font-size: var(--text-sm); }
+.cut-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) var(--space-3); margin-top: var(--space-3); }
 .pick-list.flush { padding: 0; }
-.pick-list.flush a { padding-left: 0; padding-right: 0; }
-.timeline .who a.name { color: inherit; text-decoration: none; }
-.timeline .who a.name:hover { text-decoration: underline; }
+.pick-list.flush a, .pick-list.flush .skeleton { padding-left: 0; padding-right: 0; }
+dialog .repository-list { max-height: none; border: 0; padding: 0; }
+
+/* Skeletons: bars where content is still loading, in the shape of what will arrive, so nothing moves when it does. */
+.bone { display: inline-block; height: 0.7em; min-width: 3ch; border-radius: var(--radius-sm); background: color-mix(in srgb, var(--fg) 12%, transparent); vertical-align: middle; animation: bone 900ms ease-in-out infinite alternate; }
+.bone.w1 { width: 6ch; }
+.bone.w2 { width: 14ch; }
+.bone.w3 { width: 24ch; }
+.big .bone { height: 0.8em; width: 5ch; }
+@keyframes bone { from { opacity: 0.45; } to { opacity: 1; } }
+.pick-list .skeleton { display: grid; grid-template-columns: 10px 1fr auto; column-gap: var(--space-3); row-gap: var(--space-2); align-items: center; padding: var(--space-3) var(--space-2); min-height: 58px; }
+.pick-list .skeleton .dot { min-width: 0; height: 8px; }
+.pick-list .skeleton .name, .pick-list .skeleton .sub { max-width: 100%; }
+.pick-list .skeleton .sub { width: 20ch; }
+.rows .skeleton .dot, .rows .skeleton .sub, .timeline .skeleton .dot, .timeline .skeleton .sub { display: none; }
+.rows .skeleton, .timeline .skeleton { min-height: 38px; }
+.timeline.compact li.skeleton { display: flex; justify-content: space-between; align-items: center; }
+.timeline li.skeleton::before { display: none; }
+
+/* Transitions: pages cross-fade with the sidebar held still; choosing from a list fades the panes. */
+@media (prefers-reduced-motion: no-preference) {
+  @view-transition { navigation: auto; }
+  .side { view-transition-name: side; }
+  ::view-transition-old(root), ::view-transition-new(root) { animation-duration: 140ms; }
+}
 
 /* 6. Buttons ---------------------------------------------------------------------------------- */
 button, .button {
@@ -314,14 +342,14 @@ fieldset .field-hint { margin-bottom: var(--space-2); }
 label.check { display: flex; align-items: center; gap: var(--space-2); margin: var(--space-2) 0 0; font-weight: 400; overflow-wrap: anywhere; }
 .check-row { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-5); }
 .check-row label.check { margin-top: 0; }
-#repository-list { margin-top: var(--space-3); padding: var(--space-3); border: 1px solid var(--line); border-radius: var(--radius); max-height: 260px; overflow-y: auto; }
-#repository-list summary { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-1) 0; cursor: pointer; font-weight: 500; }
-#repository-list summary::-webkit-details-marker { display: none; }
-#repository-list summary::before { content: ""; width: 5px; height: 5px; border-right: 1.5px solid var(--fg-muted); border-bottom: 1.5px solid var(--fg-muted); transform: rotate(-45deg); transition: transform 120ms; }
-#repository-list details[open] > summary::before { transform: rotate(45deg); }
-#repository-list details > label { margin-left: var(--space-6); }
-#repository-list details + details { margin-top: var(--space-1); }
-#repository-list input[type="search"] { margin-bottom: var(--space-2); }
+.repository-list { margin-top: var(--space-3); padding: var(--space-3); border: 1px solid var(--line); border-radius: var(--radius); max-height: 260px; overflow-y: auto; }
+.repository-list summary { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-1) 0; cursor: pointer; font-weight: 500; }
+.repository-list summary::-webkit-details-marker { display: none; }
+.repository-list summary::before { content: ""; width: 5px; height: 5px; border-right: 1.5px solid var(--fg-muted); border-bottom: 1.5px solid var(--fg-muted); transform: rotate(-45deg); transition: transform 120ms; }
+.repository-list details[open] > summary::before { transform: rotate(45deg); }
+.repository-list details > label { margin-left: var(--space-6); }
+.repository-list details + details { margin-top: var(--space-1); }
+.repository-list input[type="search"] { margin-bottom: var(--space-2); }
 .tally { color: var(--fg-muted); font-weight: 400; font-size: var(--text-sm); }
 .copy-field { display: flex; gap: var(--space-2); }
 .copy-field input { min-width: 0; flex: 1; }
@@ -428,6 +456,8 @@ body.login-page { display: block; }
   .pick-list .next strong { display: inline; }
   .pick-list .next strong::after { content: " · "; font-weight: 400; color: var(--fg-muted); }
   .pick-list .next.off strong::after { content: ""; }
+  .pick-list .skeleton { grid-template-columns: 10px 1fr; }
+  .pick-list .skeleton .next { grid-column: 2; }
   .page-head { gap: var(--space-2); }
   .matrix { width: 100%; table-layout: fixed; }
   .matrix th { white-space: normal; padding-left: var(--space-1); padding-right: var(--space-1); }

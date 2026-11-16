@@ -321,41 +321,90 @@ export function runLink(run, repository) {
   return a;
 }
 
-/** Remember the repository last chosen on a page, where the browser allows it. @param {string} key @param {string} repository */
-export function rememberRepository(key, repository) {
+/** What a page kept from its last visit, so the next one paints at once. Null when there is none, or the browser keeps nothing. @param {string} key @returns {any} */
+export function recall(key) {
   try {
-    localStorage.setItem(key, repository);
+    return JSON.parse(localStorage.getItem(key) ?? "null");
+  } catch {
+    return null;
+  }
+}
+
+/** @param {string} key @param {unknown} value */
+export function keep(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
   } catch {}
 }
 
+const shown = new WeakMap();
 /**
- * Fill a repository `select` from /api/meta, organizations as groups, and pick the one the URL's `?repository=` names,
- * else the one last chosen on this page, else the first. Resolves to the pick, or "" when there is none.
- * @param {HTMLSelectElement} select @param {string} key where the page remembers its choice
+ * Fill `node` from `data`, unless it already shows exactly that. A poll with nothing new then leaves focus,
+ * hover, scroll and any open form alone.
+ * @param {Element} node @param {unknown} data @param {() => (Node | string)[]} build
  */
-export async function loadRepositoryChoice(select, key) {
+export function show(node, data, build) {
+  const signature = JSON.stringify(data);
+  if (shown.get(node) === signature) return;
+  shown.set(node, signature);
+  node.replaceChildren(...build());
+}
+
+/** Change the page inside a view transition where the browser has them and motion is welcome. @param {() => void} update */
+export function transition(update) {
+  if (!document.startViewTransition || matchMedia("(prefers-reduced-motion: reduce)").matches) return update();
+  // A resize or a second transition aborts the animation, not the update; that is not an error.
+  const { ready, finished } = document.startViewTransition(update);
+  ready.catch(() => {});
+  finished.catch(() => {});
+}
+
+/** A placeholder bar where text will be. @param {string} [size] w1 (short) to w3 (long) */
+export const bone = (size = "w2") => Object.assign(el("span", undefined, `bone ${size}`), { ariaHidden: "true" });
+
+/** Placeholder items for a `.pick-list` or `.rows` list still loading, shaped like the real ones. @param {number} n */
+export function skeletonItems(n) {
+  return Array.from({ length: n }, (_, i) => {
+    const li = el("li", undefined, "skeleton");
+    li.ariaHidden = "true";
+    li.append(el("span", undefined, "dot bone"), bone(i % 2 ? "w2 name" : "w3 name"), bone("w1 sub"), bone("w1 next"));
+    return li;
+  });
+}
+
+const REPOSITORIES = "repositories";
+/**
+ * Fill a repository `select`, organizations as groups, and call `pick` with the one the URL's `?repository=` names,
+ * else the one last chosen on this page, else the first. The list kept from the last visit is used at once, so
+ * `pick` runs before this returns; the list is then read again, and `pick` runs again only if the choice changed.
+ * @param {HTMLSelectElement} select @param {string} key where the page keeps its choice @param {(repository: string) => void} pick
+ */
+export async function loadRepositoryChoice(select, key, pick) {
+  /** @type {string | null} */
+  let picked = null;
+  const fill = (/** @type {string[]} */ listed) => {
+    if (!listed.length) select.replaceChildren(new Option("No repositories", ""));
+    else {
+      select.replaceChildren(
+        ...groupRepositories(listed).map(({ owner, repositories }) => {
+          const group = document.createElement("optgroup");
+          group.label = owner;
+          group.append(...repositories.map((r) => new Option(repositoryName(r), r)));
+          return group;
+        }),
+      );
+    }
+    const wanted = [picked ?? "", new URLSearchParams(location.search).get("repository") ?? "", recall(key) ?? ""].find((w) => w && listed.some((r) => sameName(r, w)));
+    const choice = listed.find((r) => sameName(r, wanted ?? "")) ?? listed[0] ?? "";
+    select.value = choice;
+    if (choice !== picked) pick((picked = choice));
+  };
+  const kept = recall(REPOSITORIES);
+  if (Array.isArray(kept) && kept.length) fill(kept);
   const meta = await api("GET", "/api/meta");
   if (meta.repositoriesError) throw new Error(meta.repositoriesError);
-  /** @type {string[]} */
-  const listed = meta.repositories;
-  if (!listed.length) {
-    select.replaceChildren(new Option("No repositories", ""));
-    return "";
-  }
-  select.replaceChildren(
-    ...groupRepositories(listed).map(({ owner, repositories }) => {
-      const group = document.createElement("optgroup");
-      group.label = owner;
-      group.append(...repositories.map((r) => new Option(repositoryName(r), r)));
-      return group;
-    }),
-  );
-  let remembered = "";
-  try {
-    remembered = localStorage.getItem(key) ?? "";
-  } catch {}
-  const wanted = [new URLSearchParams(location.search).get("repository") ?? "", remembered].find((w) => w && listed.some((r) => sameName(r, w)));
-  return listed.find((r) => sameName(r, wanted ?? "")) ?? listed[0] ?? "";
+  keep(REPOSITORIES, meta.repositories);
+  fill(meta.repositories);
 }
 
 /** A dot in a badge's tone, with its label for screen readers. @param {{label: string, tone: string}} b */
@@ -422,13 +471,13 @@ export function textButton(label, icon, action, className = "") {
   return b;
 }
 
-/** A titled section of a detail pane, with an optional link or action beside the title. @param {string} title @param {HTMLElement} [aside] */
-export function block(title, aside) {
+/** A titled section of a detail pane, with an optional link or action beside the title, then its content. @param {string} title @param {HTMLElement} [aside] @param {...(Node | string)} content */
+export function block(title, aside, ...content) {
   const wrap = el("section", undefined, "block");
   const head = el("div", undefined, "block-head");
   head.append(el("h3", title));
   if (aside) head.append(aside);
-  wrap.append(head);
+  wrap.append(head, ...content);
   return wrap;
 }
 
@@ -512,4 +561,88 @@ export function start(load) {
   });
   tick();
   return first;
+}
+
+export function checkbox() {
+  const box = el("input");
+  box.type = "checkbox";
+  box.setAttribute("data-1p-ignore", "");
+  return box;
+}
+
+/** One organization: a checkbox and a count for all of it, then a checkbox per repository. @param {ReturnType<typeof groupRepositories>[number]} group @param {string[]} chosen @param {string[] | null} installed */
+function repositoryGroup({ owner, repositories }, chosen, installed) {
+  const boxes = repositories.map((r) => {
+    const box = checkbox();
+    box.name = "repositories";
+    box.value = r;
+    box.checked = chosen.some((c) => sameName(c, r));
+    const label = el("label", undefined, "check");
+    label.append(box, installed && !installed.some((i) => sameName(i, r)) ? `${repositoryName(r)} (not installed)` : repositoryName(r));
+    return { box, label };
+  });
+  const all = checkbox();
+  all.setAttribute("aria-label", `All repositories in ${owner}`);
+  const tally = el("span", undefined, "tally");
+  const sync = () => {
+    const checked = boxes.filter(({ box }) => box.checked).length;
+    all.checked = checked === boxes.length;
+    all.indeterminate = checked > 0 && checked < boxes.length;
+    tally.textContent = `${checked} of ${boxes.length}`;
+  };
+  sync();
+  const summary = el("summary");
+  summary.append(all, owner, tally);
+  const details = el("details");
+  details.append(summary, ...boxes.map(({ label }) => label));
+  details.addEventListener("change", (e) => {
+    if (e.target === all) for (const { box } of boxes) box.checked = all.checked;
+    sync();
+  });
+  return details;
+}
+
+/** Show the repositories whose short name matches and open the groups holding one. An empty query shows them all, with only the groups holding a selection open. @param {HTMLElement} list @param {string} query */
+function filterRepositories(list, query) {
+  const q = query.trim().toLowerCase();
+  let found = false;
+  for (const group of list.querySelectorAll("details")) {
+    const boxes = /** @type {HTMLInputElement[]} */ ([...group.querySelectorAll("input[name=repositories]")]);
+    let matches = false;
+    for (const box of boxes) {
+      const match = repositoryName(box.value).toLowerCase().includes(q);
+      /** @type {HTMLElement} */ (box.parentElement).hidden = !match;
+      matches ||= match;
+    }
+    group.hidden = !matches;
+    group.open = q ? matches : boxes.some((b) => b.checked) || list.querySelectorAll("details").length === 1;
+    found ||= matches;
+  }
+  /** @type {HTMLElement} */ (list.querySelector(".none")).hidden = found;
+}
+
+/**
+ * A `.repository-list`: a filter box, then `options` as `repositories` checkboxes under their organizations, `chosen` ones checked.
+ * @param {HTMLElement} list @param {string[]} options @param {string[]} chosen @param {string[] | null} [installed] marks options outside it as not installed
+ */
+export function repositoryPicker(list, options, chosen, installed = null) {
+  if (!options.length) return list.replaceChildren(el("p", "No repositories to choose from", "field-hint"));
+  const filter = el("input");
+  filter.type = "search";
+  filter.placeholder = "Filter repositories";
+  filter.autocomplete = "off";
+  filter.setAttribute("aria-label", "Filter repositories");
+  filter.setAttribute("data-1p-ignore", "");
+  filter.addEventListener("input", () => filterRepositories(list, filter.value));
+  filter.addEventListener("keydown", (e) => {
+    // Enter would submit the form around it. Escape clears the filter without closing the dialog.
+    if (e.key === "Enter") e.preventDefault();
+    if (e.key === "Escape" && filter.value) {
+      e.preventDefault();
+      filter.value = "";
+      filterRepositories(list, "");
+    }
+  });
+  list.replaceChildren(filter, ...groupRepositories(options).map((g) => repositoryGroup(g, chosen, installed)), el("p", "No matches", "field-hint none"));
+  filterRepositories(list, "");
 }

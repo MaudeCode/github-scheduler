@@ -1,5 +1,5 @@
 // @ts-check
-import { $, api, badge, block, button, CRON_SHAPES, describeCron, dispatchItem, el, factList, formDialog, groupRepositories, notify, refresh, relativeEl, repositoryName, repositoryOwner, sameName, showCount, start, textButton, when } from "./common.js";
+import { $, api, badge, block, button, CRON_SHAPES, describeCron, dispatchItem, el, factList, formDialog, groupRepositories, notify, refresh, relativeEl, repositoryName, repositoryOwner, sameName, showCount, skeletonItems, start, textButton, transition, when } from "./common.js";
 
 const FIELDS = ["name", "repository", "workflow", "ref", "cron", "timezone", "inputs"];
 
@@ -361,8 +361,10 @@ function select(id, push = false) {
   if (id === null) url.searchParams.delete("schedule");
   else url.searchParams.set("schedule", String(id));
   if (url.href !== location.href) history[push ? "pushState" : "replaceState"](null, "", url);
-  renderList();
-  void renderDetail();
+  transition(() => {
+    renderList();
+    void renderDetail();
+  });
 }
 
 /** @param {any} s */
@@ -482,12 +484,14 @@ async function renderDetail() {
 
   const upcoming = block("Upcoming");
   const upcomingList = el("ol", undefined, "rows");
+  upcomingList.append(...skeletonItems(3));
   upcoming.append(upcomingList);
 
   const all = el("a", "All history");
   all.href = `/history?schedule=${s.id}`;
   const recent = block("Recent dispatches", all);
   const timeline = el("ol", undefined, "timeline compact");
+  timeline.append(...skeletonItems(3));
   recent.append(timeline);
 
   pane.replaceChildren(back, head, hero, facts, ...(s.enabled ? [upcoming] : []), recent);

@@ -184,6 +184,8 @@ const MIGRATIONS: (string | ((db: Database) => void))[] = [
   renameRepeatedTokenNames,
   // One name per creating token, so a retried create can find its schedule. The operator's names may repeat.
   `CREATE UNIQUE INDEX schedules_token_name ON schedules (created_by_token_id, name) WHERE created_by_token_id IS NOT NULL;`,
+  // The repositories the operator put on the Releases page. Names differing only in case are one repository.
+  `CREATE TABLE release_repositories (repository TEXT PRIMARY KEY COLLATE NOCASE, added_at INTEGER NOT NULL);`,
 ];
 
 const SCHEDULE_SELECT = `SELECT s.id, s.name, s.repository, s.workflow, s.ref, s.inputs, s.cron, s.timezone, s.enabled,
@@ -302,6 +304,20 @@ export class Store {
 
   setTokenHash(id: number, hash: string): void {
     this.db.query("UPDATE api_tokens SET token_hash = ? WHERE id = ? AND revoked_at IS NULL").run(hash, id);
+  }
+
+  /** The repositories on the Releases page, by name. */
+  listReleaseRepositories(): string[] {
+    return (this.db.query("SELECT repository FROM release_repositories ORDER BY repository COLLATE NOCASE").all() as { repository: string }[]).map((r) => r.repository);
+  }
+
+  /** Adding one already there keeps it, with the spelling given now. */
+  addReleaseRepository(repository: string, now: number): void {
+    this.db.query("INSERT INTO release_repositories (repository, added_at) VALUES (?, ?) ON CONFLICT (repository) DO UPDATE SET repository = excluded.repository").run(repository, now);
+  }
+
+  removeReleaseRepository(repository: string): boolean {
+    return this.db.query("DELETE FROM release_repositories WHERE repository = ?").run(repository).changes === 1;
   }
 
   revokeToken(id: number, now: number): boolean {

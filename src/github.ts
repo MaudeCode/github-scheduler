@@ -52,6 +52,9 @@ export type ReleaseState = {
   /** Every tag name starting with "v". */
   tags: string[];
 };
+export type UnreleasedCommit = { sha: string; message: string; author: string | null; committedAt: string | null; url: string | null };
+/** How many unreleased commits are listed; the count covers them all. */
+const UNRELEASED_SHOWN = 20;
 export type RunFilter = { workflow?: string; branch?: string; event?: string; limit: number };
 /** The most of a job log that is returned: its end, where a failure is. */
 export const LOG_LIMIT_BYTES = 512 * 1024;
@@ -478,10 +481,17 @@ export class GitHubClient {
     };
   }
 
-  /** How many commits `head` is ahead of `base`. */
-  async aheadBy(repository: string, base: string, head: string): Promise<number> {
+  /** How many commits `head` is ahead of `base`, and the newest of them, newest first. */
+  async unreleased(repository: string, base: string, head: string): Promise<{ count: number; commits: UnreleasedCommit[] }> {
     const path = `/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}`;
-    return (await this.get<{ ahead_by: number }>(repository, path, "Comparing commits failed", CONTENTS)).ahead_by;
+    type Raw = { sha: string; html_url?: string; commit: { message: string; author?: { name?: string; date?: string } } };
+    const body = await this.get<{ ahead_by: number; commits?: Raw[] }>(repository, path, "Comparing commits failed", CONTENTS);
+    // ponytail: GitHub lists a comparison oldest first, 250 a page; past that the newest are on a later page and only the count is exact.
+    const commits = (body.ahead_by <= 250 ? (body.commits ?? []) : []).slice(-UNRELEASED_SHOWN).reverse();
+    return {
+      count: body.ahead_by,
+      commits: commits.map((c) => ({ sha: c.sha, message: c.commit.message.split("\n")[0]!, author: c.commit.author?.name ?? null, committedAt: c.commit.author?.date ?? null, url: c.html_url ?? null })),
+    };
   }
 
   /** The commit a tag points at, through an annotated tag object; null when there is no such tag. */

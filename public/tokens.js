@@ -1,5 +1,5 @@
 // @ts-check
-import { $, api, button, cell, el, formDialog, groupRepositories, moment, notify, refresh, repositoryName, rowActions, sameName, showCount, start, when } from "./common.js";
+import { $, api, button, cell, checkbox, el, formDialog, moment, notify, refresh, repositoryPicker, rowActions, sameName, showCount, start, when } from "./common.js";
 
 /** The permissions a token holds per schedule: none, own or all. `create` is a checkbox of its own. */
 const SCOPED = { read: "Read", edit: "Edit", pause: "Pause and resume", trigger: "Trigger", delete: "Delete", attempts: "Resolve attempts" };
@@ -82,88 +82,10 @@ async function load() {
   renderTokens((await api("GET", "/api/tokens")).tokens);
 }
 
-function checkbox() {
-  const box = el("input");
-  box.type = "checkbox";
-  box.setAttribute("data-1p-ignore", "");
-  return box;
-}
-
-/** One organization: a checkbox and a count for all of it, then a checkbox per repository. @param {ReturnType<typeof groupRepositories>[number]} group @param {string[]} chosen */
-function repositoryGroup({ owner, repositories }, chosen) {
-  const boxes = repositories.map((r) => {
-    const box = checkbox();
-    box.name = "repositories";
-    box.value = r;
-    box.checked = chosen.some((c) => sameName(c, r));
-    const label = el("label", undefined, "check");
-    label.append(box, installed && !installed.some((i) => sameName(i, r)) ? `${repositoryName(r)} (not installed)` : repositoryName(r));
-    return { box, label };
-  });
-  const all = checkbox();
-  all.setAttribute("aria-label", `All repositories in ${owner}`);
-  const tally = el("span", undefined, "tally");
-  const sync = () => {
-    const checked = boxes.filter(({ box }) => box.checked).length;
-    all.checked = checked === boxes.length;
-    all.indeterminate = checked > 0 && checked < boxes.length;
-    tally.textContent = `${checked} of ${boxes.length}`;
-  };
-  sync();
-  const summary = el("summary");
-  summary.append(all, owner, tally);
-  const details = el("details");
-  details.append(summary, ...boxes.map(({ label }) => label));
-  details.addEventListener("change", (e) => {
-    if (e.target === all) for (const { box } of boxes) box.checked = all.checked;
-    sync();
-  });
-  return details;
-}
-
-/** Show the repositories whose short name matches and open the groups holding one. An empty query shows them all, with only the groups holding a selection open. @param {string} query */
-function filterRepositories(query) {
-  const q = query.trim().toLowerCase();
-  let found = false;
-  for (const group of $("repository-list").querySelectorAll("details")) {
-    const boxes = /** @type {HTMLInputElement[]} */ ([...group.querySelectorAll("input[name=repositories]")]);
-    let matches = false;
-    for (const box of boxes) {
-      const match = repositoryName(box.value).toLowerCase().includes(q);
-      /** @type {HTMLElement} */ (box.parentElement).hidden = !match;
-      matches ||= match;
-    }
-    group.hidden = !matches;
-    group.open = q ? matches : boxes.some((b) => b.checked);
-    found ||= matches;
-  }
-  $("repository-none").hidden = found;
-}
-
 /** The checkboxes under their organizations: every installed repository, plus any chosen one the App is no longer installed on. @param {string[]} chosen */
 function renderRepositories(chosen) {
   const options = [...(installed ?? []), ...chosen.filter((r) => !installed?.some((i) => sameName(i, r)))];
-  if (!options.length) return $("repository-list").replaceChildren(el("p", "No repositories to choose from", "field-hint"));
-  const filter = el("input");
-  filter.type = "search";
-  filter.placeholder = "Filter repositories";
-  filter.autocomplete = "off";
-  filter.setAttribute("aria-label", "Filter repositories");
-  filter.setAttribute("data-1p-ignore", "");
-  filter.addEventListener("input", () => filterRepositories(filter.value));
-  filter.addEventListener("keydown", (e) => {
-    // Enter would submit the token form. Escape clears the filter without closing the dialog around it.
-    if (e.key === "Enter") e.preventDefault();
-    if (e.key === "Escape" && filter.value) {
-      e.preventDefault();
-      filter.value = "";
-      filterRepositories("");
-    }
-  });
-  const none = el("p", "No matches", "field-hint");
-  none.id = "repository-none";
-  $("repository-list").replaceChildren(filter, ...groupRepositories(options).map((g) => repositoryGroup(g, chosen)), none);
-  filterRepositories("");
+  repositoryPicker($("repository-list"), options, chosen, installed);
 }
 
 /** Show the list only for Selected, and say how many each choice covers. @param {HTMLFormElement} form */
