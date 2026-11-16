@@ -36,6 +36,7 @@ try {
       await page.locator("#token").fill(OPERATOR_TOKEN);
       await Promise.all([page.waitForURL(origin + "/"), page.getByRole("button", { name: "Sign in", exact: true }).click()]);
       // Every page in the navigation is checked, so a new page is covered the day it is added.
+      await page.locator(".side nav a").first().waitFor();
       const paths = await page.locator(".side nav a").evaluateAll(links => links.map(a => a.getAttribute("href")));
       assert(paths.length >= 5, "The navigation lists the pages");
       for (const [width, height] of sizes) {

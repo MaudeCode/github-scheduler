@@ -16,6 +16,7 @@ export async function api(method, path, body) {
       method,
       headers: { "Content-Type": "application/json", Accept: "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal: departure.signal,
     });
   } catch {
     // Leaving the page cuts its requests off; that is not an outage, and there is no one left to tell.
@@ -106,10 +107,20 @@ function listen() {
  */
 let events = null;
 
-/** Set once the page is being left, when requests in flight are cut off by the browser, not by a fault. */
+/**
+ * Leaving the page ends its requests in flight here, before the browser cuts them off and reports each as a
+ * failure. `leaving` tells such an ending from a fault.
+ */
 let leaving = false;
-addEventListener("pagehide", () => (leaving = true));
-addEventListener("pageshow", () => (leaving = false));
+let departure = new AbortController();
+addEventListener("pagehide", () => {
+  leaving = true;
+  departure.abort();
+});
+addEventListener("pageshow", () => {
+  leaving = false;
+  departure = new AbortController();
+});
 
 /** @type {() => Promise<void>} */
 let loadPage;
