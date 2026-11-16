@@ -488,21 +488,21 @@ body.login-page { display: block; }
   .combobox li { min-height: var(--control); }
 }
 @media (max-width: 680px) {
-  /* Phones, foldable split view and the outer display in landscape: five labelled pages don't fit, so only the current page keeps its label. */
-  .side nav a:not([aria-current="page"]) span { display: none; }
-  .side nav a:not([aria-current="page"]) { width: var(--control); padding: 0; justify-content: center; }
-  /* With the labels gone the count is a mark on the icon's corner, so it takes no room in the bar. */
-  .side nav a { position: relative; }
-  .side nav a .nav-count { position: absolute; top: 1px; left: 22px; min-width: 16px; padding: 0 4px; line-height: 16px; background: var(--error); color: var(--bg); }
+  /* Phones, foldable split view and the inner display in portrait: the pages are a tab bar along the bottom, where a
+     thumb reaches. It is sticky in the page's column, so it stays on screen and covers nothing. */
+  .side { order: 2; position: sticky; top: auto; bottom: 0; gap: 0; padding: 0 var(--space-1); border-bottom: 0; border-top: 1px solid var(--line); }
+  .side nav { gap: 0; }
+  .side nav a { position: relative; flex: 1 1 0; min-width: 0; min-height: 54px; flex-direction: column; justify-content: center; gap: 3px; padding: 0 2px; border-radius: 0; }
+  .side nav a span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.6875rem; font-weight: 500; line-height: 1; }
+  .side nav a[aria-current="page"] { color: var(--accent); background: transparent; box-shadow: none; }
+  .side nav a:hover { background: transparent; }
+  /* The count is a mark on the icon's corner. */
+  .side nav a .nav-count { position: absolute; top: 5px; left: calc(50% + 4px); min-width: 16px; padding: 0 4px; line-height: 16px; background: var(--error); color: var(--bg); }
+  .session .avatar { display: none; }
+  /* The notification clears the bar. */
+  #status { bottom: calc(54px + var(--space-3)); }
 }
 @media (max-width: 520px) {
-  /* Five pages, sign-out and the current label fit 382 px only with tighter spacing; targets stay 44 px. */
-  .side { padding-left: var(--space-2); padding-right: var(--space-2); gap: var(--space-1); }
-  .side nav { gap: 2px; }
-  /* The current page's label takes the room that is left and no more, whatever the system font's width. */
-  .side nav a[aria-current="page"] { gap: var(--space-2); padding: 0 var(--space-2); flex: 0 1 auto; min-width: 0; }
-  .side nav a[aria-current="page"] span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-sm); }
-  .session .avatar { display: none; }
   /* The next run goes under the name instead of beside it. */
   .pick-list a { grid-template-columns: 10px 1fr; }
   .pick-list .next { grid-column: 2; grid-row: 3; text-align: left; margin-top: 2px; }

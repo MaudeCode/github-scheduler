@@ -57,13 +57,19 @@ try {
           }));
           assert(geometry.navFits, `${engine} ${width} ${path}: navigation overflows its bar`);
           assert(geometry.width <= geometry.viewport, `${engine} ${width} ${path}: horizontal overflow`);
-          if (width <= 1100) assert(geometry.bar <= geometry.control + 20, `${engine} ${width} ${path}: enlarged top bar`);
+          if (width <= 1100) assert(geometry.bar <= geometry.control + 20, `${engine} ${width} ${path}: enlarged navigation bar`);
+          // On a phone-width screen the pages are a tab bar at the bottom edge, every label showing; wider, a bar at the top.
+          const bar = await page.locator(".side").boundingBox();
+          if (width <= 680) {
+            assert(Math.abs(bar.y + bar.height - height) <= 1, `${engine} ${width} ${path}: the tab bar sits at the bottom edge (${bar.y + bar.height} of ${height})`);
+            assert.equal(await page.locator(".side nav a span:visible").count(), paths.length, `${engine} ${width} ${path}: every tab is labelled`);
+          } else if (width <= 1100) assert.equal(bar.y, 0, `${engine} ${width} ${path}: the bar sits at the top`);
           if (cdp && width <= 1100) {
             // The browser owns the safe content viewport. Raw insets must not pad it a second time.
             await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 80, right: 84, bottom: 34, left: 0 } });
             const insetBar = await page.locator(".side").boundingBox();
             assert.equal(insetBar?.height, geometry.bar, `${width} ${path}: reported insets enlarged navigation`);
-            assert.equal(insetBar?.y, 0, `${width} ${path}: reported insets moved navigation`);
+            assert.equal(insetBar?.y, bar.y, `${width} ${path}: reported insets moved navigation`);
             await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 0, right: 0, bottom: 0, left: 0 } });
           }
           if (path === "/runs") {
