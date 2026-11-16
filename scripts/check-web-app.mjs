@@ -29,7 +29,10 @@ try {
       const page = await context.newPage();
       const cdp = engine === "chromium" ? await context.newCDPSession(page) : null;
       const errors = [];
-      page.on("pageerror", error => errors.push(`${new URL(page.url()).pathname}: ${error.message}`));
+      // WebKit reports a request that navigation cut off as a page error ("… due to access control checks"). The
+      // app ends its own requests on leaving, but the browser can get there first; that is not a fault in the page.
+      const cutOff = /due to access control checks/;
+      page.on("pageerror", error => cutOff.test(error.message) || errors.push(`${new URL(page.url()).pathname}: ${error.message}`));
       // Hold the real event stream pending: return must refresh even before it reconnects.
       await page.route("**/api/events", () => {});
       await page.goto(origin);
