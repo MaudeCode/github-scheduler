@@ -74,6 +74,7 @@ try {
             await log.waitFor();
             assert(await log.evaluate(el => el.textContent.includes("Error: tests failed") && el.scrollTop > 0), `${engine} ${width}: the log opens at its end`);
             assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${engine} ${width} /runs: run detail overflows`);
+            await page.evaluate(() => scrollTo(0, 0)); // A full-page capture draws the sticky bar where the page was scrolled to.
             await page.screenshot({ path: `${out}/${engine}-${width}-run-detail.png`, fullPage: true });
             continue;
           }
