@@ -211,10 +211,12 @@ button.icon.active { color: var(--accent); background: var(--accent-soft); }
 .log { margin-top: var(--space-3); padding: var(--space-3); max-height: 60vh; overflow: auto; white-space: pre; overflow-wrap: normal; font-size: var(--text-xs); line-height: 1.5; background: var(--bg-sunken); border: 1px solid var(--line); border-radius: var(--radius); }
 
 /* 5. Timeline: dispatches in order, newest first ---------------------------------------------- */
-.day { margin-top: var(--space-5); }
-.day h3 { position: sticky; top: 0; z-index: 1; padding: var(--space-2) 0; background: var(--bg); border-bottom: 1px solid var(--line); }
+.day { margin-top: var(--space-3); }
+.day h3 { position: sticky; top: 0; z-index: 1; padding: 6px 0; background: var(--bg); border-bottom: 1px solid var(--line); }
 .timeline { list-style: none; margin: 0; padding: 0; }
-.timeline li { display: grid; grid-template-columns: 64px 16px minmax(0, 1.4fr) minmax(0, 1.2fr) auto minmax(0, 1fr) auto; column-gap: var(--space-3); align-items: center; padding: var(--space-3) 0; position: relative; }
+/* Every track has a set width or share, none sized by its content, so the columns line up from row to row and day to day. */
+.timeline li { display: grid; grid-template-columns: 64px 16px minmax(0, 1.2fr) minmax(0, 1.6fr) 84px minmax(0, 1fr) 116px; column-gap: var(--space-3); align-items: center; padding: 6px 0; position: relative; }
+.timeline .row-action-group { justify-self: end; }
 .timeline li::before { content: ""; position: absolute; left: 71px; top: 0; bottom: 0; width: 2px; background: var(--line); }
 .timeline li:first-child::before { top: 50%; }
 .timeline li:last-child::before { bottom: 50%; }
@@ -443,7 +445,8 @@ body.login-page { display: block; }
   #tokens td:not(:first-child):not(.row-actions)::before { content: attr(data-label); display: block; color: var(--fg-muted); font-size: var(--text-xs); margin-bottom: var(--space-1); }
   #tokens td.row-actions { grid-column: 2; grid-row: 1; }
   #tokens .wrap { min-width: 0; }
-  .timeline li { grid-template-columns: 16px 1fr auto; row-gap: var(--space-1); }
+  .timeline li { grid-template-columns: 16px 1fr auto; row-gap: var(--space-1); padding: var(--space-2) 0; }
+  .timeline .row-action-group { justify-self: auto; }
   .timeline li::before { left: 7px; }
   .timeline .t { grid-column: 2; grid-row: 1; }
   .timeline .who { grid-column: 2; }

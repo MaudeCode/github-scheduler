@@ -96,7 +96,7 @@ A split page. The list pane holds the repositories the operator added (the prima
 
 ## Timeline
 
-`.timeline` is an `ol` of dispatches, newest first, with a 2 px rail through a dot per item in the tone of its summary. Each item: time and trigger, the schedule name, the dispatch badge with its error or retry under it, the run link, the workflow result badge, and the review actions an unresolved attempt needs. `dispatchItem()` builds it; `{ compact: true }` drops the schedule name and stacks the badges for the detail pane. History groups items under `.day` headings (Today, Yesterday, then the date) that stick while scrolling, links each schedule name to its detail, and offers "Show older" while the page is full.
+`.timeline` is an `ol` of dispatches, newest first, in columns whose tracks are set widths or shares and never sized by their content, so every column lines up from row to row and from day to day. Rows are compact (6 px above and below). It is drawn with a 2 px rail through a dot per item in the tone of its summary. Each item: time and trigger, the schedule name, the dispatch badge with its error or retry under it, the run link, the workflow result badge, and the review actions an unresolved attempt needs. `dispatchItem()` builds it; `{ compact: true }` drops the schedule name and stacks the badges for the detail pane. History groups items under `.day` headings (Today, Yesterday, then the date) that stick while scrolling, links each schedule name to its detail, and offers "Show older" while the page is full.
 
 ## Components
 
