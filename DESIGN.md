@@ -11,7 +11,7 @@ Every piece of shared UI has one implementation. Find it here and call it; if wh
 | Element, icon, icon button | `el`, `svgIcon`, `button` | `ui/elements.js` |
 | Status badge, tone dot | `badge`, `toneDot` | `ui/elements.js` |
 | Link that leaves the site, "Open on GitHub" | `externalLink`, `githubLink` | `ui/elements.js` |
-| Relative time that stays current, moment cell | `relativeEl`, `moment` | `ui/elements.js` |
+| Relative time that stays current | `relativeEl` | `ui/elements.js` |
 | Placeholder bar while loading | `bone` | `ui/elements.js` |
 | Fill a node only when its data changed | `show` | `ui/elements.js` |
 | Change the page inside a transition | `transition` | `ui/elements.js` |
@@ -25,7 +25,6 @@ Every piece of shared UI has one implementation. Find it here and call it; if wh
 | A list's filters: the button, its panel of fields, the chips, the URL | `listFilters` | `ui/filters.js` |
 | A panel opened under its button | `attachPopover`, `markFilter` | `ui/popover.js` |
 | Repositories as filter choices, the installed list, a repository checkbox picker, a repository name linking to its runs | `repositoryChoices`, `installedRepositories`, `repositoryPicker`, `repositoryLink` | `ui/repositories.js` |
-| Table cell with its phone label, row actions | `cell`, `rowActions` | `ui/table.js` |
 | One dispatch on a timeline | `dispatchItem` | `ui/timeline.js` |
 | API call, page start and live reload, follow GitHub every 10 s | `api`, `start`, `refresh`, `following` | `lib/api.js` |
 | What the page showed last visit | `recall`, `keep` | `lib/api.js` |
@@ -72,8 +71,8 @@ Page width `--page` is 1200 px, left aligned.
 
 - **Sidebar** `.side`: 220 px, sticky, full height, `--bg-side`. Brand on top, the five pages as icon-and-label links with the current one raised, and at the bottom the session label, sign out and version. Under 1100 px it becomes a content-sized top bar in a column flex shell, including unfolded landscape. Under 680 px only the current page keeps its label, and under 520 px the bar and the current link tighten their spacing so all five pages and sign-out fit 382 px with 44 px targets. The shared viewport uses `viewport-fit=contain`, so Safari owns the safe content rectangle. The shell does not add system insets again; the bar never stretches to fill spare height. Session metadata stays in the desktop sidebar.
 - **Widths that must work**: 382 px wide and 368 px tall are the floor (a foldable's outer display), 385 px is a foldable split-view column, and 951 × 585 is an unfolded foldable in landscape. Every phone layout is checked at those before it ships.
-- **Plain page** `.page`: heading row `.page-head` (an `h2` with an optional `.count`, and the page's one primary action or filter on the right), then content. History and Tokens.
-- **Split page** `.split`: a 320 px `.list-pane` beside a `.detail-pane`, run by `splitPage`. Schedules, Runs and Releases. On a phone one pane shows at a time; `.has-selection` on the split picks the detail, and a `.back` button returns to the list. Beside the list, the first item shows until one is chosen. The choice lives in the URL.
+- **Plain page** `.page`: heading row `.page-head` (an `h2` with an optional `.count`, and the page's one primary action or filter on the right), then content. History.
+- **Split page** `.split`: a 320 px `.list-pane` beside a `.detail-pane`, run by `splitPage`. Schedules, Runs, Releases and Tokens. On a phone one pane shows at a time; `.has-selection` on the split picks the detail, and a `.back` button returns to the list. Beside the list, the first item shows until one is chosen. The choice lives in the URL.
 - **Filters**: every list has one small filter button (`listFilters`) beside its heading, against the page's primary action when it has one. It opens a panel (`.popover-panel`) of fields, a select per facet and a search box last, and opening it moves nothing. While a filter is on, the button is tinted and a row of `.filter-chips` under the heading names each one; a chip removes its filter. Filters live in the URL, so a link or a reload keeps them. A list is filtered by repository wherever its rows belong to one. The server narrows what it alone can (History by schedule, repository and outcome; Runs by repository); the rest narrows what is already on the page.
 - **Counts in the navigation**: `.nav-count` on a page's link says how many things there wait for a person (History: dispatches needing review). With the labels hidden it is a mark on the icon's corner.
 - **Notification** `#status`, shown by `notify()`: a popover at the bottom centre of the screen, above the page and any open dialog, so nothing under it moves. An accent edge for confirmations, which go after six seconds; an error edge and text for errors, which stay until replaced or clicked.
@@ -94,22 +93,15 @@ A split page. The list pane holds the repository `select` (organizations as `opt
 
 A split page. The list pane holds the repositories the operator added (the primary action "Add" opens the `repositoryPicker` in a dialog) as a `.pick-list`: a dot in the tone of the latest release run, the repository name with its owner under it, and on the right the latest version with "n unreleased" or "Up to date" under it. The detail pane, top to bottom: `detailHead` (name, owner and default branch, "Open on GitHub" and a Remove icon); the `hero` (Latest release, the tag at hero size, and how many commits are waiting); **Cut a release**, placed here so its controls stay where they are from one repository to the next: `.versions`, a row of outlined choices (Patch, Minor, Major, each with the tag it would cut, and Custom with its field inline), then the one primary button naming the tag, and beside it which commit it tags; **Unreleased**, the commits since the latest release as `.rows` (message, short SHA, age) with "Compare on GitHub"; and **Runs for vX.Y.Z**, the runs that tag started, as `runItem`s. The button is disabled until this visit has read the repository from GitHub.
 
+## Tokens page
+
+A split page. The list is a `.pick-list` of tokens: a dot (green once used), the name, "n permissions · n repositories" under it, and when it was last used on the right. The detail pane: `detailHead` (name, when it was created, and Edit, Regenerate and Revoke), the `hero` (Last used), then three blocks of `.rows`: **Access** (each granted permission and its reach), **Repositories** (each a `repositoryLink`, or that it reaches all of them) and **Limits**. The editor is a dialog in two columns so it fits one screen: the permission matrix on the left, the unscoped permissions and the limits (`.limit-field`, a label with a short number box) on the right, and the repository scope under both.
+
 ## Timeline
 
 `.timeline` is an `ol` of dispatches, newest first, in columns whose tracks are set widths or shares and never sized by their content, so every column lines up from row to row and from day to day. Rows are compact (6 px above and below). It is drawn with a 2 px rail through a dot per item in the tone of its summary. Each item: time and trigger, the schedule name, the dispatch badge with its error or retry under it, the run link, the workflow result badge, and the review actions an unresolved attempt needs. `dispatchItem()` builds it; `{ compact: true }` drops the schedule name and stacks the badges for the detail pane. History groups items under `.day` headings (Today, Yesterday, then the date) that stick while scrolling, links each schedule name to its detail, and offers "Show older" while the page is full.
 
 ## Components
-
-### Table
-`.table-wrap > table`, for Tokens. Column headings are `--text-xs` muted, not uppercase. Rows separate with `--line`. First column has no left padding so text aligns with the heading. Cell helpers:
-
-- `.lead` first line of a cell at weight 500; `.sub` a muted second line.
-- `.when` a moment: relative time bold, absolute time under it, full timestamp as the title. Built by `moment()`.
-- `.wrap` for free text that must wrap (names, errors); `.nowrap` for times and identifiers.
-- `td.row-actions > .row-action-group` holds quiet icon buttons, built by `rowActions()`.
-- `.empty` the empty state: the fact in one line and the primary action.
-
-Under 900 px the same token rows stack their cells, retaining the name and actions on the first line. `cell()` derives each mobile label from its existing column heading. Permissions and repository names wrap without hiding actions behind horizontal scrolling.
 
 ### Rows
 `ol.rows`: one line per item with a hairline under it, text on the left and a muted aside (`span:last-child`) on the right. An optional `.dot` in a tone leads the line. Upcoming runs on a schedule and a job's steps.
@@ -135,7 +127,7 @@ Under 900 px the same token rows stack their cells, retaining the name and actio
 Selects use a drawn chevron, so they look the same in every browser. `.combobox` is a text input with a filtered `[role=listbox]` below, following the WAI-ARIA 1.2 pattern. `.repository-list` is the scrolling tree of organizations and repositories in the token editor.
 
 ### Permission matrix
-`.matrix`: a table with one row per permission and a radio per scope (None, Own schedules, All schedules). Every grant is visible at once and changes in one click. Booleans that are not scoped (Create schedules, Read workflow runs, Cut releases) are checkboxes under it, from one table in `tokens.js`.
+`.matrix`: a compact table with one row per permission and a radio per scope (None, Own, All). Every grant is visible at once and changes in one click. Booleans that are not scoped (Create schedules, Read workflow runs, Cut releases) are checkboxes under it, from one table in `tokens.js`.
 
 ### Repository scope
 Radios for "All installed repositories (n)" or "Selected (n)", with the counts live. Selected opens the `.repository-list` (`repositoryPicker`): a filter box, then one `details` per organization with a tri-state checkbox and tally in its summary and a checkbox per repository inside.

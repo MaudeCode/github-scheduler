@@ -1,30 +1,19 @@
-<main>
-  <div class="page">
-  <div class="page-head">
-    <h2 id="tokens-heading">Tokens<span class="count" id="tokens-count"></span></h2>
-    <button type="button" id="new-token" class="primary icon" aria-label="New token" title="New token"><svg aria-hidden="true"><use href="/icons.svg#plus"></use></svg></button>
-  </div>
+<main class="split" id="split">
   <p id="status" role="status" aria-live="polite"></p>
-
-  <div class="table-wrap">
-    <table id="tokens" role="table" aria-labelledby="tokens-heading">
-      <thead>
-        <tr>
-          <th scope="col">Token</th>
-          <th scope="col">Access</th>
-          <th scope="col">Repositories</th>
-          <th scope="col">Last used</th>
-          <th scope="col"><span class="sr-only">Actions</span></th>
-        </tr>
-      </thead>
-      <tbody></tbody>
-    </table>
-  </div>
-  <div id="tokens-empty" class="empty" hidden>
-    <p>No tokens yet</p>
-    <button type="button" class="primary icon" data-new-token aria-label="New token" title="New token"><svg aria-hidden="true"><use href="/icons.svg#plus"></use></svg></button>
-  </div>
-  </div>
+  <section class="list-pane" aria-labelledby="tokens-heading">
+    <div class="page-head">
+      <h2 id="tokens-heading">Tokens<span class="count" id="tokens-count"></span></h2>
+      <span id="token-filter-mount"></span>
+      <button type="button" id="new-token" class="primary icon" aria-label="New token" title="New token"><svg aria-hidden="true"><use href="/icons.svg#plus"></use></svg></button>
+    </div>
+    <ul id="token-list" class="pick-list"></ul>
+    <p id="tokens-none" class="empty small" hidden>No matches</p>
+    <div id="tokens-empty" class="empty" hidden>
+      <p>No tokens yet</p>
+      <button type="button" class="primary icon" data-new-token aria-label="New token" title="New token"><svg aria-hidden="true"><use href="/icons.svg#plus"></use></svg></button>
+    </div>
+  </section>
+  <section class="detail-pane idle" id="detail"></section>
 </main>
 
 <dialog id="editor" data-title="New token" data-submit="Save token">
@@ -35,16 +24,28 @@
         <p class="field-error" id="e-name"></p>
       </div>
 
-      <fieldset>
-        <legend>Permissions</legend>
-        <p class="field-hint">A token can only act on schedules it can read.</p>
-        <table class="matrix" id="scoped-permissions">
-          <thead><tr><th scope="col"><span class="sr-only">Permission</span></th><th scope="col">None</th><th scope="col">Own schedules</th><th scope="col">All schedules</th></tr></thead>
-          <tbody></tbody>
-        </table>
-        <div id="permission-flags"></div>
-        <p class="field-error" id="e-permissions"></p>
-      </fieldset>
+      <div class="form-columns token-access">
+        <fieldset>
+          <legend>On schedules</legend>
+          <table class="matrix" id="scoped-permissions">
+            <thead><tr><th scope="col"><span class="sr-only">Permission</span></th><th scope="col">None</th><th scope="col">Own</th><th scope="col">All</th></tr></thead>
+            <tbody></tbody>
+          </table>
+          <p class="field-hint">Own: the schedules this token created. It can only act on schedules it can read.</p>
+          <p class="field-error" id="e-permissions"></p>
+        </fieldset>
+        <div>
+          <fieldset>
+            <legend>Also allowed to</legend>
+            <div id="permission-flags"></div>
+          </fieldset>
+          <fieldset>
+            <legend>Limits</legend>
+            <div id="limits"></div>
+            <p class="field-error" id="e-limits"></p>
+          </fieldset>
+        </div>
+      </div>
 
       <fieldset id="repository-scope">
         <legend>Repositories</legend>
@@ -54,13 +55,6 @@
         </div>
         <div id="repository-list" class="repository-list" hidden></div>
         <p class="field-error" id="e-repositories"></p>
-      </fieldset>
-
-      <fieldset>
-        <legend>Limits</legend>
-        <p class="field-hint">Blank means no limit.</p>
-        <div class="field-grid" id="limits"></div>
-        <p class="field-error" id="e-limits"></p>
       </fieldset>
   </form>
 </dialog>

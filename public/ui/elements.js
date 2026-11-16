@@ -1,6 +1,6 @@
 // @ts-check
 // The smallest pieces every component is made of: elements, icons buttons, badges, placeholders, and updating without churn.
-import { relative, runHref, when } from "../lib/format.js";
+import { relative, runHref } from "../lib/format.js";
 import { notify } from "./notify.js";
 
 /** @param {string} id */
@@ -52,17 +52,6 @@ export function tick() {
   setInterval(() => {
     for (const node of document.querySelectorAll("[data-rel]")) node.textContent = relative(/** @type {HTMLElement} */ (node).dataset.rel ?? null);
   }, 60_000);
-}
-
-/** A moment as a table cell: relative first, absolute under it. @param {string | null} iso @param {string} [absolute] what to show under the relative time, defaulting to the browser-zone time */
-export function moment(iso, absolute) {
-  const wrap = el("div", undefined, "when");
-  if (!iso) return wrap.append("—"), wrap;
-  const rel = el("strong");
-  rel.append(relativeEl(iso));
-  wrap.append(rel, el("span", absolute ?? when(iso), "sub"));
-  wrap.title = new Date(iso).toLocaleString();
-  return wrap;
 }
 
 /** An icon-only button. @param {string} label its accessible name and tooltip @param {string} icon a symbol in icons.svg @param {() => Promise<void>} action @param {string} [className] */

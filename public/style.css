@@ -303,27 +303,17 @@ button.icon, .button.icon { width: var(--control); padding: 0; }
 button:disabled { opacity: 0.55; cursor: progress; }
 @media (pointer: coarse) { :root { --control: 44px; } }
 
-/* 7. Tables ----------------------------------------------------------------------------------- */
-.table-wrap { overflow-x: auto; }
+/* 7. Tables (the permission matrix) and shared text helpers ------------------------------------ */
 table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; vertical-align: top; padding: var(--space-3); border-bottom: 1px solid var(--line); }
 th { padding-top: 0; padding-bottom: var(--space-2); font-size: var(--text-xs); font-weight: 500; color: var(--fg-muted); white-space: nowrap; }
 th:first-child, td:first-child { padding-left: 0; }
 th:last-child, td:last-child { padding-right: 0; }
-td { line-height: 1.35; }
-td.nowrap { white-space: nowrap; }
-td.row-actions { white-space: nowrap; text-align: right; vertical-align: middle; }
 .row-action-group { display: inline-flex; gap: 2px; }
-td.row-actions button { border-color: transparent; background: transparent; color: var(--fg-muted); }
-td.row-actions button:hover { background: var(--bg-sunken); color: var(--fg); }
-td.row-actions button.danger:hover, .timeline button.danger:hover { background: color-mix(in srgb, var(--error) 10%, transparent); color: var(--error); }
+.timeline button.danger:hover { background: color-mix(in srgb, var(--error) 10%, transparent); color: var(--error); }
 .sub { display: block; color: var(--fg-muted); font-size: var(--text-sm); margin-top: 2px; }
-.wrap { max-width: 36ch; min-width: 16ch; overflow-wrap: anywhere; white-space: normal; }
-.lead { font-weight: 500; }
 .empty { padding: var(--space-7) 0; text-align: center; color: var(--fg-muted); }
 .empty button { margin-top: var(--space-4); }
-.when { white-space: nowrap; }
-.when strong { display: block; font-weight: 500; }
 
 /* 8. Badges and chips ------------------------------------------------------------------------- */
 .badge { display: inline-flex; align-items: center; gap: 6px; padding: 2px 8px 2px 6px; border-radius: 999px; font-size: var(--text-xs); font-weight: 500; line-height: 1.5; white-space: nowrap; color: var(--tone); background: color-mix(in srgb, var(--tone) 12%, transparent); }
@@ -340,12 +330,19 @@ a:has(> .badge):hover .badge { background: color-mix(in srgb, var(--tone) 20%, t
 .chip b { font-weight: 600; }
 
 /* Permission matrix: one row per permission, one radio per scope. */
-.matrix { width: auto; margin-top: var(--space-2); border-collapse: collapse; }
-.matrix th, .matrix td { padding: var(--space-2) var(--space-3); border-bottom: 0; }
+.matrix { width: auto; margin-top: 0; border-collapse: collapse; }
+.matrix th, .matrix td { padding: 1px var(--space-2); border-bottom: 0; }
 .matrix thead th { padding-top: 0; text-align: center; font-size: var(--text-xs); font-weight: 500; color: var(--fg-muted); }
 .matrix tbody th { padding-left: 0; text-align: left; font-weight: 400; font-size: var(--text-md); color: var(--fg); white-space: nowrap; }
 .matrix td { text-align: center; vertical-align: middle; }
-.matrix label { display: flex; align-items: center; justify-content: center; min-width: var(--control); min-height: var(--control); margin: 0; }
+.matrix label { display: flex; align-items: center; justify-content: center; min-width: 44px; min-height: 30px; margin: 0; }
+@media (pointer: coarse) { .matrix label { min-height: var(--control); } }
+/* The token editor: schedule permissions on the left, the rest on the right, so it all fits one screen. */
+.token-access { align-items: start; gap: 0 var(--space-6); }
+.token-access fieldset { margin-top: var(--space-4); }
+.limit-field { display: grid; grid-template-columns: minmax(0, 1fr) 96px; align-items: center; gap: var(--space-3); margin-top: var(--space-2); }
+.limit-field label { margin: 0; font-weight: 400; font-size: var(--text-md); }
+.limit-field input { min-height: 32px; }
 .matrix tbody tr:hover { background: color-mix(in srgb, var(--fg) 4%, transparent); }
 
 /* 9. Forms ------------------------------------------------------------------------------------ */
@@ -448,15 +445,6 @@ body.login-page { display: block; }
   .back { display: inline-flex; margin: 0 0 var(--space-3) calc(-1 * var(--space-2)); }
   .page { padding: var(--space-4) var(--space-4) var(--space-6); }
   .page-head h2 { font-size: var(--text-xl); }
-  #tokens thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  #tokens, #tokens tbody { display: block; }
-  #tokens tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-3); padding: var(--space-4) 0; border-bottom: 1px solid var(--line); }
-  #tokens td { display: block; min-width: 0; max-width: none; padding: 0; border: 0; }
-  #tokens td:first-child { grid-column: 1; }
-  #tokens td:not(:first-child):not(.row-actions) { grid-column: 1 / -1; }
-  #tokens td:not(:first-child):not(.row-actions)::before { content: attr(data-label); display: block; color: var(--fg-muted); font-size: var(--text-xs); margin-bottom: var(--space-1); }
-  #tokens td.row-actions { grid-column: 2; grid-row: 1; }
-  #tokens .wrap { min-width: 0; }
   .timeline li { grid-template-columns: 16px 1fr auto; row-gap: var(--space-1); padding: var(--space-2) 0; }
   .timeline .row-action-group { justify-self: auto; }
   .timeline li::before { left: 7px; }
