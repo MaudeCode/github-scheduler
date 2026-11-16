@@ -34,8 +34,13 @@ const SECURITY_HEADERS = {
   "Referrer-Policy": "no-referrer",
 };
 
+const escapeHtml = (text: string) => text.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+/** A release build's version, which links to its release notes; a dev build has none. */
+const RELEASE = /^\d+\.\d+\.\d+$/;
+let sprite: string | undefined;
+
 function signedInDocument(returnTo: string): string {
-  const href = returnTo.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  const href = escapeHtml(returnTo);
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=${href}"><title>GitHub Scheduler</title></head><body><a href="${href}">Continue</a></body></html>`;
 }
 /** Comment lines on the event stream, so neither Bun's idle timeout nor a proxy closes a quiet stream. */
@@ -379,12 +384,12 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
 
   const ICONS: Record<string, string> = { "/": "calendar-sync", "/history": "history", "/runs": "activity", "/releases": "tag", "/tokens": "key-round" };
   /** The sidebar of every signed-in page. */
-  function header(current: string): string {
+  function header(current: string, session: string): string {
     const links = Object.entries(PAGES).map(
       // The name is on the link itself, so it survives the narrow widths where the stylesheet hides the label.
       ([path, { label }]) => `<a href="${path}" aria-label="${label}" title="${label}"${path === current ? ' aria-current="page"' : ""}><svg aria-hidden="true"><use href="/icons.svg#${ICONS[path]}"></use></svg><span>${label}</span></a>`,
     );
-    return `<aside class="side"><a class="brand" href="/"><svg aria-hidden="true"><use href="/icons.svg#calendar-sync"></use></svg><h1>GitHub Scheduler</h1></a><nav aria-label="Pages">${links.join("")}</nav><div class="session"><span id="signed-in-as"></span><form method="post" action="/logout"><button type="submit" class="icon quiet" aria-label="Sign out" title="Sign out"><svg aria-hidden="true"><use href="/icons.svg#log-out"></use></svg></button></form><span id="version"></span></div></aside>`;
+    return `<aside class="side"><a class="brand" href="/"><svg aria-hidden="true"><use href="/icons.svg#calendar-sync"></use></svg><h1>GitHub Scheduler</h1></a><nav aria-label="Pages">${links.join("")}</nav><div class="session"><span id="signed-in-as">${escapeHtml(session)}</span><form method="post" action="/logout"><button type="submit" class="icon quiet" aria-label="Sign out" title="Sign out"><svg aria-hidden="true"><use href="/icons.svg#log-out"></use></svg></button></form><span id="version">${RELEASE.test(config.version) ? `<a href="https://github.com/MaudeCode/github-scheduler/releases/tag/v${config.version}">v${config.version}</a>` : `v${escapeHtml(config.version)}`}</span></div></aside>`;
   }
 
   // Live updates: every open page holds an event stream and reloads its lists when the database changed.
@@ -785,7 +790,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       }
       const identity = auth.identity(req) ?? { method: "token" };
       const firstView = { session: sessionView(identity), version: config.version, ...signedInPage.data(url) };
-      const res = await page(signedInPage.file, 200, undefined, firstView, header(path));
+      const res = await page(signedInPage.file, 200, undefined, firstView, header(path, firstView.session.label));
       // Existing OIDC sessions acquire the recovery hint without another sign-in after an upgrade.
       if (identity.method === "oidc" && !auth.prefersSso(req)) res.headers.append("Set-Cookie", auth.ssoCookie(true));
       return res;
@@ -819,6 +824,10 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     if (top) html = html.replace("<!--header-->", top);
     if (error) html = html.replace("<!--error-->", `<p class="error" role="alert">${error}</p>`);
     if (oidc) html = html.replace("<!--oidc-->", OIDC_SIGN_IN);
+    // Icons are part of the page, so they are there at its first paint and are never asked for again.
+    sprite ??= (await Bun.file(join(PUBLIC_DIR, "icons.svg")).text()).replace("<svg ", '<svg class="sprite" aria-hidden="true" ').replaceAll('<symbol id="', '<symbol id="i-');
+    // The prefix keeps an icon's name apart from the page's own element IDs.
+    html = html.replaceAll('href="/icons.svg#', 'href="#i-').replace(/<body[^>]*>/, (body) => body + sprite);
     return new Response(html, { status, headers: { "Content-Type": "text/html; charset=utf-8" } });
   }
 

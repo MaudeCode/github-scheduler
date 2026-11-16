@@ -165,7 +165,7 @@ export function button(label, icon, action, className = "") {
   b.type = "button";
   b.title = label;
   b.setAttribute("aria-label", label);
-  b.innerHTML = `<svg aria-hidden="true"><use href="/icons.svg#${icon}"></use></svg>`;
+  b.innerHTML = `<svg aria-hidden="true"><use href="#i-${icon}"></use></svg>`;
   b.addEventListener("click", async () => {
     b.disabled = true;
     try {
@@ -458,7 +458,7 @@ export function githubLink(href, label = "Open on GitHub") {
   a.href = href;
   a.target = "_blank";
   a.rel = "noopener noreferrer";
-  a.innerHTML = `<svg aria-hidden="true"><use href="/icons.svg#external-link"></use></svg>`;
+  a.innerHTML = `<svg aria-hidden="true"><use href="#i-external-link"></use></svg>`;
   a.append(label);
   return a;
 }
@@ -547,10 +547,6 @@ export async function refresh() {
 export function start(load) {
   loadPage = load;
   const first = JSON.parse(/** @type {HTMLElement} */ ($("first-view")).textContent ?? "{}");
-  $("signed-in-as").textContent = first.session.label;
-  // Release builds link to their release notes; a dev build has none.
-  const release = /^\d+\.\d+\.\d+$/.test(first.version) ? `https://github.com/MaudeCode/github-scheduler/releases/tag/v${first.version}` : null;
-  $("version").replaceChildren(release ? Object.assign(document.createElement("a"), { href: release, textContent: `v${first.version}` }) : `v${first.version}`);
   listen();
   // A suspended home-screen app can return before its event stream reconnects.
   document.addEventListener("visibilitychange", () => {

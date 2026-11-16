@@ -131,7 +131,7 @@ test("every page has the same sidebar, marking itself as the current page", asyn
   h = harness();
   const sidebar = async (path: string) => (await h.call("GET", path)).text.match(/<aside.*?<\/aside>/s)?.[0] ?? "";
   // Every link names itself, since narrow widths hide the visible label.
-  const link = (path: string, label: string, current = false) => `<a href="${path}" aria-label="${label}" title="${label}"${current ? ' aria-current="page"' : ""}><svg aria-hidden="true"><use href="/icons.svg#`;
+  const link = (path: string, label: string, current = false) => `<a href="${path}" aria-label="${label}" title="${label}"${current ? ' aria-current="page"' : ""}><svg aria-hidden="true"><use href="#i-`;
   const schedules = await sidebar("/");
   expect(schedules).toContain(link("/", "Schedules", true));
   expect(schedules).toContain(link("/history", "History"));
@@ -144,13 +144,12 @@ test("every page has the same sidebar, marking itself as the current page", asyn
   }
 });
 
-test.each(["/", "/history", "/tokens"])("the icons %s references are in a sprite served as SVG", async (path) => {
+test.each(["/", "/history", "/runs", "/releases", "/tokens"])("the icons %s uses are in the page itself, so they need no request", async (path) => {
   h = harness();
-  const icons = [...(await h.call("GET", path)).text.matchAll(/\/icons\.svg#([\w-]+)/g)].map((m) => m[1]);
+  const { text } = await h.call("GET", path);
+  const icons = [...text.matchAll(/<use href="([^"]+)"/g)].map((m) => m[1]!);
   expect(icons.length).toBeGreaterThan(0);
-  const sprite = await h.call("GET", "/icons.svg");
-  expect(sprite.headers.get("content-type")).toBe("image/svg+xml");
-  for (const icon of icons) expect(sprite.text).toContain(`<symbol id="${icon}"`);
+  for (const icon of icons) expect([icon, text.includes(`<symbol id="${icon.replace(/^#/, "")}"`)]).toEqual([icon, true]);
 });
 
 test.each(["/", "/history", "/tokens"])("the scripts %s loads are served, including what they import", async (path) => {
