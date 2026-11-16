@@ -139,6 +139,23 @@ try {
         await Promise.all([page.waitForResponse((r) => r.url().includes("/api/runs?")), page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")))]);
         await page.waitForTimeout(300);
         assert.equal(await page.locator('#run-list a[data-kept="1"]').count(), 1, `${engine}: an unchanged list is not rebuilt`);
+        // What the browser kept can go stale: an answer in a shape this build no longer draws, and a remembered
+        // repository the App has since left. Both are dropped, and neither leaves the page stuck or showing an error.
+        await page.evaluate(() => {
+          const build = JSON.parse(document.getElementById("first-view").textContent).version;
+          localStorage.setItem("releases.views", JSON.stringify({ build, answer: { "example-org/api": { latest: { tag: "v9.9.9" } } } }));
+          localStorage.setItem("repositories", JSON.stringify({ build, answer: ["gone-org/gone"] }));
+          localStorage.setItem("runs.repository", JSON.stringify("gone-org/gone"));
+        });
+        h.restart();
+        await page.goto(origin + "/releases?repository=example-org/api");
+        await page.locator("#d-runs a").first().waitFor();
+        assert.match(await page.locator("#d-hero .big").textContent(), /^v1\.4\.\d$/, `${engine}: a kept answer that no longer fits is replaced, not shown`);
+        await page.goto(origin + "/runs");
+        await page.waitForFunction(() => document.querySelector("#run-repository").value.startsWith("acme-labs/"));
+        await page.waitForResponse((r) => r.url().includes("/api/runs?") && r.ok());
+        await page.waitForTimeout(300);
+        assert.equal(await page.locator("#status:popover-open").count(), 0, `${engine}: a remembered repository that is gone raises no error`);
         h.fake.latencyMs = 0;
         console.log(`${engine}: slow GitHub shows placeholders, then content; return visits paint at once`);
       }

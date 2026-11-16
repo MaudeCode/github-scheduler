@@ -1,6 +1,6 @@
 // @ts-check
 // Workflow runs of one repository, and the chosen run's jobs, steps and logs, read from GitHub through /api.
-import { api, following, keep, recall, refresh, start } from "./lib/api.js";
+import { api, following, keep, keepAnswer, paintKept, recallAnswer, refresh, start } from "./lib/api.js";
 import { duration, when } from "./lib/format.js";
 import { block, detailHead, factList } from "./ui/detail.js";
 import { $, badge, el, githubLink, relativeEl, show, textButton, toneDot } from "./ui/elements.js";
@@ -131,10 +131,12 @@ async function read() {
     if (id === split.selected) detail = next;
   };
   const chosen = split.selected ? one(split.selected) : null;
-  const list = await api("GET", `/api/runs?${query}`);
-  if (!current()) return false; // Another repository was chosen while loading; that choice reloads.
+  // A failure for a repository the page has since left is not this page's news; that happens when the remembered
+  // repository is gone and the fresh list picks another.
+  const list = await api("GET", `/api/runs?${query}`).catch((err) => (current() ? Promise.reject(err) : null));
+  if (!list || !current()) return false; // Another repository was chosen while loading; that choice reloads.
   runs = list.runs;
-  keep(KEPT, { repository, runs });
+  keepAnswer(KEPT, { repository, runs });
   settle();
   // The list is ready before a run's jobs are.
   split.render();
@@ -149,7 +151,7 @@ function setRepository(value) {
   repository = value;
   repositorySelect.value = value;
   // What the server last told anyone comes with the page; otherwise what this browser kept.
-  const kept = [first.known, recall(KEPT)].find((k) => k?.repository === value);
+  const kept = [first.known, recallAnswer(KEPT)].find((k) => k?.repository === value);
   runs = kept?.runs ?? null;
   keep(REMEMBERED, value);
 }
@@ -168,7 +170,10 @@ void loadRepositoryChoice(repositorySelect, REMEMBERED, (picked) => {
   settle();
   known(split.selected);
   split.syncUrl();
-  split.render();
+  paintKept(split.render, () => {
+    runs = null;
+    keepAnswer(KEPT, null);
+  });
   void refresh();
 }).catch((err) => notify(err.message, true));
 split.render();

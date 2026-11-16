@@ -3,7 +3,7 @@
 // its unreleased commits, cuts a release (a tag on the default branch head) and follows the runs that tag started.
 import { splitPage } from "./ui/split.js";
 import { block, detailHead, hero } from "./ui/detail.js";
-import { api, following, keep, recall, refresh, start } from "./lib/api.js";
+import { api, following, keepAnswer, paintKept, recallAnswer, refresh, start } from "./lib/api.js";
 import { plural, repositoryName, repositoryOwner, sameName } from "./lib/format.js";
 import { formDialog } from "./ui/dialog.js";
 import { $, bone, button, el, externalLink, githubLink, relativeEl, show, showCount } from "./ui/elements.js";
@@ -24,7 +24,7 @@ const ROW_FRESH_MS = 60_000;
 /** The repositories on the page. @type {string[]} */
 let repositories = [];
 /** GET /api/releases per repository; ones kept from the last visit until this visit has read them. @type {Record<string, any>} */
-let views = recall(KEPT) ?? {};
+let views = recallAnswer(KEPT) ?? {};
 /** When this visit read each repository, or why it couldn't. @type {Map<string, { at: number, error?: string }>} */
 const read = new Map();
 /** Until when a new tag's runs are awaited, and the tag being cut right now. */
@@ -168,7 +168,7 @@ async function load(repository) {
     read.set(repository, { at: Date.now(), error: /** @type {Error} */ (err).message });
   }
   // Only listed repositories are kept, so a removed one doesn't linger.
-  keep(KEPT, Object.fromEntries(repositories.filter((r) => views[r]).map((r) => [r, views[r]])));
+  keepAnswer(KEPT, Object.fromEntries(repositories.filter((r) => views[r]).map((r) => [r, views[r]])));
   render();
 }
 
@@ -226,7 +226,7 @@ function openAdder() {
     submit.disabled = !n;
   };
   list.onchange = syncSubmit;
-  const kept = recall("repositories");
+  const kept = recallAnswer("repositories");
   adder.open(() => {
     if (Array.isArray(kept)) fill(kept);
     else list.replaceChildren(bone("w3"));
@@ -235,7 +235,7 @@ function openAdder() {
   // The kept list shows at once; what GitHub says now replaces it unless something is already ticked.
   void api("GET", "/api/meta").then((meta) => {
     if (meta.repositoriesError) return ($("e-repository").textContent = meta.repositoriesError), undefined;
-    keep("repositories", meta.repositories);
+    keepAnswer("repositories", meta.repositories);
     if (!list.querySelector("input[name=repositories]:checked")) fill(meta.repositories);
     syncSubmit();
   });
@@ -246,7 +246,10 @@ repositories = first.repositories;
 // What the server last told anyone is newer than what this browser kept.
 views = { ...views, ...first.known };
 split.settle(repositories);
-split.render();
+paintKept(split.render, () => {
+  views = {};
+  keepAnswer(KEPT, {});
+});
 // Not left to the event stream's first connection, which a proxy can hold up.
 void refresh();
 form.addEventListener("change", syncForm);

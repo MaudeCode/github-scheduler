@@ -1,6 +1,6 @@
 // @ts-check
 // Choosing repositories: the grouped select and the checkbox picker.
-import { api, keep, recall } from "../lib/api.js";
+import { api, keepAnswer, recall, recallAnswer } from "../lib/api.js";
 import { groupRepositories, repositoryName, sameName } from "../lib/format.js";
 import { checkbox, el } from "./elements.js";
 
@@ -32,11 +32,11 @@ export async function loadRepositoryChoice(select, key, pick) {
     select.value = choice;
     if (choice !== before) pick(choice);
   };
-  const kept = recall(REPOSITORIES);
+  const kept = recallAnswer(REPOSITORIES);
   if (Array.isArray(kept) && kept.length) fill(kept);
   const meta = await api("GET", "/api/meta");
   if (meta.repositoriesError) throw new Error(meta.repositoriesError);
-  keep(REPOSITORIES, meta.repositories);
+  keepAnswer(REPOSITORIES, meta.repositories);
   fill(meta.repositories);
 }
 

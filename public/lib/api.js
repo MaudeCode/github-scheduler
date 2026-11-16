@@ -35,7 +35,7 @@ export async function api(method, path, body) {
   return res.headers.get("content-type")?.startsWith("text/plain") ? res.text() : res.json();
 }
 
-/** What a page kept from its last visit, so the next one paints at once. Null when there is none, or the browser keeps nothing. @param {string} key @returns {any} */
+/** A choice this browser made earlier, such as the repository a page was on. Null when there is none, or the browser keeps nothing. @param {string} key @returns {any} */
 export function recall(key) {
   try {
     return JSON.parse(localStorage.getItem(key) ?? "null");
@@ -49,6 +49,36 @@ export function keep(key, value) {
   try {
     localStorage.setItem(key, JSON.stringify(value));
   } catch {}
+}
+
+/** The build serving this page. An answer kept by another build may have another shape, so it is not used. */
+const build = () => String(JSON.parse(document.getElementById("first-view")?.textContent ?? "{}").version);
+
+/**
+ * An answer from the server that a page kept on its last visit, so the next one paints at once. Null when there
+ * is none, or when another build of the app kept it.
+ * @param {string} key @returns {any}
+ */
+export function recallAnswer(key) {
+  const kept = recall(key);
+  return kept?.build === build() ? kept.answer : null;
+}
+
+/** @param {string} key @param {unknown} answer */
+export const keepAnswer = (key, answer) => keep(key, { build: build(), answer });
+
+/**
+ * Paint a page from what it kept. If that no longer fits (the same build, but what it describes has changed
+ * shape or gone), the kept answer is dropped and the page painted without it, rather than left broken.
+ * @param {() => void} paint @param {() => void} forget
+ */
+export function paintKept(paint, forget) {
+  try {
+    paint();
+  } catch {
+    forget();
+    paint();
+  }
 }
 
 /** Reload the lists whenever the server reports a change, and after every (re)connect to catch up on missed ones. */
