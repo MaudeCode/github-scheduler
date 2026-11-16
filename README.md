@@ -177,7 +177,7 @@ All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's ses
 | `POST /api/attempts/:id/resolve` | Body `{"outcome":"not_dispatched"}` or `{"outcome":"dispatched","runId":123}`. |
 | `GET /api/runs?repository=&workflow=&branch=&event=&limit=` | Recent [workflow runs](#following-runs) of every workflow in the repository, newest first (default 30, max 100). `workflow` is a file name or ID. |
 | `GET /api/runs/:id?repository=` | One run and the jobs of its latest attempt, with their steps. |
-| `GET /api/jobs/:id/log?repository=` | A finished job's log as `text/plain`, at most its last 512 KB. `409` while the job is still running. |
+| `GET /api/jobs/:id/log?repository=` | A finished job's log as `text/plain`, at most its last 512 KB. `409` while the job is still running; `503` with `Retry-After` while four other logs are downloading. |
 | `GET /api/tokens` | Unrevoked API tokens. Operator only, like every `/api/tokens` route. |
 | `POST /api/tokens` | Issue a token. Returns `{token, secret}`. |
 | `PUT /api/tokens/:id` | Replace `name`, `permissions`, `repositories` and `limits`. Leaving `limits` out keeps the current ones. |
@@ -286,7 +286,7 @@ Lowering a limit doesn't change existing schedules, which keep running. It appli
 
 The Runs page (`/runs`) follows workflow runs without leaving Scheduler: every workflow and event in a repository, not only the runs Scheduler dispatched. Choose a repository, then a run, to see its status, event, branch or tag, commit and duration, and each job of its latest attempt with its steps. "Show log" loads a finished job's log, scrolled to its end. While anything shown is queued or in progress, the page reads it again every 10 seconds, and stops once everything has finished or the page is hidden. Run links on History and the schedule detail open here; "Open on GitHub" is one click away. `?repository=&run=` keeps the choice in the URL.
 
-Runs, jobs and logs are read from GitHub on every request with the same Actions token that dispatches, so the App needs no extra permission. GitHub hands a log out as a redirect to short-lived storage; Scheduler fetches it without its token and keeps the last 512 KB. GitHub's REST API has no log for a job still running.
+Runs, jobs and logs are read from GitHub on every request with the same Actions token that dispatches, so the App needs no extra permission. GitHub hands a log out as a redirect to short-lived storage; Scheduler fetches it without its token and streams it through a 512 KB tail buffer, so a long log costs no more memory than a short one. At most four logs download at once. GitHub's REST API has no log for a job still running.
 
 ## Persistence and backup
 

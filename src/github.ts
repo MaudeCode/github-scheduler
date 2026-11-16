@@ -480,9 +480,9 @@ export class GitHubClient {
 
   /**
    * A job's log, at most its last LOG_LIMIT_BYTES. GitHub answers with a redirect to short-lived storage,
-   * which is fetched without the installation token.
+   * which is fetched without the installation token. The download streams through a tail buffer, so memory
+   * stays near LOG_LIMIT_BYTES however long the log is.
    */
-  // ponytail: reads the whole log into memory before keeping its end; a ranged read if logs ever outgrow that.
   async jobLog(repository: string, jobId: number): Promise<{ text: string; truncated: boolean }> {
     const target = await this.installedOrThrow(repository);
     const res = await this.request("GET", `${repoPath(target)}/actions/jobs/${jobId}/logs`, await this.installationToken(target));
@@ -490,10 +490,21 @@ export class GitHubClient {
     if (res.status !== 302 || !location) throw await this.fail(res, "Reading job log failed");
     const log = await fetch(location, { signal: AbortSignal.timeout(this.opts.timeoutMs) });
     if (!log.ok) throw new GitHubError(`Downloading job log failed: HTTP ${log.status}`, log.status);
-    const bytes = new Uint8Array(await log.arrayBuffer());
-    const truncated = bytes.length > LOG_LIMIT_BYTES;
-    return { text: new TextDecoder().decode(truncated ? bytes.subarray(bytes.length - LOG_LIMIT_BYTES) : bytes), truncated };
+    const chunks: Uint8Array[] = [];
+    let kept = 0;
+    let total = 0;
+    for await (const chunk of log.body ?? []) {
+      chunks.push(chunk);
+      kept += chunk.length;
+      total += chunk.length;
+      // Drop whole chunks from the front while the rest still holds the limit.
+      while (kept - chunks[0]!.length >= LOG_LIMIT_BYTES) kept -= chunks.shift()!.length;
+    }
+    const tail = Buffer.concat(chunks);
+    const truncated = total > LOG_LIMIT_BYTES;
+    return { text: new TextDecoder().decode(truncated ? tail.subarray(tail.length - LOG_LIMIT_BYTES) : tail), truncated };
   }
+
 }
 
 function repoPath(target: Installed): string {

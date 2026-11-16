@@ -40,6 +40,8 @@ function signedInDocument(returnTo: string): string {
 const HEARTBEAT_MS = 5_000;
 const HISTORY_LIMIT = 100;
 const RUNS_LIMIT = 30;
+/** Job logs downloading at once. Each holds up to LOG_LIMIT_BYTES, so this bounds their memory. */
+const LOG_DOWNLOADS = 4;
 const encoder = new TextEncoder();
 const OIDC_SIGN_IN = `<a class="button primary" href="/auth/oidc/login">Sign in with Pocket ID</a><p class="divider">or</p>`;
 const APP_HEAD = `<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=contain" />
@@ -220,6 +222,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return validateToken(body, taken, (r) => installed.get(r) ?? null, own?.limits);
   }
   let lastTickAt: number | null = null;
+  let logDownloads = 0;
 
   scheduler.recover();
 
@@ -436,7 +439,15 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       const job = await fromGitHub("the job", () => github.getJob(repository, jobId), "Job not found");
       // GitHub keeps a job's log only once it has finished.
       if (job.status !== "completed") throw new HttpError(409, { error: "The log is available once the job completes" });
-      const { text, truncated } = await fromGitHub("the job log", () => github.jobLog(repository, jobId), "Log not found");
+      if (logDownloads >= LOG_DOWNLOADS) return json({ error: "Other logs are loading. Try again in a moment." }, 503, { "Retry-After": "5" });
+      logDownloads++;
+      let read;
+      try {
+        read = await fromGitHub("the job log", () => github.jobLog(repository, jobId), "Log not found");
+      } finally {
+        logDownloads--;
+      }
+      const { text, truncated } = read;
       const head = truncated ? `[The last ${LOG_LIMIT_BYTES / 1024} KB of the log]\n` : "";
       return new Response(head + text, { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
     }

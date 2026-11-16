@@ -65,6 +65,8 @@ export class FakeGitHub {
   private nextWorkflowId = 7_000_001;
   /** Whether the installation was granted Contents: read; without it GitHub refuses contents tokens. */
   contentsGranted = true;
+  /** While true, log downloads hang until the client gives up. */
+  holdLogs = false;
   /** A job's log text by job ID, in place of the generated one. */
   readonly jobLogs = new Map<number, string>();
   /** Every request received, as "METHOD /path", in order. */
@@ -293,6 +295,7 @@ export class FakeGitHub {
     // Log storage: where a job's logs URL redirects. Like GitHub's, it is signed by the URL alone and takes no token.
     if ((m = path.match(/^\/_logs\/(\d+)$/)) && req.method === "GET") {
       if (req.headers.has("authorization")) return Response.json({ message: "Authorization is not accepted here" }, { status: 400 });
+      if (this.holdLogs) return this.hang();
       const jobId = Number(m[1]);
       return new Response(this.jobLogs.get(jobId) ?? `2026-01-01T00:00:00.0000000Z Job ${jobId}\n2026-01-01T00:00:01.0000000Z Done\n`, { headers: { "Content-Type": "text/plain" } });
     }

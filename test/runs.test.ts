@@ -86,3 +86,18 @@ test("API tokens need the runs permission and stay inside their repositories", a
   }
   expect((await h.call("GET", `/api/runs/${run.id}?repository=${REPOS[1]}`)).status).toBe(200);
 });
+
+test("at most four job logs download at once; the next request is told to retry", async () => {
+  h = harness();
+  const run = h.fake.addRun({ repository: REPOS[0], workflow: "ci.yml", event: "push", ref: "main", status: "completed", conclusion: "success", createdAt: h.clock.t });
+  const log = () => h.call("GET", `/api/jobs/${run.id * 10 + 1}/log?repository=${REPOS[0]}`);
+  h.fake.holdLogs = true;
+  const held = Array.from({ length: 4 }, log);
+  while (h.fake.requests.filter((r) => r.startsWith("GET /_logs/")).length < 4) await Bun.sleep(5);
+  const refused = await log();
+  expect([refused.status, refused.headers.get("retry-after")]).toEqual([503, "5"]);
+  // The held downloads time out and free their places.
+  expect((await Promise.all(held)).map((r) => r.status)).toEqual([502, 502, 502, 502]);
+  h.fake.holdLogs = false;
+  expect((await log()).status).toBe(200);
+});
