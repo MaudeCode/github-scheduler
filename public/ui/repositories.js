@@ -11,24 +11,24 @@ const REPOSITORIES = "repositories";
  * else the one last chosen on this page, else the first. The list kept from the last visit is used at once, so
  * `pick` runs before this returns; the list is then read again, and `pick` runs again only if the choice changed.
  * @param {HTMLSelectElement} select @param {string} key where the page keeps its choice @param {(repository: string) => void} pick
+ * @param {{ all?: string }} [options] all: the label of a first option meaning every repository (value ""), which is then the default
  */
-export async function loadRepositoryChoice(select, key, pick) {
+export async function loadRepositoryChoice(select, key, pick, { all } = {}) {
   const fill = (/** @type {string[]} */ listed) => {
     // What the select shows now wins, whether an earlier fill picked it or the person has since chosen another.
     const before = select.value;
-    if (!listed.length) select.replaceChildren(new Option("No repositories", ""));
-    else {
-      select.replaceChildren(
-        ...groupRepositories(listed).map(({ owner, repositories }) => {
-          const group = document.createElement("optgroup");
-          group.label = owner;
-          group.append(...repositories.map((r) => new Option(repositoryName(r), r)));
-          return group;
-        }),
-      );
-    }
+    select.replaceChildren(
+      ...(all === undefined ? [] : [new Option(all, "")]),
+      ...groupRepositories(listed).map(({ owner, repositories }) => {
+        const group = document.createElement("optgroup");
+        group.label = owner;
+        group.append(...repositories.map((r) => new Option(repositoryName(r), r)));
+        return group;
+      }),
+    );
+    if (!listed.length && all === undefined) select.replaceChildren(new Option("No repositories", ""));
     const wanted = [before, new URLSearchParams(location.search).get("repository") ?? "", recall(key) ?? ""].find((w) => w && listed.some((r) => sameName(r, w)));
-    const choice = listed.find((r) => sameName(r, wanted ?? "")) ?? listed[0] ?? "";
+    const choice = listed.find((r) => sameName(r, wanted ?? "")) ?? (all === undefined ? (listed[0] ?? "") : "");
     select.value = choice;
     if (choice !== before) pick(choice);
   };

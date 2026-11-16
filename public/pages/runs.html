@@ -3,10 +3,22 @@
   <section class="list-pane" aria-labelledby="runs-heading">
     <div class="page-head">
       <h2 id="runs-heading">Runs</h2>
+      <button type="button" id="run-filter-button" class="icon quiet" aria-label="Filter runs" title="Filter runs"><svg aria-hidden="true"><use href="/icons.svg#list-filter"></use></svg></button>
     </div>
-    <div class="list-filter"><select id="run-repository" aria-label="Repository"><option value="">Loading repositories…</option></select></div>
+    <div id="run-filters" class="popover-panel">
+      <div class="field">
+        <label for="run-repository">Repository</label>
+        <select id="run-repository"><option value="">All repositories</option></select>
+      </div>
+      <div class="field">
+        <label for="run-filter">Search</label>
+        <input id="run-filter" type="search" placeholder="Workflow, branch or status" autocomplete="off" data-1p-ignore />
+      </div>
+    </div>
     <ul id="run-list" class="pick-list"></ul>
+    <p id="runs-none" class="empty small" hidden>No matches</p>
     <p id="runs-empty" class="empty small" hidden>No runs yet</p>
+    <p id="runs-unavailable" class="empty small" hidden></p>
   </section>
   <section class="detail-pane idle" id="detail" aria-live="polite"></section>
 </main>

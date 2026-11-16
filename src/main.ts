@@ -1,6 +1,7 @@
 import { createApp } from "./app";
 import { ConfigError, loadConfig } from "./config";
-import { DEMO_RELEASE_REPOSITORIES, FakeGitHub } from "./fake-github";
+import { seedDemo } from "./demo";
+import { FakeGitHub } from "./fake-github";
 import { Logger } from "./log";
 
 const log = new Logger();
@@ -22,8 +23,7 @@ if (config.fakeGitHub) {
 }
 
 const app = createApp({ config, log });
-// A new demo database opens with something on the Releases page.
-if (fake && !app.store.listReleaseRepositories().length) for (const r of DEMO_RELEASE_REPOSITORIES) app.store.addReleaseRepository(r, Date.now());
+if (fake) seedDemo(app.store, fake, Date.now());
 const server = Bun.serve({ hostname: config.host, port: config.port, fetch: app.fetch, maxRequestBodySize: 1 << 20 });
 log.info("Listening", { version: config.version, url: `http://${config.host}:${server.port}`, database: config.dbPath });
 

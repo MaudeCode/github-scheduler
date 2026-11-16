@@ -28,9 +28,6 @@ type IssuedToken = { installation: number; repositories?: string[]; permissions:
  * shows exists somewhere: see `seedDemo`.
  */
 export const DEMO_REPOSITORIES = ["example-org/api", "example-org/web", "example-org/mobile", "acme-labs/site", "acme-labs/docs"];
-/** The demo repositories put on the Releases page of a new demo database. */
-export const DEMO_RELEASE_REPOSITORIES = DEMO_REPOSITORIES.slice(0, 4);
-
 /** A workflow as the Actions API lists it. `content` is the file in `.github/workflows`; absent for dynamic workflows. */
 export type FakeWorkflow = { name: string; path: string; state?: string; content?: string };
 export type FakeRefs = { defaultBranch: string; branches: string[]; tags: string[] };

@@ -43,9 +43,10 @@ function workflowView(a: AttemptRow) {
 }
 
 /** A GitHub run as the API shows it. `active` says whether it can still change, so a page knows to keep following it. */
-export function runView(r: WorkflowRun) {
+export function runView(r: WorkflowRun, repository: string) {
   return {
     id: r.id,
+    repository,
     workflow: r.name,
     title: r.title,
     event: r.event,

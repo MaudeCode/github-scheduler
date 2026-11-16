@@ -148,7 +148,7 @@ function renderDetail() {
     const all = el("a", "All runs");
     all.href = `/runs?${new URLSearchParams({ repository })}`;
     const list = el("ul", undefined, "pick-list flush");
-    list.append(...v.runs.map((/** @type {any} */ run) => runItem(run, repository).li));
+    list.append(...v.runs.map((/** @type {any} */ run) => runItem(run).li));
     const none = !v.latest ? "" : Date.now() < awaitRunsUntil ? `Waiting for GitHub to start ${v.latest.tag}'s runs…` : `${v.latest.tag} started no runs`;
     return [...block(v.latest ? `Runs for ${v.latest.tag}` : "Runs", all).children, ...(v.runs.length ? [list] : [el("p", none, "muted small")])];
   });

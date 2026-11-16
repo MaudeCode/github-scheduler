@@ -42,9 +42,9 @@ export function pickItem({ status, name, sub, lead, trail = "", off = false, hre
   return { li, a };
 }
 
-/** A run as a pick-list row: workflow, title and event, start time and branch or tag. @param {any} r @param {string} repository */
-export const runItem = (r, repository) =>
-  pickItem({ status: r.badge, name: r.workflow ?? `Run ${r.id}`, sub: `${r.title ?? ""} · ${r.event}`, lead: relativeEl(r.createdAt), trail: r.branch ?? "", href: runHref(repository, r.id) });
+/** A run as a pick-list row: workflow, title and event, start time and branch or tag. @param {any} r a run view @param {boolean} [withRepository] say which repository, in a list across several */
+export const runItem = (r, withRepository = false) =>
+  pickItem({ status: r.badge, name: r.workflow ?? `Run ${r.id}`, sub: `${withRepository ? r.repository : (r.title ?? "")} · ${r.event}`, lead: relativeEl(r.createdAt), trail: r.branch ?? "", href: runHref(r.repository, r.id) });
 
 /** A list still loading: placeholder rows in an `ol.rows` or a flush `ul.pick-list`. @param {"rows" | "pick-list flush"} kind @param {number} n */
 export function skeletonList(kind, n) {

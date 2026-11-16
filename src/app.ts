@@ -2,7 +2,7 @@ import { readdirSync } from "node:fs";
 import { extname, join } from "node:path";
 import { Auth, mintTokenSecret, type Identity, type Principal } from "./auth";
 import type { Config } from "./config";
-import { GitHubClient, GitHubError, LOG_LIMIT_BYTES } from "./github";
+import { GitHubClient, GitHubError, LOG_LIMIT_BYTES, type WorkflowRun } from "./github";
 import { Logger } from "./log";
 import { createMcp } from "./mcp";
 import { CALLBACK_PATH, Oidc } from "./oidc";
@@ -52,6 +52,12 @@ function signedInDocument(returnTo: string): string {
 const HEARTBEAT_MS = 5_000;
 const HISTORY_LIMIT = 100;
 const RUNS_LIMIT = 30;
+/** Across every repository: how many runs are listed, and how many of each repository's newest are considered. */
+const ALL_RUNS_LIMIT = 50;
+const RUNS_PER_REPOSITORY = 10;
+/** How long a repository's recent runs are reused for the all-repositories list: briefly while one is running, a minute otherwise. */
+const RECENT_RUNS_MS = 60_000;
+const ACTIVE_RUNS_MS = 8_000;
 /** Job logs downloading at once. Each holds up to LOG_LIMIT_BYTES, so this bounds their memory. */
 const LOG_DOWNLOADS = 4;
 const encoder = new TextEncoder();
@@ -202,6 +208,35 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     }
   }
 
+  const recent = new Map<string, { at: number; runs: WorkflowRun[] }>();
+  /** A repository's newest runs for the all-repositories list, reused briefly so that list costs GitHub about one call per repository a minute. */
+  // ponytail: a fixed TTL per repository; conditional requests (a 304 costs no rate limit) if the App covers many more repositories.
+  async function recentRuns(repository: string): Promise<WorkflowRun[]> {
+    const kept = recent.get(repository);
+    const ttl = kept?.runs.some((r) => r.status !== "completed") ? ACTIVE_RUNS_MS : RECENT_RUNS_MS;
+    if (kept && now() - kept.at < ttl) return kept.runs;
+    const runs = await github.listRuns(repository, { limit: RUNS_PER_REPOSITORY });
+    recent.set(repository, { at: now(), runs });
+    return runs;
+  }
+
+  /** The newest runs across every repository this caller can reach. A repository GitHub would not answer for is named, not fatal. */
+  async function allRuns(principal: Principal, limit: number) {
+    let repositories: string[];
+    try {
+      repositories = await github.installedRepositories();
+    } catch (err) {
+      log.warn(REPOSITORIES_UNAVAILABLE, { error: err });
+      throw new HttpError(503, { error: REPOSITORIES_UNAVAILABLE });
+    }
+    if (principal.kind === "token") repositories = repositories.filter((r) => inRepositories(principal.token, r));
+    const lists = await Promise.all(repositories.map((r) => recentRuns(r).then((runs) => runs.map((run) => runView(run, r)), () => null)));
+    const unavailable = repositories.filter((_, i) => lists[i] === null);
+    if (repositories.length && unavailable.length === repositories.length) throw new HttpError(502, { error: "Could not load workflow runs from GitHub" });
+    const runs = lists.flatMap((l) => l ?? []).sort((a, b) => (b.createdAt ?? "").localeCompare(a.createdAt ?? "") || b.id - a.id);
+    return { repository: null, runs: runs.slice(0, limit), unavailable };
+  }
+
   /** What releasing a repository would start from: its head, latest release, what is unreleased, and that release's runs. */
   async function releaseView(repository: string) {
     const state = await fromGitHub("the repository's releases", () => github.releaseState(repository));
@@ -220,7 +255,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       commits: unreleased?.commits ?? [],
       compareUrl: latest && `${state.htmlUrl}/compare/${encodeURIComponent(latest)}...${state.head.sha}`,
       next: nextReleases(latest),
-      runs: runs.map(runView),
+      runs: runs.map((r) => runView(r, repository)),
     });
   }
 
@@ -261,6 +296,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       if (commit !== sha) throw alreadyAt(commit ?? "an unknown commit");
       return json({ release });
     }
+    recent.delete(repository); // Its release run should show in the all-repositories list at once.
     log.info("Release tag created", { repository, tag, sha, by: principal.kind === "token" ? `token ${principal.token.name}` : "operator" });
     return json({ release }, 201);
   }
@@ -518,12 +554,17 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       return json({ workflows: workflows.map((w) => ({ ...w, value: workflowReference(w.file, w.id) })), filtered });
     }
 
+    if (resource === "runs" && parts.length === 1 && method === "GET" && !url.searchParams.get("repository")?.trim()) {
+      authorize(principal, "runs");
+      return json(remember("runs", "", await allRuns(principal, limitParam(url, ALL_RUNS_LIMIT, 100))));
+    }
+
     if (resource === "runs" && parts.length === 1 && method === "GET") {
       const repository = await repositoryFor(principal, "runs", url);
       const filter = Object.fromEntries(["workflow", "branch", "event"].map((k) => [k, url.searchParams.get(k)?.trim() || undefined]));
       const limit = limitParam(url, RUNS_LIMIT, 100);
       const runs = await fromGitHub("workflow runs", () => github.listRuns(repository, { ...filter, limit }));
-      const answer = { repository, runs: runs.map(runView) };
+      const answer = { repository, runs: runs.map((r) => runView(r, repository)) };
       // Only the plain list is what the page opens on.
       return json(url.searchParams.size === 1 ? remember("runs", repository, answer) : answer);
     }
@@ -532,7 +573,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       const repository = await repositoryFor(principal, "runs", url);
       const runId = id(rawId);
       const [run, jobs] = await fromGitHub("the run", () => Promise.all([github.getRun(repository, runId), github.listJobs(repository, runId)]), "Run not found");
-      return json({ repository, run: runView(run), jobs: jobs.map(jobView) });
+      return json({ repository, run: runView(run, repository), jobs: jobs.map(jobView) });
     }
 
     if (resource === "jobs" && parts.length === 3 && action === "log" && method === "GET") {

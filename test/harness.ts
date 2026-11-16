@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp, type App } from "../src/app";
 import { loadConfig } from "../src/config";
-import { DEMO_RELEASE_REPOSITORIES, FakeGitHub } from "../src/fake-github";
+import { seedDemo } from "../src/demo";
+import { FakeGitHub } from "../src/fake-github";
 import { Logger } from "../src/log";
 
 export const OPERATOR_TOKEN = "op-token-0123456789abcdef";
@@ -52,7 +53,7 @@ export function harness(opts: { start?: string; realTime?: boolean; repositories
     return app;
   };
   let app = start();
-  if (opts.demo) for (const r of DEMO_RELEASE_REPOSITORIES) app.store.addReleaseRepository(r, now());
+  if (opts.demo) seedDemo(app.store, fake, now());
 
   async function call(method: string, path: string, body?: unknown, headers: Record<string, string> = {}) {
     const res = await app.fetch(

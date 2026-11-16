@@ -30,12 +30,13 @@ export function splitPage({ param, back, render, changed, params }) {
     render();
   }
 
-  /** @param {string | number | null} id @param {boolean} [push] */
-  function choose(id, push = false) {
+  /** @param {string | number | null} id @param {boolean} [push] @param {boolean} [animate] false when the list itself is changing under an open control, such as its filter */
+  function choose(id, push = false, animate = true) {
     selected = id === null ? null : String(id);
     changed?.(selected, false);
     syncUrl(push);
-    transition(draw);
+    if (animate) transition(draw);
+    else draw();
   }
 
   window.addEventListener("popstate", () => {

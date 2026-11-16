@@ -101,3 +101,30 @@ test("at most four job logs download at once; the next request is told to retry"
   h.fake.holdLogs = false;
   expect((await log()).status).toBe(200);
 });
+
+test("with no repository, the newest runs of every reachable repository are listed, reusing each repository's answer for a minute", async () => {
+  h = harness();
+  const older = h.fake.addRun({ repository: REPOS[0], workflow: "ci.yml", event: "push", ref: "main", status: "completed", conclusion: "success", createdAt: h.clock.t });
+  h.clock.advance(MINUTE);
+  const newer = h.fake.addRun({ repository: REPOS[1], workflow: "ci.yml", event: "push", ref: "main", status: "completed", conclusion: "failure", createdAt: h.clock.t });
+  const all = await h.call("GET", "/api/runs");
+  expect(all.body.runs.map((r: { id: number; repository: string }) => [r.id, r.repository])).toEqual([[newer.id, REPOS[1]], [older.id, REPOS[0]]]);
+  expect(all.body.unavailable).toEqual([]);
+
+  // Nothing is running, so within the minute GitHub is not asked again; after it, a new run shows.
+  const asked = h.fake.requests.length;
+  await h.call("GET", "/api/runs");
+  expect(h.fake.requests).toHaveLength(asked);
+  const latest = h.fake.addRun({ repository: REPOS[0], workflow: "ci.yml", event: "push", ref: "main", status: "in_progress", conclusion: null, createdAt: h.clock.t });
+  h.clock.advance(MINUTE);
+  expect((await h.call("GET", "/api/runs")).body.runs[0].id).toBe(latest.id);
+  // A repository with a run in progress is read again within seconds, so the run can be followed.
+  h.clock.advance(10_000);
+  h.fake.completeRun(latest.id);
+  expect((await h.call("GET", "/api/runs")).body.runs[0].active).toBe(false);
+
+  // A token sees only its repositories.
+  const secret = (await h.call("POST", "/api/tokens", { name: "one", permissions: { runs: true }, repositories: [REPOS[1]] })).body.secret;
+  const scoped = await h.call("GET", "/api/runs", undefined, { authorization: `Bearer ${secret}` });
+  expect(scoped.body.runs.map((r: { repository: string }) => r.repository)).toEqual([REPOS[1]]);
+});

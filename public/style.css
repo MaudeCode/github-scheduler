@@ -152,6 +152,11 @@ main { min-width: 0; display: flex; flex-direction: column; }
 .pick-list .next.off { color: var(--fg-faint); }
 .list-pane .empty { padding: var(--space-6) var(--space-4); }
 .list-filter { padding: 0 var(--space-4) var(--space-2); }
+/* A panel opened under its button (`attachPopover`), such as a list's filters. */
+.popover-panel { position: fixed; inset: auto; margin: 0; width: min(300px, calc(100vw - 16px)); padding: var(--space-4); border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg-raised); color: var(--fg); box-shadow: var(--shadow-pop); }
+.popover-panel .field:first-child { margin-top: 0; }
+/* An icon button whose setting is in effect, such as a filter that is narrowing the list. */
+button.icon.active { color: var(--accent); background: var(--accent-soft); }
 .list-filter input { min-height: 32px; font-size: var(--text-sm); }
 
 .detail-pane { min-width: 0; padding: var(--space-5) var(--space-6) var(--space-7); max-width: 900px; width: 100%; }

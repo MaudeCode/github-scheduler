@@ -85,7 +85,7 @@ const TOOLS: Record<string, Tool> = {
   },
   list_runs: {
     route: "GET /api/runs",
-    description: "Recent workflow runs in a repository, newest first, of every workflow and event unless filtered. Needs the runs permission.",
+    description: "Recent workflow runs, newest first: of one repository (every workflow and event unless filtered), or with no repository the newest across every repository this token can reach, where the filters do not apply. Needs the runs permission.",
     properties: {
       repository: REPOSITORY,
       workflow: { type: "string", description: "Only this workflow: its file name or ID" },
@@ -93,7 +93,6 @@ const TOOLS: Record<string, Tool> = {
       event: { type: "string", description: "Only runs started by this event, such as push or workflow_dispatch" },
       limit: { type: "integer", minimum: 1, maximum: 100, description: "Defaults to 30" },
     },
-    required: ["repository"],
     readOnly: true,
   },
   get_run: { route: "GET /api/runs/:id", description: "One workflow run with its jobs and their steps. Needs the runs permission.", ...inRepository },

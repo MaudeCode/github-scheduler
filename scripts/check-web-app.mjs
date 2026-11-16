@@ -63,8 +63,22 @@ try {
             await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 0, right: 0, bottom: 0, left: 0 } });
           }
           if (path === "/runs") {
+            // Runs of every repository; the one filter button holds the search box and the repository picker.
+            await page.locator("#run-list a", { hasText: "example-org/web" }).first().waitFor();
+            const listTop = (await page.locator("#run-list").boundingBox()).y;
+            await page.locator("#run-filter-button").click();
+            const panel = await page.locator("#run-filters").boundingBox();
+            assert(panel && panel.x >= 0 && panel.x + panel.width <= width, `${engine} ${width}: the filter panel is on screen`);
+            assert.equal((await page.locator("#run-list").boundingBox()).y, listTop, `${engine} ${width}: opening the filters moves nothing`);
+            await page.locator("#run-filter").fill("failure");
+            assert((await page.locator("#run-list a").count()) > 0 && (await page.locator("#run-list a", { hasText: "example-org/web" }).count()) === 0, `${engine} ${width}: the search box narrows the runs`);
+            assert(await page.locator("#run-filter-button.active").count(), `${engine} ${width}: the button shows a filter is on`);
+            await page.locator("#run-filter").fill("");
             await page.locator("#run-repository").selectOption("example-org/api");
-            await page.locator("#run-list a").first().waitFor();
+            await page.locator("#run-list a", { hasText: "CI on main" }).first().waitFor();
+            await page.waitForTimeout(250);
+            await page.screenshot({ path: `${out}/${engine}-${width}-run-filters.png` });
+            await page.keyboard.press("Escape");
           }
           if (path === "/releases") await page.locator("#release-list strong", { hasText: "v1.4" }).waitFor();
           await page.screenshot({ path: `${out}/${engine}-${width}-${path.slice(1) || "schedules"}.png`, fullPage: true });
@@ -94,6 +108,7 @@ try {
             assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${engine} ${width} /runs: run detail overflows`);
             await page.evaluate(() => scrollTo(0, 0)); // A full-page capture draws the sticky bar where the page was scrolled to.
             await page.screenshot({ path: `${out}/${engine}-${width}-run-detail.png`, fullPage: true });
+            await page.evaluate(() => localStorage.removeItem("runs.repository")); // The next visit starts unfiltered again.
             continue;
           }
           await page.locator(path === "/" ? "#new-schedule" : "#new-token").click();
@@ -152,8 +167,8 @@ try {
         await page.locator("#d-runs a").first().waitFor();
         assert.match(await page.locator("#d-hero .big").textContent(), /^v1\.4\.\d$/, `${engine}: a kept answer that no longer fits is replaced, not shown`);
         await page.goto(origin + "/runs");
-        await page.waitForFunction(() => document.querySelector("#run-repository").value.startsWith("acme-labs/"));
-        await page.waitForResponse((r) => r.url().includes("/api/runs?") && r.ok());
+        await page.waitForFunction(() => document.querySelector("#run-repository").value === "" && document.querySelector("#run-repository optgroup"));
+        await page.locator("#run-list a").first().waitFor();
         await page.waitForTimeout(300);
         assert.equal(await page.locator("#status:popover-open").count(), 0, `${engine}: a remembered repository that is gone raises no error`);
         h.fake.latencyMs = 0;
