@@ -163,9 +163,15 @@ main { min-width: 0; display: flex; flex-direction: column; }
 .pick-list .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--tone, var(--neutral)); }
 .pick-list .name { font-weight: 500; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pick-list .sub { grid-column: 2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pick-list .next { grid-column: 3; grid-row: 1 / span 2; font-size: var(--text-sm); color: var(--fg-muted); white-space: nowrap; text-align: right; }
-.pick-list .next strong { display: block; color: var(--fg); font-weight: 500; }
+/* The right side never takes more than two fifths of the row, so the name keeps its room whatever is put there. */
+.pick-list .next { grid-column: 3; grid-row: 1 / span 2; max-width: 40cqw; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: var(--text-sm); color: var(--fg-muted); white-space: nowrap; text-align: right; }
+.pick-list { container-type: inline-size; }
+.pick-list .next strong { display: block; overflow: hidden; text-overflow: ellipsis; color: var(--fg); font-weight: 500; }
 .pick-list .next.off { color: var(--fg-faint); }
+/* A run's row: the name has the first line but for a short time; where it ran has all of the second. */
+.pick-list a.run-row { grid-template-columns: 10px minmax(0, 1fr) auto; }
+.pick-list .run-row .ago { grid-column: 3; grid-row: 1; font-size: var(--text-xs); color: var(--fg-muted); white-space: nowrap; }
+.pick-list .run-row .sub { grid-column: 2 / -1; }
 .list-pane .empty { padding: var(--space-6) var(--space-4); }
 .list-filter { padding: 0 var(--space-4) var(--space-2); }
 /* A panel opened under its button (`attachPopover`), such as a list's filters. */
@@ -213,10 +219,19 @@ button.icon.active { color: var(--accent); background: var(--accent-soft); }
 .rows .dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--tone, var(--neutral)); }
 .rows .label { min-width: 0; overflow-wrap: anywhere; }
 
-/* A run's jobs: each a head line, its steps, and its log once asked for. */
-.job + .job { margin-top: var(--space-5); }
-.job .block-head { align-items: center; flex-wrap: wrap; }
-.job .block-head strong { font-weight: 600; margin-right: auto; overflow-wrap: anywhere; }
+/* A run's jobs: each folds to one line (dot, name and current step, result, time, log) and opens to its steps. */
+.job { border-bottom: 1px solid var(--line); }
+.job > summary { display: flex; align-items: center; gap: var(--space-3); margin: 0; min-height: 44px; cursor: pointer; list-style: none; }
+.job > summary::-webkit-details-marker { display: none; }
+.job > summary::before { content: ""; width: 6px; height: 6px; flex: none; margin: 0 2px; border-right: 1.5px solid var(--fg-muted); border-bottom: 1.5px solid var(--fg-muted); transform: rotate(-45deg); transition: transform 120ms; }
+.job[open] > summary::before { transform: rotate(45deg); }
+.job > summary:hover { background: color-mix(in srgb, var(--fg) 4%, transparent); }
+.job > summary .dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--tone, var(--neutral)); }
+.job > summary strong { font-weight: 500; margin-right: auto; min-width: 0; overflow-wrap: anywhere; }
+.job > summary strong .sub { font-weight: 400; margin-top: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job > .rows { margin: 0 0 var(--space-3) 26px; }
+.job > .rows li:last-child { border-bottom: 0; }
+.job > p { margin: 0 0 var(--space-3) 26px; }
 .log { margin-top: var(--space-3); padding: var(--space-3); max-height: 60vh; overflow: auto; white-space: pre; overflow-wrap: normal; font-size: var(--text-xs); line-height: 1.5; background: var(--bg-sunken); border: 1px solid var(--line); border-radius: var(--radius); }
 
 /* 5. Timeline: dispatches in order, newest first ---------------------------------------------- */
@@ -224,7 +239,7 @@ button.icon.active { color: var(--accent); background: var(--accent-soft); }
 .day h3 { position: sticky; top: 0; z-index: 1; padding: 6px 0; background: var(--bg); border-bottom: 1px solid var(--line); }
 .timeline { list-style: none; margin: 0; padding: 0; }
 /* Every track has a set width or share, none sized by its content, so the columns line up from row to row and day to day. */
-.timeline li { display: grid; grid-template-columns: 64px 16px minmax(0, 1.2fr) minmax(0, 1.6fr) 84px minmax(0, 1fr) 116px; column-gap: var(--space-3); align-items: center; padding: 6px 0; position: relative; }
+.timeline li { display: grid; grid-template-columns: 64px 16px minmax(0, 1.2fr) minmax(0, 1.6fr) 13ch minmax(0, 1fr) 116px; column-gap: var(--space-3); align-items: center; padding: 6px 0; position: relative; }
 .timeline .row-action-group { justify-self: end; }
 .timeline li::before { content: ""; position: absolute; left: 71px; top: 0; bottom: 0; width: 2px; background: var(--line); }
 .timeline li:first-child::before { top: 50%; }
@@ -237,7 +252,8 @@ button.icon.active { color: var(--accent); background: var(--accent-soft); }
 .timeline .who .name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
 .timeline .what, .timeline .result { min-width: 0; }
 .timeline .what .sub, .timeline .result .sub { overflow-wrap: anywhere; }
-.timeline .run { white-space: nowrap; }
+/* Wide enough for a run number as GitHub now numbers them (eleven digits), and cut short past that, never run into what follows. */
+.timeline .run { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .timeline .row-action-group { display: inline-flex; gap: 2px; }
 .timeline .row-action-group button { border-color: transparent; background: transparent; color: var(--fg-muted); }
 .timeline .row-action-group button:hover { background: var(--bg-sunken); color: var(--fg); }
@@ -398,6 +414,12 @@ label.check { display: flex; align-items: center; gap: var(--space-2); margin: v
 
 /* 10. Dialogs --------------------------------------------------------------------------------- */
 dialog { padding: 0; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--bg-raised); color: var(--fg); width: min(720px, calc(100% - 32px)); max-height: calc(100dvh - 32px); box-shadow: var(--shadow-modal); }
+/* A question before an action: the same frame, narrower. Its submit is red when it destroys something. */
+dialog.confirm { width: min(440px, calc(100% - 32px)); }
+dialog.confirm .dialog-body { padding-top: var(--space-4); }
+dialog.confirm .dialog-body p { color: var(--fg-muted); }
+button.primary.danger-fill { background: var(--error); border-color: var(--error); color: var(--bg); }
+button.primary.danger-fill:hover { background: color-mix(in srgb, var(--error) 85%, var(--fg)); border-color: transparent; }
 dialog::backdrop { background: rgb(10 12 14 / 0.45); }
 dialog form, dialog .dialog-body-wrap { display: flex; flex-direction: column; max-height: calc(100dvh - var(--dialog-gap, 32px) - 2px); }
 .dialog-head { display: flex; flex: none; align-items: center; justify-content: space-between; gap: var(--space-4); padding: var(--space-4) var(--space-5); border-bottom: 1px solid var(--line); }

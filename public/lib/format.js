@@ -20,6 +20,15 @@ export function relative(iso) {
   return seconds <= 0 ? "just now" : "in under a minute";
 }
 
+/** How long ago `iso` was, in a few characters for a narrow column: "now", "11m", "2h", "3d", "5w", "2y". @param {string} iso */
+export function ago(iso) {
+  const seconds = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+  /** @type {[string, number][]} */
+  const units = [["y", 31_536_000], ["w", 604_800], ["d", 86_400], ["h", 3600], ["m", 60]];
+  for (const [unit, size] of units) if (seconds >= size) return `${Math.trunc(seconds / size)}${unit}`;
+  return "now";
+}
+
 // The Repeat builder in the schedule editor writes one of these cron shapes; anything else is a custom expression.
 export const CRON_SHAPES = /** @type {const} */ ({
   hourly: /^(\d{1,2}) \* \* \* \*$/,

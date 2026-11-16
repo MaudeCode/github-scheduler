@@ -21,6 +21,7 @@ Every piece of shared UI has one implementation. Find it here and call it; if wh
 | Placeholder rows, a whole placeholder list | `skeletonItems`, `skeletonList` | `ui/list.js` |
 | Detail pane: head with actions, hero, facts, titled block | `detailHead`, `hero`, `factList`, `block` | `ui/detail.js` |
 | Dialog frame, dialog holding a form | `dialogChrome`, `formDialog` | `ui/dialog.js` |
+| A question before an action, a request for one value | `confirmAction`, `askFor` | `ui/confirm.js` |
 | Searchable dropdown | `Combobox` | `ui/combobox.js` |
 | A list's filters: the button, its panel of fields, the chips, the URL | `listFilters` | `ui/filters.js` |
 | A panel opened under its button | `attachPopover`, `markFilter` | `ui/popover.js` |
@@ -87,7 +88,7 @@ Page width `--page` is 1200 px, left aligned.
 
 ## Runs page
 
-A split page. The list pane holds the repository `select` (organizations as `optgroup`s, the last choice remembered per browser) and a `.pick-list` of runs, newest first: a dot in the run's tone, the workflow name, the run title and event under it, and the relative start time with the branch or tag on the right. The detail pane: `.detail-head` (workflow name, run title, and "Open on GitHub" as the toolbar), `.facts` (Status, Event, Branch or tag, Commit, Started, Took or Running for, Attempt when retried), then the Jobs block. Each `.job` is a `.block-head` line (name, badge, duration, Show log or Hide log), its steps as `.rows` with a dot each, and its `pre.log` once opened. `?repository=&run=` holds the choice; on a wide screen the newest run shows until one is chosen.
+A split page. The list pane holds the repository `select` (organizations as `optgroup`s, the last choice remembered per browser) and a `.pick-list` of runs, newest first, each a `.run-row` (`runItem`): on the first line a dot in the run's tone, the workflow name with all the room there is, and how long ago it started in a few characters ("11m", "2h", "3d", the full time as its tooltip); on the second, across the whole row, where it ran (the repository, or the run title, then the branch or tag), cut short at the end. The right side of any other pick-list row is capped at two fifths of the row. The detail pane: `.detail-head` (workflow name, run title, and "Open on GitHub" as the toolbar), `.facts` (Status, Event, Branch or tag, Commit, Started, Took or Running for, Attempt when retried), then the Jobs block. The Jobs block says how they stand beside its title ("3 of 8 done · 1 failed · 2 running"). Each `.job` is a `details` folded to one line: a dot in its tone, its name with the step it is on while it runs, its badge, duration and the log button. Opened, it lists its steps as `.rows` with a dot each, and its `pre.log` once asked for. A failed job opens by itself; what someone opens or closes stays that way while the run is followed. `?repository=&run=` holds the choice; on a wide screen the newest run shows until one is chosen.
 
 ## Releases page
 
@@ -136,6 +137,9 @@ Radios for "All installed repositories (n)" or "Selected (n)", with the counts l
 Built by `dialogChrome` from a `<dialog data-title data-submit>` that holds only its content: `.dialog-head` (title, close icon), `.dialog-body` (scrolls), `.actions` (Cancel, then the primary action, right aligned). Width 720 px, `--radius-lg`, `--shadow-modal`.
 
 The header and actions do not shrink. The body scrolls within the dynamic safe content viewport. Touch inputs are at least 16 px to prevent focus zoom; permission radios use a 44 px label target.
+
+### Confirmation
+`confirmAction` and `askFor` open `dialog.confirm`, the dialog frame at 440 px: the action as a question for its title ("Delete Nightly?"), what follows from it as one muted paragraph, Cancel, and a submit that names the action, filled red (`.danger-fill`) when it destroys something. The browser's own `confirm()` and `prompt()` are never used.
 
 ### Schedule editor
 Name, then a **Workflow** section (organization, repository, workflow, branch or tag, inputs) and a **Timing** section (repeat builder and cron on the left, time zone and the next three runs on the right). The cron expression is read-only unless Repeat is Custom. `describeCron()` turns the four builder shapes into a sentence; anything else shows as code.

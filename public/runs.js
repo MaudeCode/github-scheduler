@@ -64,6 +64,7 @@ const split = splitPage({
   changed(id) {
     known(id);
     logs.clear();
+    opened.clear();
     void refresh();
   },
 });
@@ -92,11 +93,26 @@ function render() {
   renderDetail();
 }
 
-/** One job: its name, result and time, its steps, and its log once asked for. @param {any} job */
+/** Jobs opened or closed by hand, by job ID. The rest follow `opensByItself`. @type {Map<number, boolean>} */
+const opened = new Map();
+/** A job shows its steps without being asked when it failed, since that is what someone came to see. @param {any} job */
+const opensByItself = (job) => job.badge.tone === "error";
+
+/**
+ * One job, folded to a line: its name, what it is doing now, its result and how long it took. Opened, it lists its
+ * steps, and its log once asked for.
+ * @param {any} job
+ */
 function jobSection(job) {
-  const section = el("div", undefined, "job");
-  const head = el("div", undefined, "block-head");
-  head.append(el("strong", job.name), badge(job.badge), el("span", duration(job.startedAt, job.completedAt), "muted small"));
+  const section = el("details", undefined, "job");
+  section.open = opened.get(job.id) ?? (opensByItself(job) || logs.has(job.id));
+  section.addEventListener("toggle", () => opened.set(job.id, section.open));
+  const head = el("summary", undefined, "block-head");
+  // While a job runs, the step it is on says more than "in progress".
+  const current = job.status === "completed" ? null : job.steps.find((/** @type {any} */ s) => s.status === "in_progress");
+  const name = el("strong", job.name);
+  if (current) name.append(el("span", current.name, "sub"));
+  head.append(...toneDot(job.badge), name, badge(job.badge), el("span", duration(job.startedAt, job.completedAt), "muted small"));
   if (job.status === "completed") {
     head.append(
       logs.has(job.id)
@@ -106,6 +122,7 @@ function jobSection(job) {
             pre.tabIndex = 0;
             pre.setAttribute("aria-label", `Log of ${job.name}`);
             logs.set(job.id, pre);
+            opened.set(job.id, true);
             renderDetail();
             pre.scrollTop = pre.scrollHeight; // A failure is at the end.
           }, "quiet"),
@@ -121,6 +138,17 @@ function jobSection(job) {
   );
   section.append(head, ...(job.steps.length ? [steps] : [el("p", job.badge.label, "muted small")]), ...(logs.has(job.id) ? [/** @type {HTMLPreElement} */ (logs.get(job.id))] : []));
   return section;
+}
+
+/** How the jobs stand, in a line: "3 of 8 done · 1 failed · 2 running". @param {any[]} jobs */
+function tally(jobs) {
+  const count = (/** @type {string} */ tone) => jobs.filter((j) => j.badge.tone === tone).length;
+  const done = jobs.filter((j) => j.status === "completed").length;
+  const parts = [`${done} of ${jobs.length} done`];
+  if (count("error")) parts.push(`${count("error")} failed`);
+  const running = jobs.filter((j) => j.status === "in_progress").length;
+  if (running) parts.push(`${running} running`);
+  return parts.join(" · ");
 }
 
 function renderDetail() {
@@ -149,7 +177,7 @@ function renderDetail() {
     if (run.attempt > 1) fact("Attempt", [String(run.attempt)]);
 
     const content = !jobs ? [skeletonList("rows", 3)] : jobs.length ? jobs.map(jobSection) : [el("p", "No jobs yet", "muted small")];
-    return [back, detailHead(run.workflow ?? `Run ${run.id}`, run.title ?? "", githubLink(run.htmlUrl)), facts, block("Jobs", undefined, ...content)];
+    return [back, detailHead(run.workflow ?? `Run ${run.id}`, run.title ?? "", githubLink(run.htmlUrl)), facts, block("Jobs", jobs?.length ? el("span", tally(jobs), "muted small") : undefined, ...content)];
   });
 }
 

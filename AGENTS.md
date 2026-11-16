@@ -33,6 +33,7 @@ bun run dev                # http://localhost:8080, token demo-operator-token, r
 - **Every state is drawn**: loading is a skeleton in the shape of the content (`skeletonItems`, `skeletonList`, `bone`), empty is one line and the action, an error names the cause. "Empty" is shown only after a load says so.
 - **Paint what is known first**: the server embeds what it has in the page (`data` in `PAGES`, `src/app.ts`), the browser keeps its last answer (`recall`/`keep`), and fresh data replaces it through `show()`, which leaves the DOM alone when nothing changed.
 - **Messages go through `notify()`**; it floats, so nothing below it moves.
+- **Questions go through `confirmAction()` and `askFor()`** (`ui/confirm.js`), the site's own dialog. The browser's `confirm()`, `prompt()` and `alert()` are not used.
 - **Icons are sprite symbols** (`public/icons.svg`, used with `svgIcon(name)` or `<use href="/icons.svg#name">` in a page fragment). The server inlines the sprite.
 - **Status colours and labels come from the server** (`src/projection.ts`); the browser renders the `{ label, tone }` it is given.
 

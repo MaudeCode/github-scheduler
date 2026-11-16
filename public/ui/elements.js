@@ -1,6 +1,6 @@
 // @ts-check
 // The smallest pieces every component is made of: elements, icons buttons, badges, placeholders, and updating without churn.
-import { relative, runHref } from "../lib/format.js";
+import { ago, relative, runHref, when } from "../lib/format.js";
 import { notify } from "./notify.js";
 
 /** @param {string} id */
@@ -47,10 +47,19 @@ export function relativeEl(iso, className) {
   return node;
 }
 
+/** The same in a few characters ("11m"), for a narrow column; the full moment is its tooltip. @param {string} iso @param {string} [className] */
+export function agoEl(iso, className) {
+  const node = el("span", ago(iso), className);
+  node.dataset.ago = iso;
+  node.title = when(iso);
+  return node;
+}
+
 /** Re-render every relative time on the page once a minute, so "in 10 minutes" does not go stale between changes. */
 export function tick() {
   setInterval(() => {
     for (const node of document.querySelectorAll("[data-rel]")) node.textContent = relative(/** @type {HTMLElement} */ (node).dataset.rel ?? null);
+    for (const node of document.querySelectorAll("[data-ago]")) node.textContent = ago(/** @type {HTMLElement} */ (node).dataset.ago ?? "");
   }, 60_000);
 }
 

@@ -1,4 +1,5 @@
 // @ts-check
+import { confirmAction } from "./ui/confirm.js";
 import { block, detailHead, hero } from "./ui/detail.js";
 import { pickItem } from "./ui/list.js";
 import { splitPage } from "./ui/split.js";
@@ -98,7 +99,7 @@ function renderDetail() {
   const actions = [
     button("Edit", "pencil", async () => openEditor(t)),
     button("Regenerate", "rotate-ccw", async () => {
-      if (!confirm(`Regenerate “${t.name}”? Its current token stops working immediately.`)) return;
+      if (!(await confirmAction({ title: `Regenerate ${t.name}?`, body: "Its current secret stops working at once. The new one is shown once.", action: "Regenerate", danger: true }))) return;
       const { token, secret } = await api("POST", `/api/tokens/${t.id}/regenerate`);
       showSecret(token.name, secret);
       await refresh();
@@ -107,7 +108,7 @@ function renderDetail() {
       "Revoke",
       "ban",
       async () => {
-        if (!confirm(`Revoke “${t.name}”? Its current token stops working immediately. Schedules it created keep running.`)) return;
+        if (!(await confirmAction({ title: `Revoke ${t.name}?`, body: "Its secret stops working at once. Schedules it created keep running.", action: "Revoke", danger: true }))) return;
         await api("DELETE", `/api/tokens/${t.id}`);
         notify(`Revoked ${t.name}`);
         split.choose(null);
