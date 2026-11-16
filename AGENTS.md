@@ -1,0 +1,52 @@
+# Working in this repository
+
+GitHub Scheduler is one Bun process: API, web UI and scheduler loop over SQLite. No framework and no build step; the browser runs the files in `public/` as ES modules under a `default-src 'self'` CSP.
+
+## Validate every change
+
+Run all three before calling anything done. CI runs the same and blocks merge.
+
+```sh
+bun run typecheck
+bun test
+bun run check:web          # every page, six viewports, Chromium and WebKit, against a slow fake GitHub
+```
+
+To look at the app, use the fake GitHub engine. It needs no credentials and reaches nothing real:
+
+```sh
+bun run dev                # http://localhost:8080, token demo-operator-token, restarts on edits
+```
+
+`bun run dev` serves the **demo world** (`FakeGitHub.demo()` in `src/fake-github.ts`): five repositories that between them hold every state the UI draws, with each GitHub answer delayed 250 ms so loading shows as it does in production. Set `FAKE_GITHUB_LATENCY_MS` to change the delay. Tests reach the same engine through `harness()` in `test/harness.ts` (`harness({ demo: true })` for the demo world). When a change needs GitHub to behave a new way, teach `FakeGitHub` that behaviour and its `seedDemo()` that state; a fixture built inside one test or script is a state the next change will not see.
+
+**Slow is the default.** A page that looks right against an instant GitHub has not been looked at. Judge loading, empty and error states at the 250 ms delay.
+
+## Web UI: compose, then build
+
+`DESIGN.md` is the specification. Its **Component map** names the module and function for every piece of UI. Before writing markup, find the piece there and call it.
+
+- **Shared UI comes from `public/ui/`**, data and lifecycle from `public/lib/`. A page file (`public/<page>.js`) holds what only that page knows. When two pages need the same thing, it moves to `ui/` or `lib/` in that change, and `DESIGN.md` gains its line.
+- **A list-and-detail page is a `splitPage`** (`ui/split.js`): it owns the choice, the URL, history, the phone's back button and the wide-screen default. Rows are `pickItem`.
+- **Every state is drawn**: loading is a skeleton in the shape of the content (`skeletonItems`, `skeletonList`, `bone`), empty is one line and the action, an error names the cause. "Empty" is shown only after a load says so.
+- **Paint what is known first**: the server embeds what it has in the page (`data` in `PAGES`, `src/app.ts`), the browser keeps its last answer (`recall`/`keep`), and fresh data replaces it through `show()`, which leaves the DOM alone when nothing changed.
+- **Messages go through `notify()`**; it floats, so nothing below it moves.
+- **Icons are sprite symbols** (`public/icons.svg`, used with `svgIcon(name)` or `<use href="/icons.svg#name">` in a page fragment). The server inlines the sprite.
+- **Status colours and labels come from the server** (`src/projection.ts`); the browser renders the `{ label, tone }` it is given.
+
+### Adding a page
+
+1. `public/pages/<name>.html`: the `<main>` and any `<dialog>`s, content only. The server supplies the document, sidebar, sprite and first-view data.
+2. `public/<name>.js`: imports from `lib/` and `ui/`, calls `start(load)` once.
+3. One entry in `PAGES` in `src/app.ts` (`name`, `label`, `icon`, `data`). The sidebar, title, script tag and the browser check pick it up from there.
+4. A section in `DESIGN.md`, and the page's states in the demo world.
+
+Done when `bun run check:web` passes with the new page in its output and you have looked at its screenshots at 382 px and 1440 px.
+
+## Server
+
+- Routes live in `api()` in `src/app.ts`. A route an API token may call is listed in `TOKEN_ROUTES`; a route for the operator alone calls `operatorOnly()`. A route about one repository starts with `repositoryFor(principal, permission, url)`.
+- GitHub is reached only through `GitHubClient` (`src/github.ts`), and its failures become responses through `fromGitHub()`.
+- Validation of request bodies lives in `src/validation.ts`; presentation state in `src/projection.ts`; SQL in `src/store.ts`, with schema changes appended to `MIGRATIONS`.
+- An MCP tool is a row in `TOOLS` (`src/mcp.ts`) naming its API route; it holds no logic.
+- A behaviour change comes with a test in `test/` that fails without it. `README.md` documents every route, permission, tool and setting, and changes in the same commit.

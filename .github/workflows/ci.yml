@@ -30,6 +30,27 @@ jobs:
       - run: bun run typecheck
       - run: bun test
 
+  web:
+    name: Browser checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile
+      - name: Install the browsers the pinned Playwright drives
+        run: bunx playwright-core install --with-deps chromium webkit
+      - name: Every page, at every viewport, against a slow fake GitHub
+        run: bun run check:web "$RUNNER_TEMP/web"
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser-check-screenshots
+          path: ${{ runner.temp }}/web
+          retention-days: 3
+
   docker:
     name: Docker (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
@@ -70,7 +91,7 @@ jobs:
   check:
     name: Checks
     if: always()
-    needs: [test, docker]
+    needs: [test, web, docker]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

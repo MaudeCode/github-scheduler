@@ -2,6 +2,35 @@
 
 The rules behind `public/style.css`. Every page uses the tokens and components below and nothing else. A new element starts by finding its sibling here; a new component is added to this file and to the stylesheet in the same change.
 
+## Component map
+
+Every piece of shared UI has one implementation. Find it here and call it; if what you need is missing, add it to the module it belongs in and add its line here in the same change. Pages (`public/<page>.js`) compose these and hold only what that page alone knows.
+
+| Piece | Call | Module |
+|---|---|---|
+| Element, icon, button with icon, text button | `el`, `svgIcon`, `button`, `textButton` | `ui/elements.js` |
+| Status badge, tone dot | `badge`, `toneDot` | `ui/elements.js` |
+| Link that leaves the site, "Open on GitHub" | `externalLink`, `githubLink` | `ui/elements.js` |
+| Relative time that stays current, moment cell | `relativeEl`, `moment` | `ui/elements.js` |
+| Placeholder bar while loading | `bone` | `ui/elements.js` |
+| Fill a node only when its data changed | `show` | `ui/elements.js` |
+| Change the page inside a transition | `transition` | `ui/elements.js` |
+| Notification | `notify` | `ui/notify.js` |
+| List-and-detail page: choice, URL, history, back, wide default | `splitPage` | `ui/split.js` |
+| Row of a pick list; a run as one | `pickItem`, `runItem` | `ui/list.js` |
+| Placeholder rows, a whole placeholder list | `skeletonItems`, `skeletonList` | `ui/list.js` |
+| Detail pane: head with actions, hero, facts, titled block | `detailHead`, `hero`, `factList`, `block` | `ui/detail.js` |
+| Dialog frame, dialog holding a form | `dialogChrome`, `formDialog` | `ui/dialog.js` |
+| Searchable dropdown | `Combobox` | `ui/combobox.js` |
+| Repository select grouped by organization, repository checkbox picker | `loadRepositoryChoice`, `repositoryPicker` | `ui/repositories.js` |
+| Table cell with its phone label, row actions | `cell`, `rowActions` | `ui/table.js` |
+| One dispatch on a timeline | `dispatchItem` | `ui/timeline.js` |
+| API call, page start and live reload, follow GitHub every 10 s | `api`, `start`, `refresh`, `following` | `lib/api.js` |
+| What the page showed last visit | `recall`, `keep` | `lib/api.js` |
+| Moments, durations, plurals, cron sentences, repository names | `when`, `relative`, `duration`, `plural`, `describeCron`, `repositoryName`, `repositoryOwner`, `groupRepositories` | `lib/format.js` |
+
+The server owns the document: `public/layout.html` is the one shell, `public/pages/<name>.html` holds a page's `<main>` and dialogs, and `PAGES` in `src/app.ts` lists the pages (the sidebar, titles and script tags come from it). Scripts and the stylesheet are linked under `/v/<version>/`, cached for good in a release.
+
 ## Principles
 
 - **When is the product.** A schedule's next run is the biggest thing on the screen, as a relative time. The cron is shown as a sentence first and an expression second.
@@ -10,6 +39,7 @@ The rules behind `public/style.css`. Every page uses the tokens and components b
 - **Text labels on primary actions, icons on the rest.** A button that creates, saves or runs says what it does. Secondary actions are icon buttons with a tooltip and accessible name, always visible beside what they act on.
 - **Nothing decorative.** No eyebrow labels, no subtitles that repeat the heading, no empty-state prose beyond the fact and the action.
 - **System fonts.** The CSP is `default-src 'self'`, so nothing is loaded from elsewhere.
+- **Never blank, never jumping.** What is known paints first: the server embeds what it has, the browser keeps its last answer, and fresh data replaces it in place. What is not known yet is a skeleton in the shape of the content. Nothing that appears later moves what is already on screen.
 
 ## Tokens
 
@@ -40,9 +70,11 @@ Page width `--page` is 1200 px, left aligned.
 
 - **Sidebar** `.side`: 220 px, sticky, full height, `--bg-side`. Brand on top, the five pages as icon-and-label links with the current one raised, and at the bottom the session label, sign out and version. Under 1100 px it becomes a content-sized top bar in a column flex shell, including unfolded landscape. Under 680 px only the current page keeps its label, and under 520 px the bar and the current link tighten their spacing so all five pages and sign-out fit 382 px with 44 px targets. The shared viewport uses `viewport-fit=contain`, so Safari owns the safe content rectangle. The shell does not add system insets again; the bar never stretches to fill spare height. Session metadata stays in the desktop sidebar.
 - **Widths that must work**: 382 px wide and 368 px tall are the floor (a foldable's outer display), 385 px is a foldable split-view column, and 951 × 585 is an unfolded foldable in landscape. Every phone layout is checked at those before it ships.
-- **Plain page** `.page`: heading row `.page-head` (an `h2` with an optional `.count`, and the page's one primary action or filter on the right), then content. History, Releases and Tokens.
-- **Split page** `.split`: a 320 px `.list-pane` beside a `.detail-pane`. Schedules and Runs. On a phone one pane shows at a time; `.has-selection` on the split picks the detail, and a `.back` button returns to the list.
-- **Status line** `#status`: one line under the heading, tinted accent-soft or error. Empty means hidden. Errors stay until replaced; confirmations fade after six seconds.
+- **Plain page** `.page`: heading row `.page-head` (an `h2` with an optional `.count`, and the page's one primary action or filter on the right), then content. History and Tokens.
+- **Split page** `.split`: a 320 px `.list-pane` beside a `.detail-pane`, run by `splitPage`. Schedules, Runs and Releases. On a phone one pane shows at a time; `.has-selection` on the split picks the detail, and a `.back` button returns to the list. Beside the list, the first item shows until one is chosen. The choice lives in the URL.
+- **Notification** `#status`, shown by `notify()`: a popover at the bottom centre of the screen, above the page and any open dialog, so nothing under it moves. An accent edge for confirmations, which go after six seconds; an error edge and text for errors, which stay until replaced or clicked.
+- **Loading**: `.bone` bars and `.skeleton` rows stand where content will be, at its size, and pulse gently. A region still loading is `aria-busy`. An empty state shows only once a load has said there is nothing.
+- **Transitions**: pages cross-fade over 140 ms with the sidebar held still (`@view-transition`), and choosing from a pick list fades the panes (`transition()`). Both are off under `prefers-reduced-motion`, and a browser without view transitions swaps at once.
 - **Relative times** are rendered by `relativeEl()` and re-rendered every minute by `tick()`, so "in 10 minutes" never goes stale between server changes.
 
 ## Schedules page
@@ -56,11 +88,11 @@ A split page. The list pane holds the repository `select` (organizations as `opt
 
 ## Releases page
 
-A plain page 900 px wide. The heading row holds the repository `select` (the same picker as Runs, remembered separately). Then `.facts` (Latest release, Head of the default branch with its short SHA, message and age, Unreleased commits linking to the comparison), the "Cut a release" block (a `.check-row` of Patch, Minor, Major and Custom radios, each showing its tag in muted code; a version field only for Custom; the one primary button naming the tag it will cut; a hint when nothing is unreleased), and the runs the latest tag started as a flush `.pick-list` built by the same `runItem()` as Runs. The cut asks for confirmation naming the branch, commit, message and tag.
+A split page. The list pane holds the repositories the operator added (the primary action "Add" opens the `repositoryPicker` in a dialog) as a `.pick-list`: a dot in the tone of the latest release run, the repository name with its owner under it, and on the right the latest version with "n unreleased" or "Up to date" under it. The detail pane, top to bottom: `detailHead` (name, owner and default branch, "Open on GitHub" and a Remove icon); the `hero` (Latest release, the tag at hero size, and how many commits are waiting); **Cut a release**, placed here so its controls stay where they are from one repository to the next: `.versions`, a row of outlined choices (Patch, Minor, Major, each with the tag it would cut, and Custom with its field inline), then the one primary button naming the tag, and beside it which commit it tags; **Unreleased**, the commits since the latest release as `.rows` (message, short SHA, age) with "Compare on GitHub"; and **Runs for vX.Y.Z**, the runs that tag started, as `runItem`s. The button is disabled until this visit has read the repository from GitHub.
 
 ## Timeline
 
-`.timeline` is an `ol` of dispatches, newest first, with a 2 px rail through a dot per item in the tone of its summary. Each item: time and trigger, the schedule name, the dispatch badge with its error or retry under it, the run link, the workflow result badge, and the review actions an unresolved attempt needs. `dispatchItem()` in `common.js` builds it; `{ compact: true }` drops the schedule name and stacks the badges for the detail pane. History groups items under `.day` headings (Today, Yesterday, then the date) that stick while scrolling, links each schedule name to its detail, and offers "Show older" while the page is full.
+`.timeline` is an `ol` of dispatches, newest first, with a 2 px rail through a dot per item in the tone of its summary. Each item: time and trigger, the schedule name, the dispatch badge with its error or retry under it, the run link, the workflow result badge, and the review actions an unresolved attempt needs. `dispatchItem()` builds it; `{ compact: true }` drops the schedule name and stacks the badges for the detail pane. History groups items under `.day` headings (Today, Yesterday, then the date) that stick while scrolling, links each schedule name to its detail, and offers "Show older" while the page is full.
 
 ## Components
 
@@ -68,7 +100,7 @@ A plain page 900 px wide. The heading row holds the repository `select` (the sam
 `.table-wrap > table`, for Tokens. Column headings are `--text-xs` muted, not uppercase. Rows separate with `--line`. First column has no left padding so text aligns with the heading. Cell helpers:
 
 - `.lead` first line of a cell at weight 500; `.sub` a muted second line.
-- `.when` a moment: relative time bold, absolute time under it, full timestamp as the title. Built by `moment()` in `common.js`.
+- `.when` a moment: relative time bold, absolute time under it, full timestamp as the title. Built by `moment()`.
 - `.wrap` for free text that must wrap (names, errors); `.nowrap` for times and identifiers.
 - `td.row-actions > .row-action-group` holds quiet icon buttons, built by `rowActions()`.
 - `.empty` the empty state: the fact in one line and the primary action.
@@ -96,24 +128,24 @@ Under 900 px the same token rows stack their cells, retaining the name and actio
 ### Forms
 `.field` wraps one label, control and its `.field-hint` or `.field-error`. `.form-columns` is two columns on wide screens, one on phones. `.form-section` has a hairline above and an `h3`. `fieldset` and `legend` group checkboxes, radios and limit fields. `.field-grid` auto-fits 160 px columns. `label.check` is a checkbox or radio with its text; `.check-row` lays those out inline.
 
-Selects use a drawn chevron, so they look the same in every browser. `.combobox` is a text input with a filtered `[role=listbox]` below, following the WAI-ARIA 1.2 pattern. `#repository-list` is the scrolling tree of organizations and repositories in the token editor.
+Selects use a drawn chevron, so they look the same in every browser. `.combobox` is a text input with a filtered `[role=listbox]` below, following the WAI-ARIA 1.2 pattern. `.repository-list` is the scrolling tree of organizations and repositories in the token editor.
 
 ### Permission matrix
 `.matrix`: a table with one row per permission and a radio per scope (None, Own schedules, All schedules). Every grant is visible at once and changes in one click. Booleans that are not scoped (Create schedules, Read workflow runs, Cut releases) are checkboxes under it, from one table in `tokens.js`.
 
 ### Repository scope
-Radios for "All installed repositories (n)" or "Selected (n)", with the counts live. Selected opens `#repository-list`: a filter box, then one `details` per organization with a tri-state checkbox and tally in its summary and a checkbox per repository inside.
+Radios for "All installed repositories (n)" or "Selected (n)", with the counts live. Selected opens the `.repository-list` (`repositoryPicker`): a filter box, then one `details` per organization with a tri-state checkbox and tally in its summary and a checkbox per repository inside.
 
 ### Dialog
-`dialog > form` or `dialog > .dialog-body-wrap`, three parts: `.dialog-head` (title, close icon), `.dialog-body` (scrolls), `.actions` (Cancel, then the primary action, right aligned). Width 720 px, `--radius-lg`, `--shadow-modal`.
+Built by `dialogChrome` from a `<dialog data-title data-submit>` that holds only its content: `.dialog-head` (title, close icon), `.dialog-body` (scrolls), `.actions` (Cancel, then the primary action, right aligned). Width 720 px, `--radius-lg`, `--shadow-modal`.
 
 The header and actions do not shrink. The body scrolls within the dynamic safe content viewport. Touch inputs are at least 16 px to prevent focus zoom; permission radios use a 44 px label target.
 
 ### Schedule editor
-Name, then a **Workflow** section (organization, repository, workflow, branch or tag, inputs) and a **Timing** section (repeat builder and cron on the left, time zone and the next three runs on the right). The cron expression is read-only unless Repeat is Custom. `describeCron()` in `common.js` turns the four builder shapes into a sentence; anything else shows as code.
+Name, then a **Workflow** section (organization, repository, workflow, branch or tag, inputs) and a **Timing** section (repeat builder and cron on the left, time zone and the next three runs on the right). The cron expression is read-only unless Repeat is Custom. `describeCron()` turns the four builder shapes into a sentence; anything else shows as code.
 
 ## Icons
-`public/icons.svg` sprite (Lucide). Referenced as `<svg><use href="/icons.svg#name"/></svg>`; size and stroke come from the button or brand style. Add an icon to the sprite, never inline.
+`public/icons.svg` sprite (Lucide). In a page fragment, `<svg><use href="/icons.svg#name"/></svg>`; in script, `svgIcon("name")`. The server inlines the sprite into every page, so icons are there at first paint. Size and stroke come from the button or brand style. Add an icon to the sprite, never inline a path.
 
 ## Accessibility floor
 Focus ring 2 px accent on every control. Row action buttons have `aria-label` and `title`. Tables have `aria-labelledby`. Status line is `role=status` and `aria-live`. Dialogs are native `<dialog>` with `aria-labelledby`. `prefers-reduced-motion` disables transitions. Touch targets are 44 px.

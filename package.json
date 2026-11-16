@@ -20,6 +20,7 @@
     "@modelcontextprotocol/client": "2.4.0",
     "@types/bun": "1.4.4",
     "jose": "6.2.14",
+    "playwright-core": "1.63.0",
     "typescript": "7.0.2"
   }
 }

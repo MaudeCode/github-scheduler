@@ -5,8 +5,8 @@ import { pathToFileURL } from "node:url";
 import { harness, OPERATOR_TOKEN } from "../test/harness.ts";
 import { FakeOidc } from "../test/fake-oidc.ts";
 
-if (!process.env.PLAYWRIGHT_CORE) throw new Error("Set PLAYWRIGHT_CORE to an installed playwright-core package directory");
-const { chromium, webkit } = await import(pathToFileURL(`${process.env.PLAYWRIGHT_CORE}/index.mjs`).href);
+// The project's own playwright-core; PLAYWRIGHT_CORE points at another install, for a machine whose browsers match that one.
+const { chromium, webkit } = await import(process.env.PLAYWRIGHT_CORE ? pathToFileURL(`${process.env.PLAYWRIGHT_CORE}/index.mjs`).href : "playwright-core");
 const out = process.argv[2] ?? "/tmp/github-scheduler-web-app";
 mkdirSync(out, { recursive: true });
 let h;

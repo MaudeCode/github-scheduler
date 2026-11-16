@@ -10,10 +10,10 @@ Requires [Bun](https://bun.sh) 1.4.4.
 
 ```sh
 bun install
-bun run demo          # fake GitHub API, operator token "demo-operator-token", data in ./data
+bun run dev           # fake GitHub that answers like the real one, operator token "demo-operator-token", data in ./data
 ```
 
-Open http://localhost:8080 and sign in with `demo-operator-token`. Demo mode (`FAKE_GITHUB=1`) starts an in-process fake of the GitHub endpoints with a generated App key, so nothing reaches GitHub. Its App is installed on two synthetic repositories, `example-org/api` and `example-org/web`. Fake runs move to `in_progress` after 5 seconds and complete after 60 seconds. They live in memory, so after a restart old runs read as not found.
+Open http://localhost:8080 and sign in with `demo-operator-token`. Nothing reaches GitHub: `FAKE_GITHUB=1` starts an in-process fake of the GitHub endpoints with a generated App key, holding a **demo world** of five synthetic repositories (`example-org/api`, `web` and `mobile`, `acme-labs/site` and `docs`) that between them show every state the UI draws: released with commits waiting, a release in progress, a failed release, no release yet, a failed run with a long log. `bun run dev` restarts on edits and delays each GitHub answer by 250 ms (`FAKE_GITHUB_LATENCY_MS`), so loading looks as it does in production; `bun run demo` is the same world answering at once. Runs the fake is asked to start move to `in_progress` after 5 seconds and complete after 60. They live in memory, so after a restart old runs read as not found. `AGENTS.md` has the rules for changing the code and `DESIGN.md` the UI's components.
 
 Against real GitHub:
 
@@ -25,19 +25,15 @@ COOKIE_SECURE=false \
 bun start
 ```
 
-Checks: `bun test`, `bun run typecheck`. CI runs both, builds native amd64 and arm64 images, and runs `scripts/container-smoke.sh` against each with a mounted data directory. The `Checks` job requires all of them.
+Checks: `bun run typecheck`, `bun test` and `bun run check:web`. CI runs all three, builds native amd64 and arm64 images, and runs `scripts/container-smoke.sh` against each with a mounted data directory. The `Checks` job requires all of them.
 
 ### Installed web app
 
 Use Safari's Share → Add to Home Screen to install Scheduler. Its manifest launches `/` in a standalone window, and every entry page, including sign-in, supplies the same install metadata. The layout supports Duo's outer display, inner display, and split view. Safari supplies the safe content viewport with `viewport-fit=contain`; the shell does not add system insets a second time, and returning to the app refreshes the current page without discarding an open editor.
 
-Browser validation uses the disposable fake-GitHub harness. With an existing Playwright installation and its Chromium and WebKit binaries:
+`bun run check:web [screenshot directory]` drives the app in Chromium and WebKit against the demo world. It needs the browsers of the pinned `playwright-core` once: `bunx playwright-core install chromium webkit`.
 
-```sh
-PLAYWRIGHT_CORE=/path/to/node_modules/playwright-core bun scripts/check-web-app.mjs /tmp/scheduler-web-app
-```
-
-Set `CHROME` to a Chromium executable if it is outside Playwright's usual cache. The check covers the five Duo viewport sizes plus desktop, navigation, populated pages, the run view with an open log, short-screen editor actions, changes in reported safe-area insets, and visibility/page restoration with a pending event stream. It saves screenshots for visual inspection. Native installed-app backgrounding and folding still need a device check.
+Set `CHROME` to a Chromium executable if it is outside Playwright's usual cache. The check takes its pages from the sidebar, so a new page is covered when it is added. For each it covers the five Duo viewport sizes plus desktop, navigation that fits its bar, no sideways scrolling, short-screen editor actions and changes in reported safe-area insets. It then slows the fake GitHub down and checks that a first visit shows placeholders rather than an empty page, that a return visit paints before GitHub answers, and that an unchanged poll leaves the page alone; adds a repository and cuts a release from the page; and checks visibility and page restoration with a pending event stream and the SSO flows. It saves screenshots for visual inspection. Native installed-app backgrounding and folding still need a device check.
 
 ## Container
 
@@ -82,6 +78,7 @@ Every secret can be given directly or as `<NAME>_FILE` pointing at a file.
 | `TICK_SECONDS` | `15` | Scheduler loop interval. Occurrences fire within one tick of their time. |
 | `DISPATCH_TIMEOUT_SECONDS` | `15` | Per-request GitHub timeout. A dispatch that times out becomes `unknown`. |
 | `FAKE_GITHUB` | unset | `1` uses the in-process fake GitHub API (demo and tests). |
+| `FAKE_GITHUB_LATENCY_MS` | `0` | With `FAKE_GITHUB=1`, how long each fake GitHub answer takes. |
 | `OIDC_ISSUER_URL` | unset | OIDC issuer, e.g. `https://sso.example.com`. Setting it enables "Sign in with Pocket ID"; the other `OIDC_*` variables and `PUBLIC_URL` then become required. |
 | `OIDC_CLIENT_ID` | — | Client ID registered with the provider. |
 | `OIDC_CLIENT_SECRET` / `_FILE` | — | Client secret (confidential client). |
@@ -178,7 +175,10 @@ All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's ses
 | `GET /api/runs?repository=&workflow=&branch=&event=&limit=` | Recent [workflow runs](#following-runs) of every workflow in the repository, newest first (default 30, max 100). `workflow` is a file name or ID. |
 | `GET /api/runs/:id?repository=` | One run and the jobs of its latest attempt, with their steps. |
 | `GET /api/jobs/:id/log?repository=` | A finished job's log as `text/plain`, at most its last 512 KB. `409` while the job is still running; `503` with `Retry-After` while four other logs are downloading. |
-| `GET /api/releases?repository=` | What a [release](#cutting-releases) would start from: `defaultBranch`, `head` (`sha`, first line of `message`, `committedAt`, `url`), `latest` release tag and its `url`, `unreleased` commit count and `compareUrl`, suggested `next` `patch`, `minor` and `major` tags, and the `runs` the latest tag started. |
+| `GET /api/releases?repository=` | What a [release](#cutting-releases) would start from: `defaultBranch`, `head` (`sha`, first line of `message`, `committedAt`, `url`), `latest` release tag and its `url`, `unreleased` commit count with the newest 20 `commits` (`sha`, `message`, `author`, `committedAt`, `url`) and `compareUrl`, suggested `next` `patch`, `minor` and `major` tags, and the `runs` the latest tag started. |
+| `GET /api/release-repositories` | The repositories on the Releases page. Operator only, like the next two. |
+| `POST /api/release-repositories` | Add one. Body `{repository}`, which must be installed. Returns the list. |
+| `DELETE /api/release-repositories?repository=` | Take one off. Returns the list. |
 | `POST /api/releases` | Cut a release. Body `{repository, tag, sha}`: `sha` must be the current head, and `tag` a version after the latest. `201` with `{release: {repository, tag, sha, tagUrl}}`; a retry of a release that exists returns `200`. |
 | `GET /api/tokens` | Unrevoked API tokens. Operator only, like every `/api/tokens` route. |
 | `POST /api/tokens` | Issue a token. Returns `{token, secret}`. |
@@ -295,7 +295,11 @@ Runs, jobs and logs are read from GitHub on every request with the same Actions 
 
 ## Cutting releases
 
-Across these repositories a release is the same act: push a `vX.Y.Z` tag on a default-branch commit, and a workflow triggered by `push: tags: v*` builds and publishes it. The Releases page (`/releases`) does that push. Choose a repository to see the latest release tag, the head of the default branch, and how many commits are unreleased. Pick Patch, Minor or Major, each showing its tag, or Custom for any `vX.Y.Z` with an optional prerelease such as `v1.5.0-rc.1`, then "Cut". After a confirmation, Scheduler creates an annotated tag at the head (message `<repo> X.Y.Z`) and then its ref. GitHub treats that like a pushed tag, so the release workflow starts. The page then follows the runs the latest tag started, each opening in the [run view](#following-runs), and reads again every 10 seconds until they finish, or for up to two minutes while GitHub has started none yet.
+Across these repositories a release is the same act: push a `vX.Y.Z` tag on a default-branch commit, and a workflow triggered by `push: tags: v*` builds and publishes it. The Releases page (`/releases`) does that push.
+
+The page lists the repositories you add to it ("Add", which offers every repository the GitHub App is installed on; the bin icon on a repository takes it off again, and changes nothing on GitHub). Each row shows the latest release tag, how many commits are unreleased, and a dot for how its latest release run went. Choosing one shows the latest version, the release controls, the unreleased commits themselves, and the runs the latest tag started. Pick Patch, Minor or Major, each showing the tag it would cut, or Custom for any `vX.Y.Z` with an optional prerelease such as `v1.5.0-rc.1`, then "Cut". After a confirmation, Scheduler creates an annotated tag at the head (message `<repo> X.Y.Z`) and then its ref. GitHub treats that like a pushed tag, so the release workflow starts. The page then follows the runs the tag started, each opening in the [run view](#following-runs), and reads again every 10 seconds until they finish, or for up to two minutes while GitHub has started none yet.
+
+The list is what the page shows, kept in the database, and only the operator changes it. It is not a limit: what an API token may release is its `release` permission and its repositories.
 
 The rules, checked against GitHub at the moment of the cut:
 
