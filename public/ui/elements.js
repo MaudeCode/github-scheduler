@@ -85,14 +85,6 @@ export function button(label, icon, action, className = "") {
   return b;
 }
 
-/** A text button with an icon. @param {string} label @param {string} icon @param {() => Promise<void>} action @param {string} [className] */
-export function textButton(label, icon, action, className = "") {
-  const b = button(label, icon, action, className);
-  b.classList.remove("icon");
-  b.append(label);
-  return b;
-}
-
 /** A dot in a badge's tone, with its label for screen readers. @param {{label: string, tone: string}} b */
 export function toneDot(b) {
   const d = el("span", undefined, `dot tone-${b.tone}`);
@@ -103,11 +95,13 @@ export function toneDot(b) {
 /** A placeholder bar where text will be. @param {string} [size] w1 (short) to w3 (long) */
 export const bone = (size = "w2") => Object.assign(el("span", undefined, `bone ${size}`), { ariaHidden: "true" });
 
-/** A link styled as a button that leaves for GitHub. @param {string} href @param {string} label */
+/** An icon button that opens the same thing on GitHub, in a new tab. @param {string} href @param {string} label its accessible name and tooltip */
 export function githubLink(href, label = "Open on GitHub") {
   const a = externalLink(href, "");
-  a.className = "button quiet";
-  a.append(svgIcon("external-link"), label);
+  a.className = "button icon quiet";
+  a.title = label;
+  a.setAttribute("aria-label", label);
+  a.append(svgIcon("github"));
   return a;
 }
 

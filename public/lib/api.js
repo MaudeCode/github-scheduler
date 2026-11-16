@@ -164,6 +164,11 @@ export async function refresh() {
 export function start(load) {
   loadPage = load;
   const first = JSON.parse(/** @type {HTMLElement} */ ($("first-view")).textContent ?? "{}");
+  // A profile picture that will not load gives way to the person's initials.
+  const picture = /** @type {HTMLImageElement | null} */ (document.querySelector(".avatar img"));
+  const lost = () => picture?.replaceWith(picture.dataset.initials ?? "");
+  if (picture?.complete && !picture.naturalWidth) lost();
+  else picture?.addEventListener("error", lost);
   listen();
   // A suspended home-screen app can return before its event stream reconnects.
   document.addEventListener("visibilitychange", () => {

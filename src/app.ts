@@ -28,7 +28,6 @@ const STATIC = new Map<string, string>(
 const VERSIONED = /^\/v\/[^/]+(\/.+)$/;
 const TITLE = "GitHub Scheduler";
 const SECURITY_HEADERS = {
-  "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'",
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "no-referrer",
 };
@@ -64,9 +63,15 @@ const ACTIVE_RUNS_MS = 8_000;
 const LOG_DOWNLOADS = 4;
 const encoder = new TextEncoder();
 const OIDC_SIGN_IN = `<a class="button primary" href="/auth/oidc/login">Sign in with Pocket ID</a><p class="divider">or</p>`;
+/** Who is signed in, for the sidebar: a name, a line under it, and a picture when the provider gave one. */
 function sessionView(identity: Identity) {
-  return identity.method === "oidc" ? { method: "oidc", label: `Signed in as ${identity.name}` } : { method: "token", label: "Signed in with the operator token" };
+  return identity.method === "oidc"
+    ? { method: "oidc", label: `Signed in as ${identity.name}`, name: identity.name, detail: identity.email ?? "Single sign-on", picture: identity.picture ?? null }
+    : { method: "token", label: "Signed in with the operator token", name: "Operator", detail: "Token sign-in", picture: null };
 }
+
+/** The first letters of up to two words of a name, for someone with no picture. */
+const initials = (name: string) => (name.match(/\p{L}+/gu) ?? []).slice(0, 2).map((w) => w[0]!.toUpperCase()).join("");
 
 export type AppOptions = { config: Config; now?: () => number; log?: Logger };
 export type App = ReturnType<typeof createApp>;
@@ -168,6 +173,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   const auth = new Auth(config.operatorToken, config.cookieSecure, now, store, config.sessionMs);
   const oidc = config.oidc && new Oidc(config.oidc, config.cookieSecure, now, log);
   if (config.oidc) log.addSecret(config.oidc.clientSecret);
+  // Everything comes from this server, except profile pictures, which the identity provider serves.
+  const CONTENT_SECURITY_POLICY = `default-src 'self'; img-src 'self'${oidc ? ` ${oidc.origin}` : ""}; frame-ancestors 'none'; form-action 'self'; base-uri 'none'`;
   const REPOSITORIES_UNAVAILABLE = "Could not load repositories from GitHub";
 
   /** GitHub's spelling of an installed repository, or null. 503 when the installed list can't be loaded. */
@@ -458,14 +465,20 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   };
 
   /** The sidebar of every signed-in page. */
-  function header(current: string, session: string): string {
+  function header(current: string, session: ReturnType<typeof sessionView>): string {
+    // A picture comes from the provider; without one, a person's initials, and for the operator token a figure.
+    const avatar = session.picture
+      ? `<img src="${escapeHtml(session.picture)}" alt="" data-initials="${escapeHtml(initials(session.name))}" />`
+      : session.method === "oidc"
+        ? escapeHtml(initials(session.name))
+        : `<svg aria-hidden="true"><use href="#i-user"></use></svg>`;
     // What is waiting for a person is counted on the page that deals with it.
     const waiting: Record<string, number> = { "/history": store.countAttemptsNeedingReview() };
     const links = Object.entries(PAGES).map(
       // The name is on the link itself, so it survives the narrow widths where the stylesheet hides the label.
       ([path, { label, icon }]) => `<a href="${path}" aria-label="${label}" title="${label}"${path === current ? ' aria-current="page"' : ""}><svg aria-hidden="true"><use href="#i-${icon}"></use></svg><span>${label}</span>${waiting[path] ? `<b class="nav-count" title="${waiting[path]} waiting for review">${waiting[path]}</b>` : ""}</a>`,
     );
-    return `<aside class="side"><a class="brand" href="/"><svg aria-hidden="true"><use href="#i-calendar-sync"></use></svg><h1>${TITLE}</h1></a><nav aria-label="Pages">${links.join("")}</nav><div class="session"><span id="signed-in-as">${escapeHtml(session)}</span><form method="post" action="/logout"><button type="submit" class="icon quiet" aria-label="Sign out" title="Sign out"><svg aria-hidden="true"><use href="#i-log-out"></use></svg></button></form><span id="version">${RELEASE.test(config.version) ? `<a href="https://github.com/MaudeCode/github-scheduler/releases/tag/v${config.version}">v${config.version}</a>` : `v${escapeHtml(config.version)}`}</span></div></aside>`;
+    return `<aside class="side"><a class="brand" href="/"><svg aria-hidden="true"><use href="#i-calendar-sync"></use></svg><h1>${TITLE}</h1></a><nav aria-label="Pages">${links.join("")}</nav><div class="session" title="${escapeHtml(session.label)}"><span class="avatar">${avatar}</span><span class="who"><b>${escapeHtml(session.name)}</b><span>${escapeHtml(session.detail)}</span></span><form method="post" action="/logout"><button type="submit" class="icon quiet" aria-label="Sign out" title="Sign out"><svg aria-hidden="true"><use href="#i-log-out"></use></svg></button></form><span id="version">${RELEASE.test(config.version) ? `<a href="https://github.com/MaudeCode/github-scheduler/releases/tag/v${config.version}">v${config.version}</a>` : `v${escapeHtml(config.version)}`}</span></div></aside>`;
   }
 
   // Live updates: every open page holds an event stream and reloads its lists when the database changed.
@@ -879,7 +892,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       }
       const identity = auth.identity(req) ?? { method: "token" };
       const firstView = { session: sessionView(identity), version: config.version, ...signedInPage.data(url) };
-      const res = await page(signedInPage.name, 200, undefined, firstView, header(path, firstView.session.label));
+      const res = await page(signedInPage.name, 200, undefined, firstView, header(path, firstView.session));
       // Existing OIDC sessions acquire the recovery hint without another sign-in after an upgrade.
       if (identity.method === "oidc" && !auth.prefersSso(req)) res.headers.append("Set-Cookie", auth.ssoCookie(true));
       return res;
@@ -963,6 +976,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       if (renewed) res.headers.append("Set-Cookie", renewed);
     }
     for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.headers.set(k, v);
+    res.headers.set("Content-Security-Policy", CONTENT_SECURITY_POLICY);
     if (path !== "/healthz" && path !== "/readyz") {
       log.info("request", { method: req.method, path, status: res.status, ms: Math.round(performance.now() - started) });
     }

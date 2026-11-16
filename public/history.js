@@ -89,10 +89,9 @@ const first = start(load);
 occurrences = first.occurrences;
 renderChoices(first.schedules);
 renderHistory();
-const older = button("Show older", "history", async () => {
-  limit = Math.min(limit + 200, MAX_LIMIT);
-  await refresh();
-});
-older.classList.remove("icon");
-older.append("Show older");
-$("history-more").append(older);
+$("history-more").append(
+  button("Show older dispatches", "chevrons-down", async () => {
+    limit = Math.min(limit + 200, MAX_LIMIT);
+    await refresh();
+  }),
+);

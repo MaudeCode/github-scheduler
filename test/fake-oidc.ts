@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { exportJWK, generateKeyPair, SignJWT, type CryptoKey } from "jose";
 
-export type FakeUser = { sub: string; name?: string; email?: string; groups?: string[] };
+export type FakeUser = { sub: string; name?: string; email?: string; picture?: string; groups?: string[] };
 
 /** ID-token faults injected for one approval. */
 export type TokenFault = {
@@ -123,6 +123,7 @@ export class FakeOidc {
       nonce: fault.nonce ?? grant.nonce,
       name: user.name,
       email: user.email,
+      picture: user.picture,
       groups: user.groups,
     })
       .setProtectedHeader({ alg: "RS256", kid: "test-key" })

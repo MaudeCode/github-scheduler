@@ -34,7 +34,9 @@ function attemptView(a: AttemptRow) {
 export function workflowBadge(status: string, conclusion: string | null): { label: string; tone: Tone } {
   const done = status === "completed";
   const tone: Tone = !done ? "pending" : conclusion === "success" ? "ok" : conclusion === "skipped" || conclusion === "neutral" ? "neutral" : "error";
-  return { label: done ? `Completed: ${conclusion ?? "unknown"}` : status.replace(/_/g, " "), tone };
+  // A finished run is named by how it ended ("Success", "Timed out"); one still going by where it is ("In progress").
+  const words = (done ? (conclusion ?? "unknown") : status).replace(/_/g, " ");
+  return { label: words.charAt(0).toUpperCase() + words.slice(1), tone };
 }
 
 function workflowView(a: AttemptRow) {

@@ -8,7 +8,7 @@ import { api, refresh, start } from "./lib/api.js";
 import { CRON_SHAPES, describeCron, groupRepositories, repositoryName, repositoryOwner, sameName, when } from "./lib/format.js";
 import { block, detailHead, factList, hero } from "./ui/detail.js";
 import { formDialog } from "./ui/dialog.js";
-import { $, badge, button, el, relativeEl, showCount, textButton } from "./ui/elements.js";
+import { $, badge, button, el, relativeEl, showCount } from "./ui/elements.js";
 import { notify } from "./ui/notify.js";
 import { dispatchItem } from "./ui/timeline.js";
 
@@ -241,7 +241,7 @@ let detailLoad = 0;
 /** @param {any} s */
 function scheduleActions(s) {
   return [
-    textButton("Run now", "zap", async () => {
+    button("Run now", "zap", async () => {
       const { occurrence } = await api("POST", `/api/schedules/${s.id}/trigger`);
       notify(`${s.name}: ${occurrence.summary.label}`, occurrence.summary.tone === "error");
       await refresh();

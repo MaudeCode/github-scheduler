@@ -21,7 +21,7 @@ export function mintTokenSecret(): { secret: string; hash: string } {
 }
 
 /** How a UI session was created: the operator token, or an OIDC sign-in. */
-export type Identity = { method: "token" } | { method: "oidc"; subject: string; name: string };
+export type Identity = { method: "token" } | { method: "oidc"; subject: string; name: string; email?: string; picture?: string };
 
 /** Who is calling: the operator, by bearer token or UI session, or an API token. */
 export type Principal = { kind: "operator"; via: "bearer" | "session" } | { kind: "token"; token: TokenRow };

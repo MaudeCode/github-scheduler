@@ -5,7 +5,7 @@ import { listFilters } from "./ui/filters.js";
 import { api, following, keepAnswer, paintKept, recallAnswer, refresh, start } from "./lib/api.js";
 import { duration, plural, when } from "./lib/format.js";
 import { block, detailHead, factList } from "./ui/detail.js";
-import { $, badge, el, githubLink, relativeEl, show, textButton, toneDot } from "./ui/elements.js";
+import { $, badge, button, el, githubLink, relativeEl, show, toneDot } from "./ui/elements.js";
 import { runItem, skeletonItems, skeletonList } from "./ui/list.js";
 import { notify } from "./ui/notify.js";
 import { splitPage } from "./ui/split.js";
@@ -101,8 +101,8 @@ function jobSection(job) {
   if (job.status === "completed") {
     head.append(
       logs.has(job.id)
-        ? textButton("Hide log", "file-text", async () => (logs.delete(job.id), renderDetail()), "quiet")
-        : textButton("Show log", "file-text", async () => {
+        ? button("Hide log", "file-text", async () => (logs.delete(job.id), renderDetail()), "quiet active")
+        : button("Show log", "file-text", async () => {
             const pre = el("pre", await api("GET", `/api/jobs/${job.id}/log?${new URLSearchParams({ repository: home(split.selected) ?? "" })}`), "log");
             pre.tabIndex = 0;
             pre.setAttribute("aria-label", `Log of ${job.name}`);

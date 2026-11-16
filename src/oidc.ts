@@ -136,6 +136,21 @@ export class Oidc {
     }
     const label = [claims.name, claims.preferred_username, claims.email].find((v): v is string => typeof v === "string" && v.length > 0);
     this.log.info("Sign-in", { method: "oidc", outcome: "accepted", subject: claims.sub });
-    return { ok: true, identity: { method: "oidc", subject: claims.sub, name: label ?? claims.sub }, returnTo: pending.returnTo };
+    const email = typeof claims.email === "string" && claims.email ? claims.email : undefined;
+    return { ok: true, identity: { method: "oidc", subject: claims.sub, name: label ?? claims.sub, email, picture: this.picture(claims.picture) }, returnTo: pending.returnTo };
+  }
+
+  /** The profile picture the provider names, when the provider itself serves it: pages may load images from there and nowhere else. */
+  private picture(claim: unknown): string | undefined {
+    try {
+      return typeof claim === "string" && new URL(claim).origin === this.origin ? claim : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** The provider's origin, the one place besides this server that pages may load an image from. */
+  get origin(): string {
+    return this.settings.issuer.origin;
   }
 }

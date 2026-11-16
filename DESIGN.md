@@ -8,7 +8,7 @@ Every piece of shared UI has one implementation. Find it here and call it; if wh
 
 | Piece | Call | Module |
 |---|---|---|
-| Element, icon, button with icon, text button | `el`, `svgIcon`, `button`, `textButton` | `ui/elements.js` |
+| Element, icon, icon button | `el`, `svgIcon`, `button` | `ui/elements.js` |
 | Status badge, tone dot | `badge`, `toneDot` | `ui/elements.js` |
 | Link that leaves the site, "Open on GitHub" | `externalLink`, `githubLink` | `ui/elements.js` |
 | Relative time that stays current, moment cell | `relativeEl`, `moment` | `ui/elements.js` |
@@ -38,7 +38,7 @@ The server owns the document: `public/layout.html` is the one shell, `public/pag
 - **When is the product.** A schedule's next run is the biggest thing on the screen, as a relative time. The cron is shown as a sentence first and an expression second.
 - **Tables, not cards.** Repeated content is rows with hairline separators. No boxed items, no tiles, no grids of panels. Dialogs, menus and listboxes are the only enclosed surfaces.
 - **One accent.** Ink teal is for primary actions, the current page, links and focus. Status uses the five tones and nothing else.
-- **Text labels on primary actions, icons on the rest.** A button that creates, saves or runs says what it does. Secondary actions are icon buttons with a tooltip and accessible name, always visible beside what they act on.
+- **Buttons are icons.** Every action is an icon button with a tooltip and an accessible name: the accent "+" that adds to a list (in an empty state too), the filter, run now, edit, delete, show log, "Open on GitHub". Words go in a button only when they are information the icon cannot carry: the version a release button will cut ("Cut v1.4.1"), and a dialog's Cancel and submit.
 - **Nothing decorative.** No eyebrow labels, no subtitles that repeat the heading, no empty-state prose beyond the fact and the action.
 - **System fonts.** The CSP is `default-src 'self'`, so nothing is loaded from elsewhere.
 - **Never blank, never jumping.** What is known paints first: the server embeds what it has, the browser keeps its last answer, and fresh data replaces it in place. What is not known yet is a skeleton in the shape of the content. Nothing that appears later moves what is already on screen.

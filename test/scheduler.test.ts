@@ -34,7 +34,7 @@ describe("dispatch", () => {
     await h.tick();
     const [after] = await h.history(api.id);
     expect(after.latestAttempt.dispatch.state).toBe("accepted");
-    expect(after.latestAttempt.workflow).toMatchObject({ status: "completed", conclusion: "failure", label: "Completed: failure" });
+    expect(after.latestAttempt.workflow).toMatchObject({ status: "completed", conclusion: "failure", label: "Failure" });
   });
 });
 

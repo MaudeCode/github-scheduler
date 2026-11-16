@@ -20,8 +20,8 @@ test("runs of every workflow and event are listed newest first, and filter by wo
   const all = await runs();
   expect(all.status).toBe(200);
   expect(all.body.runs.map((r: { id: number }) => r.id)).toEqual([h.fake.runs.at(-1)!.id, release.id, ci.id]);
-  expect(all.body.runs[1]).toMatchObject({ workflow: "Release", event: "push", branch: "v1.2.0", active: true, badge: { label: "in progress", tone: "pending" } });
-  expect(all.body.runs[2]).toMatchObject({ active: false, badge: { label: "Completed: failure", tone: "error" } });
+  expect(all.body.runs[1]).toMatchObject({ workflow: "Release", event: "push", branch: "v1.2.0", active: true, badge: { label: "In progress", tone: "pending" } });
+  expect(all.body.runs[2]).toMatchObject({ active: false, badge: { label: "Failure", tone: "error" } });
 
   const ids = async (query: string) => (await runs(query)).body.runs.map((r: { id: number }) => r.id);
   expect(await ids("&branch=v1.2.0&event=push")).toEqual([release.id]);
@@ -40,9 +40,9 @@ test("a run shows its jobs and steps, and a finished job's log is read through G
   const [job] = live.body.jobs;
   expect(job).toMatchObject({ id: jobId, name: "build", badge: { tone: "pending" } });
   expect(job.steps.map((s: { name: string; badge: { label: string } }) => [s.name, s.badge.label])).toEqual([
-    ["Set up job", "Completed: success"],
-    ["Run", "in progress"],
-    ["Complete job", "queued"],
+    ["Set up job", "Success"],
+    ["Run", "In progress"],
+    ["Complete job", "Queued"],
   ]);
   // GitHub has no log for a job still running.
   const early = await h.call("GET", `/api/jobs/${jobId}/log?repository=${REPOS[0]}`);
@@ -51,7 +51,7 @@ test("a run shows its jobs and steps, and a finished job's log is read through G
   h.fake.completeRun(run.id, "failure");
   h.fake.jobLogs.set(jobId, "step output\nboom\n");
   const done = await h.call("GET", `/api/runs/${run.id}?repository=${REPOS[0]}`);
-  expect(done.body.jobs[0].steps[1].badge).toEqual({ label: "Completed: failure", tone: "error" });
+  expect(done.body.jobs[0].steps[1].badge).toEqual({ label: "Failure", tone: "error" });
   // The fake's log storage refuses a request carrying Authorization, as the token must not leave for another host.
   const log = await h.call("GET", `/api/jobs/${jobId}/log?repository=${REPOS[0]}`);
   expect([log.status, log.headers.get("content-type"), log.text]).toEqual([200, "text/plain; charset=utf-8", "step output\nboom\n"]);
