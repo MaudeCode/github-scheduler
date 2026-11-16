@@ -78,11 +78,13 @@ const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 /** A schedule's fields, for comparing with a validated body. */
 const fieldsOf = ({ name, repository, workflow, ref, inputs, cron, timezone }: ScheduleRow): ScheduleFields => ({ name, repository, workflow, ref, inputs, cron, timezone });
 
-async function readJson(req: Request): Promise<unknown> {
+/** The request's JSON object; anything else that parses (a list, a number) reads as an empty one. */
+async function readJson(req: Request): Promise<Record<string, unknown>> {
   const text = await req.text();
   if (!text) return {};
   try {
-    return JSON.parse(text);
+    const body: unknown = JSON.parse(text);
+    return body && typeof body === "object" && !Array.isArray(body) ? (body as Record<string, unknown>) : {};
   } catch {
     throw new HttpError(400, { error: "Request body is not valid JSON" });
   }
@@ -304,12 +306,18 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
 
   scheduler.recover();
 
+  let ticking = false;
+  /** One scheduler pass. A pass still waiting on GitHub when the next is due is left to finish; the next is skipped. */
   async function tick(): Promise<void> {
+    if (ticking) return;
+    ticking = true;
     try {
       await scheduler.tick();
       lastTickAt = now();
     } catch (err) {
       log.error("Scheduler tick failed", { error: err });
+    } finally {
+      ticking = false;
     }
     publish();
   }
@@ -651,9 +659,11 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       }
       if (action === "resolve") {
         if (attempt.state !== "unknown") throw new HttpError(409, { error: "Only unknown attempts can be resolved" });
-        const body = (await readJson(req)) as { outcome?: unknown; runId?: unknown };
+        const body = await readJson(req);
+        // The attempt may have been resolved or linked while this request waited; then nothing is written.
+        const changed = new HttpError(409, { error: "This attempt was resolved by someone else" });
         if (body.outcome === "not_dispatched") {
-          store.resolveAttempt(attempt.id, now(), null);
+          if (!store.resolveAttempt(attempt.id, now(), null)) throw changed;
         } else if (body.outcome === "dispatched" && Number.isSafeInteger(body.runId) && (body.runId as number) > 0) {
           let run;
           try {
@@ -662,8 +672,10 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
             const status = err instanceof GitHubError && err.status === 404 ? 400 : 502;
             throw new HttpError(status, { error: `Could not read run ${body.runId}: ${(err as Error).message}` });
           }
-          if (store.linkedRunIds().has(run.id)) throw new HttpError(409, { error: `Run ${run.id} is already linked to another attempt` });
-          store.resolveAttempt(attempt.id, now(), { runId: run.id, runUrl: run.url, htmlUrl: run.htmlUrl });
+          store.locked(() => {
+            if (store.linkedRunIds().has(run.id)) throw new HttpError(409, { error: `Run ${run.id} is already linked to another attempt` });
+            if (!store.resolveAttempt(attempt.id, now(), { runId: run.id, runUrl: run.url, htmlUrl: run.htmlUrl })) throw changed;
+          });
         } else {
           throw new HttpError(400, { error: 'Send {"outcome":"not_dispatched"} or {"outcome":"dispatched","runId":<id>}' });
         }

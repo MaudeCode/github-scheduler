@@ -159,11 +159,9 @@ export class GitHubClient {
     if (!limited) return null;
     const reset = res.headers.get("x-ratelimit-reset");
     const now = this.opts.now();
-    const retryAt = retryAfter
-      ? now + Number(retryAfter) * 1000
-      : reset && remaining === "0"
-        ? Number(reset) * 1000
-        : now + DEFAULT_RETRY_MS;
+    // Retry-After may also be a date, and a header can be malformed: an unreadable one falls back to the default wait.
+    const stated = retryAfter ? now + Number(retryAfter) * 1000 : reset && remaining === "0" ? Number(reset) * 1000 : NaN;
+    const retryAt = Number.isFinite(stated) ? stated : now + DEFAULT_RETRY_MS;
     this.blockedUntil = Math.max(this.blockedUntil, retryAt);
     return retryAt;
   }

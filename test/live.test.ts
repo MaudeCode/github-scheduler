@@ -173,6 +173,8 @@ test("an open event stream is told about API writes and scheduler ticks that cha
   expect(await next()).toStartWith("event: change\n");
 
   await h.tick(); // nothing is due yet
+  h.clock.advance(10_000);
+  await h.tick(); // nor ten seconds on: a tick with nothing to do writes nothing
   await h.call("GET", "/api/schedules");
   expect(await next()).toBe("timeout");
 
