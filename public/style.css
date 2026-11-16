@@ -477,7 +477,9 @@ body.login-page { display: block; }
   /* Five pages, sign-out and the current label fit 382 px only with tighter spacing; targets stay 44 px. */
   .side { padding-left: var(--space-2); padding-right: var(--space-2); gap: var(--space-1); }
   .side nav { gap: 2px; }
-  .side nav a[aria-current="page"] { gap: var(--space-2); padding: 0 var(--space-2); }
+  /* The current page's label takes the room that is left and no more, whatever the system font's width. */
+  .side nav a[aria-current="page"] { gap: var(--space-2); padding: 0 var(--space-2); flex: 0 1 auto; min-width: 0; }
+  .side nav a[aria-current="page"] span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-sm); }
   .session .avatar { display: none; }
   /* The next run goes under the name instead of beside it. */
   .pick-list a { grid-template-columns: 10px 1fr; }
