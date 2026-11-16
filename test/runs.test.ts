@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { seedDemo } from "../src/demo";
 import { MINUTE, REPOS, harness, type Harness } from "./harness";
 
 let h: Harness;
@@ -127,4 +128,21 @@ test("with no repository, the newest runs of every reachable repository are list
   const secret = (await h.call("POST", "/api/tokens", { name: "one", permissions: { runs: true }, repositories: [REPOS[1]] })).body.secret;
   const scoped = await h.call("GET", "/api/runs", undefined, { authorization: `Bearer ${secret}` });
   expect(scoped.body.runs.map((r: { repository: string }) => r.repository)).toEqual([REPOS[1]]);
+});
+
+test("the demo's history still opens its runs after a restart, when the fake GitHub has forgotten what it ran", async () => {
+  h = harness({ demo: true });
+  const linked = () => h.app.store.attemptsWithRuns().map((a) => [a.request.repository, a.runId!] as const);
+  const before = linked();
+  expect(before.length).toBeGreaterThan(5);
+  // A new process: the same database, and a fake GitHub that holds only what it is seeded with.
+  h.fake.runs.length = 0;
+  seedDemo(h.app.store, h.fake, h.clock.t);
+  for (const [repository, runId] of before) {
+    expect([runId, (await h.call("GET", `/api/runs/${runId}?repository=${repository}`)).status]).toEqual([runId, 200]);
+  }
+  // A run started after the restart does not take one of their numbers.
+  const [schedule] = (await h.call("GET", "/api/schedules")).body.schedules;
+  const triggered = await h.call("POST", `/api/schedules/${schedule.id}/trigger`);
+  expect(before.map(([, id]) => id)).not.toContain(triggered.body.occurrence.latestAttempt.run.id);
 });

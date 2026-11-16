@@ -17,7 +17,15 @@ const DAY = 24 * HOUR;
  * - Tokens: three, with narrow, release and read-only reach; one of them created a schedule.
  */
 export function seedDemo(store: Store, fake: FakeGitHub, now: number): void {
-  if (store.listSchedules().length) return;
+  if (store.listSchedules().length) {
+    // The database outlives the fake GitHub, which starts empty of what it was asked to run before. The runs the
+    // history points at are put back, so a link from History still opens its run after a restart.
+    for (const a of store.attemptsWithRuns()) {
+      const { repository, workflow, ref } = a.request;
+      fake.restoreRun({ id: a.runId!, repository, workflow, event: "workflow_dispatch", ref, inputs: a.request.inputs, status: "completed", conclusion: a.workflowConclusion ?? "success", createdAt: a.createdAt });
+    }
+    return;
+  }
   const [api, web, mobile, site] = DEMO_REPOSITORIES as [string, string, string, string];
   for (const r of [api, web, mobile, site]) store.addReleaseRepository(r, now);
 

@@ -549,6 +549,11 @@ export class Store {
     return (this.db.query("SELECT COUNT(*) AS n FROM attempts WHERE state = 'unknown'").get() as { n: number }).n;
   }
 
+  /** Every attempt linked to a GitHub run. */
+  attemptsWithRuns(): AttemptRow[] {
+    return this.db.query(`SELECT ${ATTEMPT_COLUMNS} FROM attempts a WHERE a.run_id IS NOT NULL ORDER BY a.id`).all().map((r) => attempt(r as Raw));
+  }
+
   linkedRunIds(): Set<number> {
     return new Set((this.db.query("SELECT run_id FROM attempts WHERE run_id IS NOT NULL").all() as { run_id: number }[]).map((r) => r.run_id));
   }

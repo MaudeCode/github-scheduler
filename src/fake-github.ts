@@ -247,6 +247,13 @@ export class FakeGitHub {
     return added;
   }
 
+  /** Put back a run this fake created in an earlier life, under its old ID, so what recorded that ID still finds it. */
+  restoreRun(run: FakeRun): void {
+    if (this.runs.some((r) => r.id === run.id)) return;
+    this.runs.push(run);
+    this.nextRunId = Math.max(this.nextRunId, run.id + 1);
+  }
+
   completeRun(id: number, conclusion = "success"): void {
     const run = this.runs.find((r) => r.id === id);
     if (run) Object.assign(run, { status: "completed", conclusion });
