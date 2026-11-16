@@ -105,7 +105,8 @@ export function validateToken(
   } else {
     for (const [key, value] of Object.entries(rawPermissions)) {
       const known = Object.hasOwn(NO_PERMISSIONS, key);
-      const valid = key === "create" ? typeof value === "boolean" : value === "none" || value === "own" || value === "all";
+      // Booleans are the permissions no schedule scopes (create, runs); the rest are none, own or all.
+      const valid = typeof NO_PERMISSIONS[key as keyof Permissions] === "boolean" ? typeof value === "boolean" : value === "none" || value === "own" || value === "all";
       if (known && valid) Object.assign(permissions, { [key]: value });
       else errors.permissions ??= `"${key.slice(0, 40)}" is not a permission or has an unknown value`;
     }

@@ -1,0 +1,88 @@
+import { afterEach, expect, test } from "bun:test";
+import { MINUTE, REPOS, harness, type Harness } from "./harness";
+
+let h: Harness;
+afterEach(() => h?.cleanup());
+
+const runs = (query = "", headers?: Record<string, string>) => h.call("GET", `/api/runs?repository=${REPOS[0]}${query}`, undefined, headers);
+
+test("runs of every workflow and event are listed newest first, and filter by workflow, branch and event", async () => {
+  h = harness();
+  h.fake.setWorkflows(REPOS[0], [{ name: "CI", path: ".github/workflows/ci.yml" }, { name: "Release", path: ".github/workflows/release.yml" }]);
+  const ci = h.fake.addRun({ repository: REPOS[0], workflow: "ci.yml", event: "push", ref: "main", status: "completed", conclusion: "failure", createdAt: h.clock.t });
+  h.clock.advance(MINUTE);
+  const release = h.fake.addRun({ repository: REPOS[0], workflow: "release.yml", event: "push", ref: "v1.2.0", status: "in_progress", conclusion: null, createdAt: h.clock.t });
+  h.fake.addRun({ repository: REPOS[1], workflow: "ci.yml", event: "push", ref: "main", status: "queued", conclusion: null, createdAt: h.clock.t });
+  const s = await h.createSchedule({ workflow: "ci.yml" });
+  h.clock.advance(MINUTE);
+  await h.call("POST", `/api/schedules/${s.id}/trigger`);
+
+  const all = await runs();
+  expect(all.status).toBe(200);
+  expect(all.body.runs.map((r: { id: number }) => r.id)).toEqual([h.fake.runs.at(-1)!.id, release.id, ci.id]);
+  expect(all.body.runs[1]).toMatchObject({ workflow: "Release", event: "push", branch: "v1.2.0", active: true, badge: { label: "in progress", tone: "pending" } });
+  expect(all.body.runs[2]).toMatchObject({ active: false, badge: { label: "Completed: failure", tone: "error" } });
+
+  const ids = async (query: string) => (await runs(query)).body.runs.map((r: { id: number }) => r.id);
+  expect(await ids("&branch=v1.2.0&event=push")).toEqual([release.id]);
+  expect(await ids("&workflow=ci.yml&event=push")).toEqual([ci.id]);
+  expect(await ids("&limit=1")).toHaveLength(1);
+});
+
+test("a run shows its jobs and steps, and a finished job's log is read through GitHub's redirect without the token", async () => {
+  h = harness();
+  const run = h.fake.addRun({ repository: REPOS[0], workflow: "ci.yml", event: "push", ref: "main", status: "in_progress", conclusion: null, createdAt: h.clock.t });
+  const jobId = run.id * 10 + 1;
+
+  const live = await h.call("GET", `/api/runs/${run.id}?repository=${REPOS[0]}`);
+  expect(live.status).toBe(200);
+  expect(live.body.run).toMatchObject({ id: run.id, active: true });
+  const [job] = live.body.jobs;
+  expect(job).toMatchObject({ id: jobId, name: "build", badge: { tone: "pending" } });
+  expect(job.steps.map((s: { name: string; badge: { label: string } }) => [s.name, s.badge.label])).toEqual([
+    ["Set up job", "Completed: success"],
+    ["Run", "in progress"],
+    ["Complete job", "queued"],
+  ]);
+  // GitHub has no log for a job still running.
+  const early = await h.call("GET", `/api/jobs/${jobId}/log?repository=${REPOS[0]}`);
+  expect([early.status, early.body.error]).toEqual([409, "The log is available once the job completes"]);
+
+  h.fake.completeRun(run.id, "failure");
+  h.fake.jobLogs.set(jobId, "step output\nboom\n");
+  const done = await h.call("GET", `/api/runs/${run.id}?repository=${REPOS[0]}`);
+  expect(done.body.jobs[0].steps[1].badge).toEqual({ label: "Completed: failure", tone: "error" });
+  // The fake's log storage refuses a request carrying Authorization, as the token must not leave for another host.
+  const log = await h.call("GET", `/api/jobs/${jobId}/log?repository=${REPOS[0]}`);
+  expect([log.status, log.headers.get("content-type"), log.text]).toEqual([200, "text/plain; charset=utf-8", "step output\nboom\n"]);
+
+  // A long log keeps its end, where a failure is, and says so.
+  h.fake.jobLogs.set(jobId, `${"x".repeat(600 * 1024)}the failure\n`);
+  const long = await h.call("GET", `/api/jobs/${jobId}/log?repository=${REPOS[0]}`);
+  expect(long.text.startsWith("[The last 512 KB of the log]\n")).toBe(true);
+  expect(long.text.endsWith("the failure\n")).toBe(true);
+  expect(long.text.length).toBe("[The last 512 KB of the log]\n".length + 512 * 1024);
+
+  expect((await h.call("GET", `/api/runs/424242?repository=${REPOS[0]}`)).status).toBe(404);
+  expect((await h.call("GET", `/api/jobs/424241/log?repository=${REPOS[0]}`)).status).toBe(404);
+});
+
+test("API tokens need the runs permission and stay inside their repositories", async () => {
+  h = harness();
+  const run = h.fake.addRun({ repository: REPOS[1], workflow: "ci.yml", event: "push", ref: "main", status: "completed", conclusion: "success", createdAt: h.clock.t });
+  const issue = async (name: string, permissions: object) => {
+    const res = await h.call("POST", "/api/tokens", { name, permissions, repositories: [REPOS[0]] });
+    return { authorization: `Bearer ${res.body.secret}` };
+  };
+  const none = await issue("none", { read: "all" });
+  const reader = await issue("reader", { runs: true });
+  for (const path of [`/api/runs?repository=${REPOS[0]}`, `/api/runs/${run.id}?repository=${REPOS[0]}`, `/api/jobs/${run.id * 10 + 1}/log?repository=${REPOS[0]}`]) {
+    const denied = await h.call("GET", path, undefined, none);
+    expect([path, denied.status, denied.body.error]).toEqual([path, 403, "This token needs the runs permission"]);
+  }
+  expect((await runs("", reader)).status).toBe(200);
+  for (const path of [`/api/runs?repository=${REPOS[1]}`, `/api/runs/${run.id}?repository=${REPOS[1]}`, `/api/jobs/${run.id * 10 + 1}/log?repository=${REPOS[1]}`]) {
+    expect([path, (await h.call("GET", path, undefined, reader)).status]).toEqual([path, 404]);
+  }
+  expect((await h.call("GET", `/api/runs/${run.id}?repository=${REPOS[1]}`)).status).toBe(200);
+});

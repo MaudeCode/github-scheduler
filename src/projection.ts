@@ -1,4 +1,5 @@
 import { formatLocal } from "./cron";
+import type { WorkflowJob, WorkflowRun } from "./github";
 import type { AttemptRow, AttemptState, OccurrenceRow, ScheduleRow, Store, TokenRow } from "./store";
 
 /** Server-owned presentation state. The UI renders these fields and makes no status decisions. */
@@ -29,12 +30,40 @@ function attemptView(a: AttemptRow) {
   };
 }
 
+/** The one status table for GitHub runs, jobs and steps. */
+export function workflowBadge(status: string, conclusion: string | null): { label: string; tone: Tone } {
+  const done = status === "completed";
+  const tone: Tone = !done ? "pending" : conclusion === "success" ? "ok" : conclusion === "skipped" || conclusion === "neutral" ? "neutral" : "error";
+  return { label: done ? `Completed: ${conclusion ?? "unknown"}` : status.replace(/_/g, " "), tone };
+}
+
 function workflowView(a: AttemptRow) {
   if (a.workflowStatus === null) return { status: null, conclusion: null, label: "Not checked yet", tone: "pending" as Tone, checkedAt: iso(a.workflowCheckedAt) };
-  const done = a.workflowStatus === "completed";
-  const tone: Tone = !done ? "pending" : a.workflowConclusion === "success" ? "ok" : a.workflowConclusion === "skipped" || a.workflowConclusion === "neutral" ? "neutral" : "error";
-  const label = done ? `Completed: ${a.workflowConclusion ?? "unknown"}` : a.workflowStatus.replace(/_/g, " ");
-  return { status: a.workflowStatus, conclusion: a.workflowConclusion, label, tone, checkedAt: iso(a.workflowCheckedAt) };
+  return { status: a.workflowStatus, conclusion: a.workflowConclusion, ...workflowBadge(a.workflowStatus, a.workflowConclusion), checkedAt: iso(a.workflowCheckedAt) };
+}
+
+/** A GitHub run as the API shows it. `active` says whether it can still change, so a page knows to keep following it. */
+export function runView(r: WorkflowRun) {
+  return {
+    id: r.id,
+    workflow: r.name,
+    title: r.title,
+    event: r.event,
+    branch: r.headBranch,
+    sha: r.headSha,
+    attempt: r.attempt,
+    status: r.status,
+    conclusion: r.conclusion,
+    badge: workflowBadge(r.status, r.conclusion),
+    active: r.status !== "completed",
+    createdAt: iso(r.createdAt),
+    updatedAt: iso(r.updatedAt),
+    htmlUrl: r.htmlUrl,
+  };
+}
+
+export function jobView(j: WorkflowJob) {
+  return { ...j, badge: workflowBadge(j.status, j.conclusion), steps: j.steps.map((s) => ({ ...s, badge: workflowBadge(s.status, s.conclusion) })) };
 }
 
 export type AttemptView = ReturnType<typeof attemptView>;

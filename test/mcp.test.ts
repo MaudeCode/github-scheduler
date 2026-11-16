@@ -30,6 +30,9 @@ const TOOLS: Record<string, "read" | "destructive" | undefined> = {
   list_occurrences: "read",
   reconcile_attempt: undefined,
   resolve_attempt: undefined,
+  list_runs: "read",
+  get_run: "read",
+  get_job_log: "read",
 };
 
 async function issue(permissions: object = {}, repositories: string[] | null = null) {
@@ -120,6 +123,16 @@ describe("the current protocol", () => {
     expect((await tool(client, "list_occurrences", { scheduleId: id + 1 })).json().occurrences).toEqual([]);
     expect((await tool(client, "delete_schedule", { id })).isError).toBe(false);
     expect((await h.call("GET", `/api/schedules/${id}`)).status).toBe(404);
+  });
+
+  test("the run tools follow a run from the list to its job's log", async () => {
+    h = harness();
+    const run = h.fake.addRun({ repository: REPOS[0], workflow: "release.yml", event: "push", ref: "v1.0.0", status: "completed", conclusion: "success", createdAt: h.clock.t });
+    h.fake.jobLogs.set(run.id * 10 + 1, "released\n");
+    const client = await connect((await issue({ runs: true })).secret);
+    expect((await tool(client, "list_runs", { repository: REPOS[0], branch: "v1.0.0", event: "push" })).json().runs.map((r: { id: number }) => r.id)).toEqual([run.id]);
+    const [job] = (await tool(client, "get_run", { id: run.id, repository: REPOS[0] })).json().jobs;
+    expect((await tool(client, "get_job_log", { id: job.id, repository: REPOS[0] })).text).toBe("released\n");
   });
 
   test("the operator token works through the same path", async () => {

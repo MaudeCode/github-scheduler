@@ -4,7 +4,7 @@ import type { Logger } from "./log";
 type Args = Record<string, unknown>;
 
 const INSTRUCTIONS =
-  "Manages cron schedules that dispatch GitHub Actions workflows. To add a schedule: call list_repositories, then list_workflows and list_refs for the repository, then preview_cron to check the timing, then create_schedule. A refused call returns the API's JSON error, which names any permission this token lacks; the operator grants permissions.";
+  "Manages cron schedules that dispatch GitHub Actions workflows. To add a schedule: call list_repositories, then list_workflows and list_refs for the repository, then preview_cron to check the timing, then create_schedule. To follow workflow runs, including ones the scheduler did not start: list_runs, then get_run for its jobs and steps, and get_job_log for a finished job. A refused call returns the API's JSON error, which names any permission this token lacks; the operator grants permissions.";
 
 const ID = { type: "integer", minimum: 1 };
 const REPOSITORY = { type: "string", description: "owner/repo, as list_repositories returns it" };
@@ -34,6 +34,7 @@ type Tool = {
 
 const byId = { properties: { id: ID }, required: ["id"] };
 const repositoryOnly = { properties: { repository: REPOSITORY }, required: ["repository"], readOnly: true };
+const inRepository = { properties: { id: ID, repository: REPOSITORY }, required: ["id", "repository"], readOnly: true };
 
 const TOOLS: Record<string, Tool> = {
   list_repositories: {
@@ -82,6 +83,21 @@ const TOOLS: Record<string, Tool> = {
     properties: { id: ID, outcome: { type: "string", enum: ["not_dispatched", "dispatched"] }, runId: ID },
     required: ["id", "outcome"],
   },
+  list_runs: {
+    route: "GET /api/runs",
+    description: "Recent workflow runs in a repository, newest first, of every workflow and event unless filtered. Needs the runs permission.",
+    properties: {
+      repository: REPOSITORY,
+      workflow: { type: "string", description: "Only this workflow: its file name or ID" },
+      branch: { type: "string", description: "Only runs on this branch or tag" },
+      event: { type: "string", description: "Only runs started by this event, such as push or workflow_dispatch" },
+      limit: { type: "integer", minimum: 1, maximum: 100, description: "Defaults to 30" },
+    },
+    required: ["repository"],
+    readOnly: true,
+  },
+  get_run: { route: "GET /api/runs/:id", description: "One workflow run with its jobs and their steps. Needs the runs permission.", ...inRepository },
+  get_job_log: { route: "GET /api/jobs/:id/log", description: "A finished job's log as text, at most its last 512 KB. Needs the runs permission.", ...inRepository },
 };
 
 const textResult = (text: string, isError?: true) => ({ content: [{ type: "text" as const, text }], isError });

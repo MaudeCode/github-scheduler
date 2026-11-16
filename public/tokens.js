@@ -4,6 +4,9 @@ import { $, api, button, cell, el, formDialog, groupRepositories, moment, notify
 /** The permissions a token holds per schedule: none, own or all. `create` is a checkbox of its own. */
 const SCOPED = { read: "Read", edit: "Edit", pause: "Pause and resume", trigger: "Trigger", delete: "Delete", attempts: "Resolve attempts" };
 const SCOPED_KEYS = /** @type {(keyof typeof SCOPED)[]} */ (Object.keys(SCOPED));
+/** The permissions no schedule scopes: one checkbox and one chip each. */
+const FLAGS = { create: "Create schedules", runs: "Read workflow runs" };
+const FLAG_KEYS = /** @type {(keyof typeof FLAGS)[]} */ (Object.keys(FLAGS));
 
 const count = (/** @type {number} */ n, /** @type {string} */ noun) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 /** The optional limits, each one number field and one line in the access summary. */
@@ -29,7 +32,7 @@ function accessChips(permissions, limits) {
     chip.append(el("b", scope === "all" ? "All schedules" : "Own schedules"), granted.map((k) => SCOPED[k].toLowerCase()).join(", "));
     chips.push(chip);
   }
-  if (permissions.create) chips.push(el("span", "Create schedules", "chip"));
+  for (const k of FLAG_KEYS) if (permissions[k]) chips.push(el("span", FLAGS[k], "chip"));
   if (!chips.length) chips.push(el("span", "No access", "chip muted"));
   for (const k of LIMIT_KEYS) if (limits[k]) chips.push(el("span", LIMITS[k].summary(limits[k]), "chip"));
   const wrap = el("div", undefined, "chips");
@@ -182,7 +185,7 @@ const editor = formDialog("editor", ["name", "permissions", "repositories", "lim
   const data = new FormData(form);
   const body = {
     name: data.get("name"),
-    permissions: { create: data.has("create"), ...Object.fromEntries(SCOPED_KEYS.map((k) => [k, data.get(k)])) },
+    permissions: { ...Object.fromEntries(FLAG_KEYS.map((k) => [k, data.has(k)])), ...Object.fromEntries(SCOPED_KEYS.map((k) => [k, data.get(k)])) },
     repositories: data.get("scope") === "selected" ? data.getAll("repositories") : null,
     limits: limitsFrom(form),
   };
@@ -208,7 +211,7 @@ function openEditor(t) {
     if (t) {
       field("name").value = t.name;
       for (const k of SCOPED_KEYS) field(k).value = t.permissions[k];
-      field("create").checked = t.permissions.create;
+      for (const k of FLAG_KEYS) field(k).checked = t.permissions[k];
       field("scope").value = t.repositories ? "selected" : "all";
       for (const k of LIMIT_KEYS) field(k).value = t.limits[k] ?? "";
     }
@@ -261,6 +264,15 @@ const form = /** @type {HTMLFormElement} */ ($("editor").querySelector("form"));
       row.append(td);
     }
     return row;
+  }),
+);
+$("permission-flags").append(
+  ...FLAG_KEYS.map((key) => {
+    const box = checkbox();
+    box.name = key;
+    const label = el("label", undefined, "check");
+    label.append(box, ` ${FLAGS[key]}`);
+    return label;
   }),
 );
 $("limits").append(

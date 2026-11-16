@@ -1,11 +1,11 @@
 import { join } from "node:path";
 import { Auth, mintTokenSecret, type Identity, type Principal } from "./auth";
 import type { Config } from "./config";
-import { GitHubClient, GitHubError } from "./github";
+import { GitHubClient, GitHubError, LOG_LIMIT_BYTES } from "./github";
 import { Logger } from "./log";
 import { createMcp } from "./mcp";
 import { CALLBACK_PATH, Oidc } from "./oidc";
-import { occurrenceViews, scheduleView, tokenView } from "./projection";
+import { jobView, occurrenceViews, runView, scheduleView, tokenView } from "./projection";
 import { occurrences, parseCron, runsCloserThan } from "./cron";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
 import { Store, type Permissions, type ScheduleFields, type ScheduleRow, type TokenRow } from "./store";
@@ -16,6 +16,7 @@ const STATIC: Record<string, string> = {
   "/app.js": "text/javascript",
   "/common.js": "text/javascript",
   "/history.js": "text/javascript",
+  "/runs.js": "text/javascript",
   "/tokens.js": "text/javascript",
   "/style.css": "text/css",
   "/icons.svg": "image/svg+xml",
@@ -38,6 +39,7 @@ function signedInDocument(returnTo: string): string {
 /** Comment lines on the event stream, so neither Bun's idle timeout nor a proxy closes a quiet stream. */
 const HEARTBEAT_MS = 5_000;
 const HISTORY_LIMIT = 100;
+const RUNS_LIMIT = 30;
 const encoder = new TextEncoder();
 const OIDC_SIGN_IN = `<a class="button primary" href="/auth/oidc/login">Sign in with Pocket ID</a><p class="divider">or</p>`;
 const APP_HEAD = `<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=contain" />
@@ -103,6 +105,9 @@ const TOKEN_ROUTES = new Set([
   "GET occurrences",
   "POST attempts/:id/reconcile",
   "POST attempts/:id/resolve",
+  "GET runs",
+  "GET runs/:id",
+  "GET jobs/:id/log",
 ]);
 
 type Action = keyof Permissions;
@@ -152,6 +157,25 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   async function reachableRepository(principal: Principal, name: string): Promise<string | null> {
     const repository = await installedRepository(name);
     return repository && principal.kind === "token" && !inRepositories(principal.token, repository) ? null : repository;
+  }
+
+  /** The `repository` query parameter as GitHub spells it; 404 when this caller can't reach it. */
+  async function repositoryParam(principal: Principal, url: URL): Promise<string> {
+    const repository = url.searchParams.get("repository")?.trim() ?? "";
+    const installed = repository ? await reachableRepository(principal, repository) : null;
+    if (!installed) throw new HttpError(404, { error: `GitHub App is not installed on ${repository || "that repository"}` });
+    return installed;
+  }
+
+  /** A GitHub read for a route: a failure is a 502 naming why, except GitHub's 404 when the route names what is `missing`. */
+  async function fromGitHub<T>(what: string, read: () => Promise<T>, missing?: string): Promise<T> {
+    try {
+      return await read();
+    } catch (err) {
+      if (missing && err instanceof GitHubError && err.status === 404) throw new HttpError(404, { error: missing });
+      log.warn(`Loading ${what} failed`, { error: err });
+      throw new HttpError(502, { error: `Could not load ${what} from GitHub: ${(err as Error).message}` });
+    }
   }
 
   /** Validate a schedule body against the repositories and shortest run interval this caller can use. */
@@ -264,10 +288,12 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         return { schedules: schedulesView(), filter, occurrences: historyView(filter === null ? undefined : [filter]) };
       },
     },
+    // Runs come from GitHub, so the page asks for them after its first paint.
+    "/runs": { file: "runs.html", label: "Runs", data: () => ({}) },
     "/tokens": { file: "tokens.html", label: "Tokens", data: () => ({ tokens: store.listTokens().map(tokenView) }) },
   };
 
-  const ICONS: Record<string, string> = { "/": "calendar-sync", "/history": "history", "/tokens": "key-round" };
+  const ICONS: Record<string, string> = { "/": "calendar-sync", "/history": "history", "/runs": "activity", "/tokens": "key-round" };
   /** The sidebar of every signed-in page. */
   function header(current: string): string {
     const links = Object.entries(PAGES).map(
@@ -380,18 +406,39 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
 
     if ((resource === "workflows" || resource === "refs") && parts.length === 1 && method === "GET") {
       authorize(principal, ["create", "edit"]);
-      const repository = url.searchParams.get("repository")?.trim() ?? "";
-      const installed = repository ? await reachableRepository(principal, repository) : null;
-      if (!installed) throw new HttpError(404, { error: `GitHub App is not installed on ${repository || "that repository"}` });
-      try {
-        if (resource === "refs") return json(await github.listRefs(installed));
-        const { workflows, filtered } = await github.listWorkflows(installed);
-        return json({ workflows: workflows.map((w) => ({ ...w, value: workflowReference(w.file, w.id) })), filtered });
-      } catch (err) {
-        const what = resource === "workflows" ? "workflows" : "branches and tags";
-        log.warn(`Listing ${what} failed`, { repository: installed, error: err });
-        throw new HttpError(502, { error: `Could not load ${what} from GitHub: ${(err as Error).message}` });
-      }
+      const installed = await repositoryParam(principal, url);
+      if (resource === "refs") return json(await fromGitHub("branches and tags", () => github.listRefs(installed)));
+      const { workflows, filtered } = await fromGitHub("workflows", () => github.listWorkflows(installed));
+      return json({ workflows: workflows.map((w) => ({ ...w, value: workflowReference(w.file, w.id) })), filtered });
+    }
+
+    if (resource === "runs" && parts.length === 1 && method === "GET") {
+      authorize(principal, "runs");
+      const repository = await repositoryParam(principal, url);
+      const filter = Object.fromEntries(["workflow", "branch", "event"].map((k) => [k, url.searchParams.get(k)?.trim() || undefined]));
+      const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || RUNS_LIMIT, 1), 100);
+      const runs = await fromGitHub("workflow runs", () => github.listRuns(repository, { ...filter, limit }));
+      return json({ repository, runs: runs.map(runView) });
+    }
+
+    if (resource === "runs" && parts.length === 2 && method === "GET") {
+      authorize(principal, "runs");
+      const repository = await repositoryParam(principal, url);
+      const runId = id(rawId);
+      const [run, jobs] = await fromGitHub("the run", () => Promise.all([github.getRun(repository, runId), github.listJobs(repository, runId)]), "Run not found");
+      return json({ repository, run: runView(run), jobs: jobs.map(jobView) });
+    }
+
+    if (resource === "jobs" && parts.length === 3 && action === "log" && method === "GET") {
+      authorize(principal, "runs");
+      const repository = await repositoryParam(principal, url);
+      const jobId = id(rawId);
+      const job = await fromGitHub("the job", () => github.getJob(repository, jobId), "Job not found");
+      // GitHub keeps a job's log only once it has finished.
+      if (job.status !== "completed") throw new HttpError(409, { error: "The log is available once the job completes" });
+      const { text, truncated } = await fromGitHub("the job log", () => github.jobLog(repository, jobId), "Log not found");
+      const head = truncated ? `[The last ${LOG_LIMIT_BYTES / 1024} KB of the log]\n` : "";
+      return new Response(head + text, { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
     }
 
     if (resource === "schedules" && parts.length === 1) {
