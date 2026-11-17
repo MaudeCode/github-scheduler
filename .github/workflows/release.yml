@@ -35,24 +35,34 @@ jobs:
     name: Check the release
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # to see which checks already passed on the commit
     outputs:
       tag: ${{ steps.check.outputs.tag }}
       version: ${{ steps.check.outputs.version }}
       sha: ${{ steps.check.outputs.sha }}
       prerelease: ${{ steps.check.outputs.prerelease }}
+      checks: ${{ steps.check.outputs.checks }}
     steps:
       - id: check
-        uses: MaudeCode/.github/actions/release-preflight@08c2f55e411fda2d193638c89b3a923efdf66c0b # main
+        uses: MaudeCode/.github/actions/release-preflight@7142f8bc63e5e63cdc7d0c4605f3a283de59624c # main
         with:
           tag: ${{ inputs.tag }}
           sha: ${{ inputs.sha }}
+          checks: |
+            ci.yml: Typecheck and tests
+            ci.yml: Browser checks
 
+  # Tests that already passed on this commit in main's CI are not run again. The images always are: they carry the
+  # version and are what this release publishes.
   validate:
     needs: preflight
     uses: ./.github/workflows/ci.yml
     with:
       version: ${{ needs.preflight.outputs.version }}
       sha: ${{ needs.preflight.outputs.sha }}
+      passed: ${{ needs.preflight.outputs.checks }}
 
   image:
     name: Publish Docker (${{ matrix.arch }})
@@ -159,7 +169,7 @@ jobs:
       contents: write
     steps:
       - name: Tag the released commit
-        uses: MaudeCode/.github/actions/release-tag@08c2f55e411fda2d193638c89b3a923efdf66c0b # main
+        uses: MaudeCode/.github/actions/release-tag@7142f8bc63e5e63cdc7d0c4605f3a283de59624c # main
         with:
           tag: ${{ needs.preflight.outputs.tag }}
           sha: ${{ needs.preflight.outputs.sha }}
