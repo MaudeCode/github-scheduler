@@ -183,6 +183,24 @@ test("one version starts one release: cuts at the same moment, and a cut before 
   expect([unsent.status, unsent.body.error]).toEqual([502, expect.stringContaining("Could not start v1.1.0")]);
   const before = dispatches();
   expect([(await cut("v1.1.0", head)).status, dispatches() - before]).toEqual([202, 1]);
+
+  // The same when GitHub is rate limiting: an error saying when to try again, never "started".
+  h.fake.completeRun(h.fake.runs.at(-1)!.id, "failure");
+  h.clock.advance(31_000);
+  h.fake.faults.dispatch.push({ kind: "status", status: 429, headers: { "retry-after": "60" }, body: { message: "API rate limit exceeded" } });
+  const limited = await cut("v1.1.0", head);
+  expect([limited.status, limited.body.error, limited.body.retryAt]).toEqual([503, expect.stringContaining("Could not start v1.1.0"), expect.any(String)]);
+  h.clock.advance(61_000);
+  expect((await cut("v1.1.0", head)).status).toBe(202);
+});
+
+test("a version whose release run succeeded is not started again while its tag has yet to show", async () => {
+  const head = released();
+  h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
+  // The run finished between the tag check and the run list: it succeeded, and GitHub does not show the tag yet.
+  const shipped = h.fake.addRun({ repository, workflow: "release.yml", event: "workflow_dispatch", ref: "main", inputs: { tag: "v1.1.0" }, status: "completed", conclusion: "success", createdAt: h.clock.t });
+  const again = await cut("v1.1.0", head);
+  expect([again.status, again.body.release.run.id, h.fake.dispatchRequests.length]).toEqual([200, shipped.id, 0]);
 });
 
 test("a repository releases by dispatch when release.yml, or else a workflow named Release, takes tag and sha", async () => {

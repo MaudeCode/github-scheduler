@@ -351,6 +351,9 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       const same = (run: ReleaseRun | null) => json({ release: { ...release, run } });
       const active = runs.find((r) => r.status !== "completed");
       if (active) return same({ id: active.id, htmlUrl: active.htmlUrl });
+      // A run for this version that succeeded has released it; its tag is about to show. Only a failure is retried.
+      const shipped = runs.find((r) => r.conclusion === "success");
+      if (shipped) return same({ id: shipped.id, htmlUrl: shipped.htmlUrl });
       // GitHub's run list can trail a dispatch it accepted. Until a run it did not list before shows up, the start
       // made moments ago stands; once one has, and finished, cutting again is a retry.
       const key = `${repository} ${tag}`;
@@ -361,10 +364,12 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         log.warn("Starting a release workflow failed", { repository, tag, error: outcome.error });
         throw new HttpError(409, { error: `GitHub refused ${tag}: ${outcome.error}` });
       }
-      if (outcome.state === "not_sent") {
-        // Nothing reached GitHub, so there is no start to remember and the next cut dispatches.
+      if (outcome.state === "not_sent" || outcome.state === "rate_limited") {
+        // Nothing reached GitHub, or it turned the request away for now: there is no start to remember, and the
+        // next cut dispatches.
         log.warn("Starting a release workflow failed", { repository, tag, error: outcome.error });
-        throw new HttpError(502, { error: `Could not start ${tag}: ${outcome.error}. Retrying is safe.` });
+        const retryAt = outcome.retryAt ? { retryAt: new Date(outcome.retryAt).toISOString() } : {};
+        throw new HttpError(outcome.state === "rate_limited" ? 503 : 502, { error: `Could not start ${tag}: ${outcome.error}. Retrying is safe.`, ...retryAt });
       }
       // Recorded for an unknown outcome too: a lost answer or a 5xx can follow a run GitHub did create, and a second
       // dispatch before that run is listed would publish the version twice.
