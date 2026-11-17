@@ -363,8 +363,10 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       const key = `${repository} ${tag}`;
       const started = startedReleases.get(key);
       // A run is on the branch's head whatever commit it releases, so the commit is the one this process started it
-      // for; a run it did not start is taken to release its own commit.
-      if (standing) return same({ id: standing.id, htmlUrl: standing.htmlUrl }, started?.run?.id === standing.id ? started.sha : standing.headSha);
+      // for: the run GitHub named, or, when its answer was lost, the one that was not listed before the start. A run
+      // this process did not start is taken to release its own commit.
+      const mine = started && (started.run ? started.run.id === standing?.id : standing && !started.known.has(standing.id));
+      if (standing) return same({ id: standing.id, htmlUrl: standing.htmlUrl }, mine ? started.sha : standing.headSha);
       // GitHub's run list can trail a dispatch it accepted. Until a run it did not list before shows up, the start
       // made moments ago stands; once one has, and finished, cutting again is a retry.
       if (started && now() - started.at < RELEASE_START_MS && runs.every((r) => started.known.has(r.id))) return same(started.run, started.sha);

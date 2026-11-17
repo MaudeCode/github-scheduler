@@ -192,7 +192,7 @@ function renderDetail() {
     return [...hero("Latest release", v.latest ? externalLink(v.latest.url, v.latest.tag) : "None yet", sub, { off: !v.latest }), ...(error ? [el("p", error, "error small")] : [])];
   });
 
-  show($("d-commits"), [repository, v?.commits, v?.unreleased, v?.compareUrl, v?.latest, v?.head, v?.mode], () => {
+  show($("d-commits"), [repository, v?.commits, v?.unreleased, v?.compareUrl, v?.latest, v?.head, v?.mode, cutting, fresh()], () => {
     if (!v) return [...block("Unreleased").children, skeletonList("rows", 3)];
     const rows = el("ol", undefined, "rows");
     // With no release yet there is nothing to compare with, so the head stands for what a first release would hold.
@@ -203,7 +203,12 @@ function renderDetail() {
         const aside = el("span");
         aside.append(c.url ? externalLink(c.url, c.sha.slice(0, 7)) : el("code", c.sha.slice(0, 7)), ...(c.committedAt ? [" · ", relativeEl(c.committedAt)] : []));
         // Tag last, a release stays on the commit it was started for, so any unreleased commit can be the one.
-        if (v.mode === "dispatch") aside.append(button(`Release ${c.sha.slice(0, 7)}`, "tag", () => cut(c), "quiet"));
+        if (v.mode === "dispatch") {
+          const release = button(`Release ${c.sha.slice(0, 7)}`, "tag", () => cut(c), "quiet");
+          // Like the main button: nothing is released from a view this visit has not read from GitHub.
+          release.disabled = Boolean(cutting) || !fresh();
+          aside.append(release);
+        }
         li.append(el("span", c.message, "label"), aside);
         return li;
       }),
@@ -273,7 +278,7 @@ async function cut(at) {
   const tag = chosenTag();
   const v = view();
   const repository = split.selected;
-  if (!v || !repository) return;
+  if (!v || !repository || cutting || !fresh()) return;
   if (!tag) {
     $("e-tag").textContent = "Choose a version";
     return;
