@@ -54,7 +54,11 @@ try {
             bar: document.querySelector(".side").getBoundingClientRect().height,
             control: document.querySelector("nav a").getBoundingClientRect().height,
             navFits: document.querySelector(".side nav").scrollWidth <= document.querySelector(".side nav").clientWidth,
+            split: Boolean(document.querySelector("main.split")),
+            pageScrolls: document.documentElement.scrollHeight > innerHeight,
           }));
+          // Beside each other, the list and the detail scroll on their own, so the page itself has nothing to scroll.
+          if (width > 900 && geometry.split) assert(!geometry.pageScrolls, `${engine} ${width} ${path}: the page scrolls; its panes should`);
           assert(geometry.navFits, `${engine} ${width} ${path}: navigation overflows its bar`);
           assert(geometry.width <= geometry.viewport, `${engine} ${width} ${path}: horizontal overflow`);
           if (width <= 1100) assert(geometry.bar <= geometry.control + 20, `${engine} ${width} ${path}: enlarged navigation bar`);
