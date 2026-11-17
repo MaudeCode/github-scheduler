@@ -116,6 +116,9 @@ export class FakeGitHub {
     const fake = FakeGitHub.start(DEMO_REPOSITORIES, now, 60_000);
     // Reachable from any machine looking at the demo, unlike this process's own port. The pages there do not exist.
     fake.htmlBase = "https://github.com";
+    // A tag just cut is missing from the tag list for a moment, as it can be on GitHub, so every page that follows
+    // a cut is seen waiting through it.
+    fake.tagListLagMs = 3000;
     return fake;
   }
 
