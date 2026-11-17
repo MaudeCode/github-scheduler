@@ -194,6 +194,20 @@ test("one version starts one release: cuts at the same moment, and a cut before 
   expect((await cut("v1.1.0", head)).status).toBe(202);
 });
 
+test("a release still running is found behind many newer runs of the same workflow for other events", async () => {
+  const head = released();
+  h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
+  const started = await cut("v1.1.0", head);
+  // The workflow also builds pushes, and a busy branch has made more of those than a first page holds.
+  for (let i = 0; i < 40; i++) {
+    h.clock.advance(1000);
+    h.fake.addRun({ repository, workflow: "release.yml", event: "push", ref: "main", status: "completed", conclusion: "success", createdAt: h.clock.t });
+  }
+  const again = await cut("v1.1.0", head);
+  expect([again.status, again.body.release.run.id, h.fake.dispatchRequests.length]).toEqual([200, started.body.release.run.id, 1]);
+  expect((await state()).body.attempt).toMatchObject({ tag: "v1.1.0", state: "running" });
+});
+
 test("a version whose release run succeeded is not started again while its tag has yet to show", async () => {
   const head = released();
   h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);

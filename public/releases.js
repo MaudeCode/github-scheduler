@@ -19,6 +19,8 @@ const form = /** @type {HTMLFormElement} */ ($("cut-form"));
 const customTag = /** @type {HTMLInputElement} */ ($("f-tag"));
 const cutButton = /** @type {HTMLButtonElement} */ ($("cut-button"));
 const retry = /** @type {HTMLInputElement} */ (form.querySelector('input[value="retry"]'));
+/** The failed version Retry was last made the choice for. */
+let offeredRetry = "";
 /** Each repository's last answer, so the next visit paints at once. */
 const KEPT = "releases.views";
 /** After a cut, how long to keep reading until GitHub has started the tag's runs. */
@@ -122,6 +124,10 @@ function syncForm() {
     choice.hidden = Boolean(failedTag(v)) && v.next[bump] === failedTag(v);
   }
   if (v && !failedTag(v) && retry.checked) /** @type {HTMLInputElement} */ (form.querySelector('input[value="patch"]')).checked = true;
+  // A version that has just failed, here or while being followed, becomes the choice once. After that the choice is
+  // the person's, and a refresh leaves it alone.
+  if (failedTag(v) && failedTag(v) !== offeredRetry) retry.checked = true;
+  if (v) offeredRetry = failedTag(v);
   for (const code of form.querySelectorAll("code[data-tag]")) code.textContent = choices(v)[/** @type {HTMLElement} */ (code).dataset.tag ?? ""] ?? "";
   const tag = chosenTag();
   /** @type {HTMLElement} */ (cutButton.querySelector("span")).textContent = cutting ? `Cutting ${cutting}…` : tag ? `Cut ${tag}` : "Cut release";

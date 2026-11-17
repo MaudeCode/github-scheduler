@@ -320,6 +320,10 @@ try {
         await page.screenshot({ path: `${out}/${engine}-1440-release-dispatch.png`, fullPage: true });
         // It fails again, so the next engine finds the demo's failed version as this one did.
         h.fake.completeRun(h.fake.runs.findLast((r) => r.repository === "acme-labs/cli").id, "failure");
+        // Followed to its failure, the version becomes the choice again: the button retries it, not the next patch.
+        await page.locator("#d-runs h3", { hasText: "v0.5.0 failed" }).waitFor({ timeout: 25_000 });
+        await page.locator("#cut-button:not([disabled])").waitFor();
+        assert.equal(await page.locator("#cut-button").textContent(), "Cut v0.5.0", `${engine}: a release followed to its failure is offered again`);
         console.log(`${engine}: a repository is added, a release is cut from the page and its run is followed, and a failed tag-last version is started again`);
       }
       await page.goto(origin + "/");

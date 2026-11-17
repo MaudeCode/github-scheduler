@@ -258,7 +258,9 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   }
 
   /** A dispatch repository's release runs, newest first. Each names its version in its title. */
-  const releaseRuns = (repository: string, workflow: string) => fromGitHub("the release's runs", () => github.listRuns(repository, { workflow, limit: 30 }));
+  // A release is a dispatch of its workflow. Asking for those alone, a full page of them, keeps a release that is
+  // still running in view when the workflow also runs for pushes or pull requests.
+  const releaseRuns = (repository: string, workflow: string) => fromGitHub("the release's runs", () => github.listRuns(repository, { workflow, event: "workflow_dispatch", limit: 100 }));
 
   /**
    * What releasing a repository would start from: its head, latest release, what is unreleased, and that release's
