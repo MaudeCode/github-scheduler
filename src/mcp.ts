@@ -4,7 +4,7 @@ import type { Logger } from "./log";
 type Args = Record<string, unknown>;
 
 const INSTRUCTIONS =
-  "Manages cron schedules that dispatch GitHub Actions workflows. To add a schedule: call list_repositories, then list_workflows and list_refs for the repository, then preview_cron to check the timing, then create_schedule. To follow workflow runs, including ones the scheduler did not start: list_runs, then get_run for its jobs and steps, and get_job_log for a finished job. To cut a release: get_release, then cut_release with a tag and the head SHA it returned, then get_release again to follow the runs the tag started. A refused call returns the API's JSON error, which names any permission this token lacks; the operator grants permissions.";
+  "Manages cron schedules that dispatch GitHub Actions workflows. To add a schedule: call list_repositories, then list_workflows and list_refs for the repository, then preview_cron to check the timing, then create_schedule. To follow workflow runs, including ones the scheduler did not start: list_runs, then get_run for its jobs and steps, and get_job_log for a finished job. To cut a release: get_release, then cut_release with a tag and the head SHA it returned, then get_release again to follow its runs. A repository with mode \"tag\" is released by creating the tag; one with mode \"dispatch\" by starting its release workflow, which creates the tag when it succeeds, and a failed attempt's version can be cut again. A refused call returns the API's JSON error, which names any permission this token lacks; the operator grants permissions.";
 
 const ID = { type: "integer", minimum: 1 };
 const REPOSITORY = { type: "string", description: "owner/repo, as list_repositories returns it" };
@@ -103,12 +103,12 @@ const TOOLS: Record<string, Tool> = {
   get_run: { route: "GET /api/runs/:id", description: "One workflow run with its jobs and their steps. Needs the runs permission.", ...inRepository },
   get_release: {
     route: "GET /api/releases",
-    description: "The default branch's head, the latest vX.Y.Z release tag, how many commits are unreleased, suggested next tags, and the runs the latest tag started. Needs the release permission.",
+    description: "The default branch's head, the latest vX.Y.Z release tag, how many commits are unreleased, suggested next tags, and the latest release's runs. mode says how the repository releases: \"tag\" (the tag starts its workflow) or \"dispatch\" (its release workflow is started and tags last). For dispatch, attempt is the newest release run for a later version that is running or failed ({tag, state, run}), or null. Needs the release permission.",
     ...repositoryOnly,
   },
   cut_release: {
     route: "POST /api/releases",
-    description: "Tag the default branch's head as a new release, which starts the repository's tag-triggered release workflow. sha must be the head from get_release, and tag a version after the latest. Safe to retry. Needs the release permission.",
+    description: "Release the default branch's head. In tag mode this creates the tag, which starts the tag-triggered release workflow; in dispatch mode it starts the release workflow with tag and sha, and the workflow creates the tag when it succeeds. sha must be the head from get_release, and tag a version after the latest. Safe to retry: while a version's run is going, cutting it again returns that run; after it failed, cutting it again starts a new run. Needs the release permission.",
     properties: {
       repository: REPOSITORY,
       tag: { type: "string", description: "vX.Y.Z, optionally with a prerelease such as v1.2.0-rc.1" },

@@ -52,7 +52,11 @@ export type ReleaseState = {
   head: { sha: string; message: string; committedAt: string | null; url: string | null };
   /** Every tag name starting with "v". */
   tags: string[];
+  /** The release workflow's file when the repository releases by dispatch (tag last), or null when it releases by tag. */
+  workflow: string | null;
 };
+/** What a workflow file declares: a workflow_dispatch trigger, one taking `tag` and `sha` (a tag-last release), and its name. */
+type WorkflowFile = { dispatch: boolean; release: boolean; name: string | null };
 export type UnreleasedCommit = { sha: string; message: string; author: string | null; committedAt: string | null; url: string | null };
 /** How many unreleased commits are listed; the count covers them all. */
 const UNRELEASED_SHOWN = 20;
@@ -108,8 +112,8 @@ function nextPage(link: string | null, apiUrl: string): string | null {
 export class GitHubClient {
   private key: KeyObject;
   private tokens = new Map<string, Token>();
-  /** Whether a workflow file has a workflow_dispatch trigger, by blob SHA. Content-addressed, so never stale. */
-  private dispatchableBlobs = new Map<string, boolean>();
+  /** What each workflow file declares, by blob SHA. Content-addressed, so never stale. */
+  private workflowFiles = new Map<string, WorkflowFile>();
   private installed?: { repositories: Map<string, Installed>; loadedAt: number };
   private loading?: Promise<Map<string, Installed>>;
   /** Workflow and ref lists per repository, shared by concurrent callers. Failed loads are dropped. */
@@ -399,26 +403,43 @@ export class GitHubClient {
 
   /** Dispatchability of the given workflow paths. A path missing from .github/workflows (a dynamic workflow) is not dispatchable. */
   private async dispatchableFiles(target: Installed, paths: string[]): Promise<Map<string, boolean>> {
-    let files: { path: string; sha: string; type: string }[];
+    const wanted = (await this.workflowDirectory(target)).filter((f) => paths.includes(f.path));
+    return new Map(await Promise.all(wanted.map(async (f) => [f.path, (await this.workflowFile(target, f.sha)).dispatch] as const)));
+  }
+
+  /** The files in .github/workflows on the default branch; none without the directory. Needs Contents: read. */
+  private async workflowDirectory(target: Installed): Promise<{ path: string; sha: string }[]> {
     try {
-      files = await this.get(target, "/contents/.github/workflows", "Listing workflow files failed", CONTENTS);
+      const files = await this.get<{ path: string; sha: string; type: string }[]>(target, "/contents/.github/workflows", "Listing workflow files failed", CONTENTS);
+      return files.filter((f) => f.type === "file");
     } catch (err) {
-      if (err instanceof GitHubError && err.status === 404) return new Map(); // No workflow directory.
+      if (err instanceof GitHubError && err.status === 404) return [];
       throw err;
     }
-    const wanted = files.filter((f) => f.type === "file" && paths.includes(f.path));
-    const verdicts = await Promise.all(
-      wanted.map(async (f) => {
-        let verdict = this.dispatchableBlobs.get(f.sha);
-        if (verdict === undefined) {
-          const blob = await this.get<{ content: string }>(target, `/git/blobs/${f.sha}`, "Reading workflow file failed", CONTENTS);
-          verdict = hasDispatchTrigger(Buffer.from(blob.content, "base64").toString("utf8"));
-          this.dispatchableBlobs.set(f.sha, verdict);
-        }
-        return [f.path, verdict] as const;
-      }),
-    );
-    return new Map(verdicts);
+  }
+
+  private async workflowFile(target: Installed, sha: string): Promise<WorkflowFile> {
+    let file = this.workflowFiles.get(sha);
+    if (!file) {
+      const blob = await this.get<{ content: string }>(target, `/git/blobs/${sha}`, "Reading workflow file failed", CONTENTS);
+      file = readWorkflow(Buffer.from(blob.content, "base64").toString("utf8"));
+      this.workflowFiles.set(sha, file);
+    }
+    return file;
+  }
+
+  /**
+   * The workflow a repository releases through by dispatch (tag last): release.yml, or when there is none, a workflow
+   * named Release, if it takes `tag` and `sha` by workflow_dispatch. Null when the repository releases by tag.
+   */
+  private releaseWorkflow(target: Installed): Promise<string | null> {
+    return this.listing("release-workflow", target.fullName, async () => {
+      const files = await this.workflowDirectory(target);
+      const own = files.find((f) => f.path === ".github/workflows/release.yml");
+      const read = await Promise.all((own ? [own] : files).map(async (f) => ({ f, w: await this.workflowFile(target, f.sha) })));
+      const found = read.find(({ w }) => w.release && (own || w.name === "Release"));
+      return found ? found.f.path.split("/").pop()! : null;
+    });
   }
 
   /** The default branch first, then the other branches, then tags. Without Contents: read, only the default branch. */
@@ -459,15 +480,17 @@ export class GitHubClient {
   async releaseState(repository: string): Promise<ReleaseState> {
     const target = await this.installedOrThrow(repository);
     const repo = await this.get<{ default_branch: string; html_url: string }>(target, "", "Reading repository failed");
-    const [commit, refs] = await Promise.all([
+    const [commit, refs, workflow] = await Promise.all([
       this.get<{ sha: string; html_url?: string; commit: { message: string; committer?: { date?: string } } }>(target, `/commits/${encodeURIComponent(repo.default_branch)}`, "Reading the default branch failed", CONTENTS),
       this.paginate(`${repoPath(target)}/git/matching-refs/tags/v?per_page=100`, await this.installationToken(target, CONTENTS), (b) => b as { ref: string }[], "Listing tags failed"),
+      this.releaseWorkflow(target),
     ]);
     return {
       defaultBranch: repo.default_branch,
       htmlUrl: repo.html_url,
       head: { sha: commit.sha, message: commit.commit.message.split("\n")[0]!, committedAt: commit.commit.committer?.date ?? null, url: commit.html_url ?? null },
       tags: refs.items.map((r) => r.ref.replace(/^refs\/tags\//, "")),
+      workflow,
     };
   }
 
@@ -575,17 +598,25 @@ function repoPath(target: Installed): string {
   return `/repos/${encodePath(...(target.fullName.split("/") as [string, string]))}`;
 }
 
-/** Whether a workflow file's `on:` includes workflow_dispatch (string, list or map form). Unparseable files are not dispatchable. */
-function hasDispatchTrigger(yaml: string): boolean {
-  let on: unknown;
+/**
+ * What a workflow file declares. `on:` may name workflow_dispatch as a string, in a list or as a key; only the key
+ * form has inputs. An unparseable file declares nothing.
+ */
+function readWorkflow(yaml: string): WorkflowFile {
+  let doc: { name?: unknown; on?: unknown } | null;
   try {
-    on = (Bun.YAML.parse(yaml) as { on?: unknown } | null)?.on;
+    doc = Bun.YAML.parse(yaml) as typeof doc;
   } catch {
-    return false;
+    return { dispatch: false, release: false, name: null };
   }
-  if (typeof on === "string") return on === "workflow_dispatch";
-  if (Array.isArray(on)) return on.includes("workflow_dispatch");
-  return typeof on === "object" && on !== null && "workflow_dispatch" in on;
+  const on = doc?.on;
+  const trigger = typeof on === "object" && on !== null && !Array.isArray(on) ? (on as Record<string, unknown>).workflow_dispatch : undefined;
+  const inputs = (trigger as { inputs?: unknown } | null | undefined)?.inputs;
+  return {
+    dispatch: typeof on === "string" ? on === "workflow_dispatch" : Array.isArray(on) ? on.includes("workflow_dispatch") : typeof on === "object" && on !== null && "workflow_dispatch" in on,
+    release: typeof inputs === "object" && inputs !== null && "tag" in inputs && "sha" in inputs,
+    name: typeof doc?.name === "string" ? doc.name : null,
+  };
 }
 
 type RawRun = {

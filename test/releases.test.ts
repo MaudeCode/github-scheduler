@@ -3,6 +3,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig } from "../src/config";
+import { TAG_LAST_RELEASE } from "../src/fake-github";
 import { tagPayload } from "../src/signing";
 import { compareVersions, latestRelease, nextReleases, parseVersion } from "../src/validation";
 import { REPOS, harness, type Harness } from "./harness";
@@ -102,6 +103,61 @@ test("with a signing key, the tag names the signer and carries an SSH signature 
   expect(() => loadConfig({ ...base, TAG_SIGNER_NAME: "Release Bot" })).toThrow("Tag signing is partially configured");
   writeFileSync(keyFile, "not a key");
   expect(() => loadConfig({ ...base, ...signer })).toThrow("must be an OpenSSH ed25519 private key without a passphrase");
+});
+
+test("a tag-last repository releases by dispatching its release workflow, which tags only when it succeeds", async () => {
+  const head = released();
+  h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
+  const dispatches = () => h.fake.dispatchRequests.length;
+  expect((await state()).body).toMatchObject({ mode: "dispatch", attempt: null, latest: { tag: "v1.1.0-rc.1" }, runs: [] });
+
+  const started = await cut("v1.1.0", head);
+  expect([started.status, started.body.release]).toEqual([202, expect.objectContaining({ tag: "v1.1.0", sha: head, run: expect.objectContaining({ id: expect.any(Number) }) })]);
+  expect(h.fake.dispatchRequests).toEqual([{ repository, workflow: "release.yml", ref: "main", inputs: { tag: "v1.1.0", sha: head } }]);
+  // The scheduler never tags a tag-last repository: it asks for no Contents: write and writes no ref.
+  expect([h.fake.taggedCommit(repository, "v1.1.0"), refWrites(), h.fake.tokenRequests.some((t) => t.permissions.contents === "write")]).toEqual([null, 0, false]);
+  expect((await state()).body.attempt).toMatchObject({ tag: "v1.1.0", state: "running", badge: { tone: "pending" }, run: { id: started.body.release.run.id, title: "Release v1.1.0" } });
+
+  // While its run is going, cutting it again is the same release.
+  const again = await cut("v1.1.0", head);
+  expect([again.status, again.body.release.run.id, dispatches()]).toEqual([200, started.body.release.run.id, 1]);
+
+  // A failed run leaves no tag, and the same version is cut again.
+  h.fake.completeRun(started.body.release.run.id, "failure");
+  const failed = (await state()).body;
+  expect([failed.latest.tag, failed.attempt]).toEqual(["v1.1.0-rc.1", expect.objectContaining({ tag: "v1.1.0", state: "failed", badge: { label: "v1.1.0 failed", tone: "error" } })]);
+  const retried = await cut("v1.1.0", head);
+  expect([retried.status, dispatches(), h.fake.taggedCommit(repository, "v1.1.0")]).toEqual([202, 2, null]);
+
+  // The run that succeeds creates the tag: the version is released and no longer an attempt.
+  h.fake.completeRun(retried.body.release.run.id);
+  const shipped = (await state()).body;
+  expect([h.fake.taggedCommit(repository, "v1.1.0"), shipped.latest.tag, shipped.attempt]).toEqual([head, "v1.1.0", null]);
+  expect(shipped.runs.map((r: { id: number }) => r.id)).toEqual([retried.body.release.run.id, started.body.release.run.id]);
+  expect([(await cut("v1.1.0", head)).status, dispatches()]).toEqual([200, 2]);
+});
+
+test("a repository releases by dispatch when release.yml, or else a workflow named Release, takes tag and sha", async () => {
+  h = harness();
+  const mode = async () => (await state()).body.mode;
+  const other = { ...TAG_LAST_RELEASE, path: ".github/workflows/publish.yml" };
+  const plain = { ...TAG_LAST_RELEASE, content: "name: Release\non: [push, workflow_dispatch]\n" };
+  for (const [workflows, expected] of [
+    [[], "tag"],
+    [[plain], "tag"],
+    [[other], "dispatch"],
+    [[{ ...other, name: "Publish", content: other.content!.replace("name: Release", "name: Publish") }], "tag"],
+    [[plain, other], "tag"],
+  ] as const) {
+    h.fake.setWorkflows(repository, [...workflows]);
+    h.clock.advance(61_000); // past the cached answer
+    expect([workflows.map((w) => w.path), await mode()]).toEqual([workflows.map((w) => w.path), expected]);
+  }
+  // The workflow named Release is the one dispatched.
+  h.fake.setWorkflows(repository, [other]);
+  h.clock.advance(61_000);
+  expect((await cut("v0.0.1", (await state()).body.head.sha)).status).toBe(202);
+  expect(h.fake.dispatchRequests.at(-1)?.workflow).toBe("publish.yml");
 });
 
 test("API tokens need the release permission and stay inside their repositories", async () => {

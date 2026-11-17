@@ -1,6 +1,7 @@
 import { formatLocal } from "./cron";
 import type { WorkflowJob, WorkflowRun } from "./github";
 import type { AttemptRow, AttemptState, OccurrenceRow, ScheduleRow, Store, TokenRow } from "./store";
+import { compareVersions, parseVersion } from "./validation";
 
 /** Server-owned presentation state. The UI renders these fields and makes no status decisions. */
 export type Tone = "ok" | "pending" | "warn" | "error" | "neutral";
@@ -62,6 +63,30 @@ export function runView(r: WorkflowRun, repository: string) {
     createdAt: iso(r.createdAt),
     updatedAt: iso(r.updatedAt),
     htmlUrl: r.htmlUrl,
+  };
+}
+
+/** The version a tag-last release run is for, from its title `Release <tag>`; null for any other run. */
+export function releaseRunTag(r: WorkflowRun): string | null {
+  const tag = r.title?.match(/^Release (\S+)$/)?.[1];
+  return tag && parseVersion(tag) ? tag : null;
+}
+
+/**
+ * A tag-last release under way: the newest release run for a version after `latest`, running or failed. One that
+ * succeeded is not an attempt, since its tag exists and is the latest release. `runs` are newest first.
+ */
+export function releaseAttempt(runs: WorkflowRun[], latest: string | null, repository: string) {
+  const after = (tag: string) => !latest || compareVersions(parseVersion(tag)!, parseVersion(latest)!) > 0;
+  const run = runs.find((r) => releaseRunTag(r) !== null && after(releaseRunTag(r)!));
+  if (!run || run.conclusion === "success") return null;
+  const tag = releaseRunTag(run)!;
+  const running = run.status !== "completed";
+  return {
+    tag,
+    state: running ? ("running" as const) : ("failed" as const),
+    badge: running ? { label: `Releasing ${tag}`, tone: "pending" as Tone } : { label: `${tag} failed`, tone: "error" as Tone },
+    run: runView(run, repository),
   };
 }
 

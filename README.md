@@ -178,11 +178,11 @@ All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's ses
 | `GET /api/runs?repository=&workflow=&branch=&event=&limit=` | Recent [workflow runs](#following-runs) of every workflow in the repository, newest first (default 30, max 100). `workflow` is a file name or ID. With no `repository`: the newest runs across every repository the caller can reach (default 50, max 100; the other filters do not apply), with `unavailable` naming any repository GitHub did not answer for. Each repository's list is then reused for a minute, or 8 seconds while a run there is in progress. Every run carries its `repository`. |
 | `GET /api/runs/:id?repository=` | One run and the jobs of its latest attempt, with their steps. |
 | `GET /api/jobs/:id/log?repository=` | A finished job's log as `text/plain`, at most its last 512 KB. `409` while the job is still running; `503` with `Retry-After` while four other logs are downloading. |
-| `GET /api/releases?repository=` | What a [release](#cutting-releases) would start from: `defaultBranch`, `head` (`sha`, first line of `message`, `committedAt`, `url`), `latest` release tag and its `url`, `unreleased` commit count with the newest 20 `commits` (`sha`, `message`, `author`, `committedAt`, `url`) and `compareUrl`, suggested `next` `patch`, `minor` and `major` tags, and the `runs` the latest tag started. |
+| `GET /api/releases?repository=` | What a [release](#cutting-releases) would start from: `defaultBranch`, `head` (`sha`, first line of `message`, `committedAt`, `url`), `latest` release tag and its `url`, `unreleased` commit count with the newest 20 `commits` (`sha`, `message`, `author`, `committedAt`, `url`) and `compareUrl`, suggested `next` `patch`, `minor` and `major` tags, and the latest release's `runs`. `mode` is `"tag"` or `"dispatch"` (see [tag-last releases](#tag-last-releases)); for a dispatch repository, `runs` are those titled `Release <latest tag>`, and `attempt` is the newest release run for a later version as `{tag, state: "running" \| "failed", badge, run}`, or `null`. |
 | `GET /api/release-repositories` | The repositories on the Releases page. Operator only, like the next two. |
 | `POST /api/release-repositories` | Add one. Body `{repository}`, which must be installed. Returns the list. |
 | `DELETE /api/release-repositories?repository=` | Take one off. Returns the list. |
-| `POST /api/releases` | Cut a release. Body `{repository, tag, sha}`: `sha` must be the current head, and `tag` a version after the latest. `201` with `{release: {repository, tag, sha, tagUrl}}`; a retry of a release that exists returns `200`. |
+| `POST /api/releases` | Cut a release. Body `{repository, tag, sha}`: `sha` must be the current head, and `tag` a version after the latest. `201` with `{release: {repository, tag, sha, tagUrl}}`; a retry of a release that exists returns `200`. For a dispatch repository it starts the release workflow instead: `202` with the `release` and its `run` (`id`, `htmlUrl`, or `null` when GitHub did not say), or `200` with the run already going for that version. |
 | `GET /api/tokens` | Unrevoked API tokens. Operator only, like every `/api/tokens` route. |
 | `POST /api/tokens` | Issue a token. Returns `{token, secret}`. |
 | `PUT /api/tokens/:id` | Replace `name`, `permissions`, `repositories` and `limits`. Leaving `limits` out keeps the current ones. |
@@ -302,7 +302,7 @@ Runs, jobs and logs are read from GitHub on every request with the same Actions 
 
 ## Cutting releases
 
-Across these repositories a release is the same act: push a `vX.Y.Z` tag on a default-branch commit, and a workflow triggered by `push: tags: v*` builds and publishes it. The Releases page (`/releases`) does that push.
+A repository releases by tag or [tag last](#tag-last-releases). By tag, a release is a `vX.Y.Z` tag pushed on a default-branch commit, and a workflow triggered by `push: tags: v*` builds and publishes it; the Releases page (`/releases`) does that push. Tag last, the page starts the release workflow, which tags when it succeeds.
 
 The page lists the repositories you add to it ("Add", which offers every repository the GitHub App is installed on; the bin icon on a repository takes it off again, and changes nothing on GitHub). Each row shows the latest release tag, how many commits are unreleased, and a dot for how its latest release run went. Choosing one shows the latest version, the release controls, the unreleased commits themselves, and the runs the latest tag started. Pick Patch, Minor or Major, each showing the tag it would cut, or Custom for any `vX.Y.Z` with an optional prerelease such as `v1.5.0-rc.1`, then "Cut". After a confirmation, Scheduler creates an annotated tag at the head (message `<repo> X.Y.Z`) and then its ref. GitHub treats that like a pushed tag, so the release workflow starts. The page then follows the runs the tag started, each opening in the [run view](#following-runs), and reads again every 10 seconds until they finish, or for up to two minutes while GitHub has started none yet.
 
@@ -316,6 +316,12 @@ The rules, checked against GitHub at the moment of the cut:
 - GitHub refusing the tag (a ruleset, a missing permission) is a `409` with GitHub's message. A timeout or GitHub error is a `502`; retrying is safe.
 
 Each cut is logged with the repository, tag, commit and who cut it. Tags are unsigned unless a signing key is set.
+
+### Tag-last releases
+
+A repository can instead follow the tag-last contract (`RELEASES.md` in the public `MaudeCode/.github` repository): its release workflow is dispatched with the version and commit, and creates the tag itself as its last step, so a release that fails leaves no tag and the same version is released again. Scheduler tells the two kinds apart from the default branch's workflow files, with nothing to configure: a repository releases by dispatch when `.github/workflows/release.yml` has a `workflow_dispatch` trigger with inputs `tag` and `sha`, or, when there is no `release.yml`, when a workflow whose `name` is `Release` does. Any other repository releases by tag as above.
+
+For such a repository the same checks apply (a version tag, after the latest, at the head that was shown), then Scheduler dispatches the release workflow on the default branch with inputs `{tag, sha}`, with the same `actions: write` token schedules use. It never creates the tag. A version's runs are the release workflow's runs titled exactly `Release <tag>`, which the contract's `run-name` gives them. While one of them is queued or running, cutting that version again returns it and starts nothing; after it failed, cutting it again starts a new run. The page shows a version in progress or failed with its run, and offers a failed version first ("Retry"), beside the usual next versions.
 
 ### Signed release tags
 
@@ -339,7 +345,7 @@ Copying the files directly is only safe while the service is stopped, and must i
 
 ## Live provisioning (not done by this repository)
 
-1. Create a GitHub App with repository permission **Actions: Read and write** (Metadata read is implied). Optionally add **Contents**: with **Read-only**, the schedule form lists only workflows with a `workflow_dispatch` trigger and offers branches and tags for the ref; without it, the form lists every active workflow and the ref is typed. **Read and write** also lets Scheduler [cut releases](#cutting-releases); only that uses write, with a token limited to the one repository. Dispatch never uses Contents. No webhooks or events are needed.
+1. Create a GitHub App with repository permission **Actions: Read and write** (Metadata read is implied). Optionally add **Contents**: with **Read-only**, the schedule form lists only workflows with a `workflow_dispatch` trigger and offers branches and tags for the ref; without it, the form lists every active workflow and the ref is typed. **Read and write** also lets Scheduler [cut releases](#cutting-releases) by tag; only that uses write, with a token limited to the one repository. A [tag-last](#tag-last-releases) repository needs only Read-only, to find its release workflow; it is started like any dispatch. Dispatch never uses Contents. No webhooks or events are needed.
    If a repository restricts who may create `v*` tags with a ruleset, add the App as a bypass actor on that ruleset, or cutting a release there is refused.
 2. Install it with **Only select repositories** and pick the repositories you want to schedule, then download a private key.
 3. Ensure each target workflow has an `on: workflow_dispatch` trigger with the inputs your schedules send.
