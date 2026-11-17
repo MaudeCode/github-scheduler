@@ -10,10 +10,16 @@ export const when = (iso) => (iso ? (new Date(iso).getFullYear() === new Date().
 
 const RELATIVE = new Intl.RelativeTimeFormat(undefined, { numeric: "auto", style: "long" });
 
-/** How far `iso` is from now: "in 6 hours", "2 minutes ago", "yesterday". @param {string | null} iso */
-export function relative(iso) {
+/**
+ * How far `iso` is from now: "2 minutes ago", "yesterday", and for something still to come, "in 6 hours".
+ * A moment that has happened is never shown ahead of now: this device's clock can run behind the server's, and
+ * "last used in under a minute" is not a thing that can be true. Only `upcoming` moments, such as a next run, may be.
+ * @param {string | null} iso @param {boolean} [upcoming] the moment is expected in the future
+ */
+export function relative(iso, upcoming = false) {
   if (!iso) return "—";
-  const seconds = Math.round((new Date(iso).getTime() - Date.now()) / 1000);
+  const ahead = Math.round((new Date(iso).getTime() - Date.now()) / 1000);
+  const seconds = upcoming ? ahead : Math.min(ahead, 0);
   /** @type {[Intl.RelativeTimeFormatUnit, number][]} */
   const units = [["year", 31_536_000], ["month", 2_592_000], ["week", 604_800], ["day", 86_400], ["hour", 3600], ["minute", 60]];
   for (const [unit, size] of units) if (Math.abs(seconds) >= size) return RELATIVE.format(Math.trunc(seconds / size), unit);

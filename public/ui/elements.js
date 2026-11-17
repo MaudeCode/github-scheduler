@@ -40,10 +40,15 @@ export function externalLink(href, text) {
 /** @param {{label: string, tone: string}} badge */
 export const badge = (badge) => el("span", badge.label, `badge tone-${badge.tone}`);
 
-/** An element showing how far `iso` is from now, kept current by `tick()`. @param {string} iso @param {string} [className] */
-export function relativeEl(iso, className) {
-  const node = el("span", relative(iso), className);
+/**
+ * An element showing how far `iso` is from now, kept current by `tick()`. A moment that has happened never reads as
+ * still to come; pass `upcoming` for one that is expected ahead, such as a next run.
+ * @param {string} iso @param {boolean} [upcoming]
+ */
+export function relativeEl(iso, upcoming = false) {
+  const node = el("span", relative(iso, upcoming));
   node.dataset.rel = iso;
+  if (upcoming) node.dataset.upcoming = "";
   return node;
 }
 
@@ -58,7 +63,7 @@ export function agoEl(iso, className) {
 /** Re-render every relative time on the page once a minute, so "in 10 minutes" does not go stale between changes. */
 export function tick() {
   setInterval(() => {
-    for (const node of document.querySelectorAll("[data-rel]")) node.textContent = relative(/** @type {HTMLElement} */ (node).dataset.rel ?? null);
+    for (const node of document.querySelectorAll("[data-rel]")) node.textContent = relative(/** @type {HTMLElement} */ (node).dataset.rel ?? null, "upcoming" in /** @type {HTMLElement} */ (node).dataset);
     for (const node of document.querySelectorAll("[data-ago]")) node.textContent = ago(/** @type {HTMLElement} */ (node).dataset.ago ?? "");
   }, 60_000);
 }

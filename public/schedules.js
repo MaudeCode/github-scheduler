@@ -297,7 +297,7 @@ function renderList() {
         status: last ? { label: `Last dispatch: ${last.summary.label}`, tone: last.summary.tone } : s.state,
         name: s.name,
         sub: `${s.repository} · ${describeCron(s.cron) ?? s.cron}`,
-        lead: s.enabled && s.nextRunAt ? relativeEl(s.nextRunAt) : "Paused",
+        lead: s.enabled && s.nextRunAt ? relativeEl(s.nextRunAt, true) : "Paused",
         trail: s.enabled && s.nextRunLocal ? s.nextRunLocal.slice(0, 16) : "",
         off: !s.enabled,
       });
@@ -328,7 +328,7 @@ async function renderDetail() {
   const heroEl = el("div", undefined, "hero");
   heroEl.append(
     ...(s.enabled && s.nextRunAt
-      ? hero("Next run", relativeEl(s.nextRunAt), `${s.nextRunLocal} · ${when(s.nextRunAt)} local`)
+      ? hero("Next run", relativeEl(s.nextRunAt, true), `${s.nextRunLocal} · ${when(s.nextRunAt)} local`)
       : hero("Next run", "Paused", "Resume to schedule the next run.", { off: true })),
   );
 
@@ -371,7 +371,7 @@ async function renderDetail() {
     upcomingList.replaceChildren(
       ...next.value.next.map((/** @type {string} */ t) => {
         const li = el("li");
-        li.append(el("span", format.format(new Date(t))), relativeEl(t));
+        li.append(el("span", format.format(new Date(t))), relativeEl(t, true));
         return li;
       }),
     );

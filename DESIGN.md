@@ -79,7 +79,7 @@ Page width `--page` is 1200 px, left aligned.
 - **Notification** `#status`, shown by `notify()`: a popover at the bottom centre of the screen, above the page and any open dialog, so nothing under it moves. An accent edge for confirmations, which go after six seconds; an error edge and text for errors, which stay until replaced or clicked.
 - **Loading**: `.bone` bars and `.skeleton` rows stand where content will be, at its size, and pulse gently. A region still loading is `aria-busy`. An empty state shows only once a load has said there is nothing.
 - **Transitions**: pages cross-fade over 140 ms with the sidebar held still (`@view-transition`), and choosing from a pick list fades the panes (`transition()`). Both are off under `prefers-reduced-motion`, and a browser without view transitions swaps at once.
-- **Relative times** are rendered by `relativeEl()` and re-rendered every minute by `tick()`, so "in 10 minutes" never goes stale between server changes.
+- **Relative times** are rendered by `relativeEl()` and re-rendered every minute by `tick()`, so "in 10 minutes" never goes stale between server changes. A moment that has happened never reads as still to come, whatever this device's clock says; only a time expected ahead, such as a next run, is drawn with `relativeEl(iso, true)`.
 
 ## Schedules page
 
