@@ -357,13 +357,18 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       const started = startedReleases.get(key);
       if (started && now() - started.at < RELEASE_START_MS && runs.every((r) => started.known.has(r.id))) return same(started.run);
       const outcome = await github.dispatch({ repository, workflow, ref: branch, inputs: { tag, sha } });
-      if (outcome.state !== "accepted") {
+      if (outcome.state === "rejected") {
         log.warn("Starting a release workflow failed", { repository, tag, error: outcome.error });
-        if (outcome.state === "rejected") throw new HttpError(409, { error: `GitHub refused ${tag}: ${outcome.error}` });
-        throw new HttpError(502, { error: `Could not start ${tag}: ${outcome.error}. Retrying is safe.` });
+        throw new HttpError(409, { error: `GitHub refused ${tag}: ${outcome.error}` });
       }
+      // Recorded for an unknown outcome too: a lost answer or a 5xx can follow a run GitHub did create, and a second
+      // dispatch before that run is listed would publish the version twice.
       const run: ReleaseRun | null = outcome.runId ? { id: outcome.runId, htmlUrl: outcome.htmlUrl ?? null } : null;
       startedReleases.set(key, { at: now(), known: new Set(runs.map((r) => r.id)), run });
+      if (outcome.state !== "accepted") {
+        log.warn("Starting a release workflow may have failed", { repository, tag, error: outcome.error });
+        throw new HttpError(502, { error: `Could not confirm ${tag} started: ${outcome.error}. Cutting it again is safe: a run GitHub did start is found, not started twice.` });
+      }
       recent.delete(repository); // Its release run should show in the all-repositories list at once.
       log.info("Release workflow started", { repository, tag, sha, workflow, by: who(principal) });
       return json({ release: { ...release, run } }, 202);

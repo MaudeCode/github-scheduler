@@ -156,6 +156,18 @@ test("one version starts one release: cuts at the same moment, and a cut before 
   h.clock.advance(11_000);
   h.fake.completeRun(retried.body.release.run.id, "failure");
   expect([(await cut("v1.1.0", head)).status, dispatches()]).toEqual([202, 3]);
+
+  // GitHub made the run but its answer was a 5xx: the start is unknown, and cutting again must not make a second.
+  h.clock.advance(11_000);
+  h.fake.completeRun(h.fake.runs.at(-1)!.id, "failure");
+  h.fake.faults.dispatch.push({ kind: "create-then-status", status: 502 });
+  const lost = await cut("v1.1.0", head);
+  expect([lost.status, lost.body.error]).toEqual([502, expect.stringContaining("Could not confirm v1.1.0 started")]);
+  expect([(await cut("v1.1.0", head)).status, dispatches()]).toEqual([200, 4]);
+  // Once the run GitHub made is listed, it is the release in progress.
+  h.clock.advance(11_000);
+  const found = await cut("v1.1.0", head);
+  expect([found.status, found.body.release.run.id, dispatches()]).toEqual([200, h.fake.runs.at(-1)!.id, 4]);
 });
 
 test("a repository releases by dispatch when release.yml, or else a workflow named Release, takes tag and sha", async () => {
