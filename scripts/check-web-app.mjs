@@ -267,10 +267,17 @@ try {
         await page.locator("#ask .actions button", { hasText: "Cancel" }).click();
         assert.equal(h.fake.taggedCommit("example-org/api", "v1.4.1"), null, "Cancelling the question cuts nothing");
         await page.locator("#cut-button:not([disabled])").click();
+        // What is about to be tagged is laid out to check: the repository, then the commit.
+        assert.deepEqual(await page.locator("#ask .facts dt").allTextContents(), ["Repository", "Commit"], `${engine}: the question names what it tags`);
+        assert.equal(await page.locator("#ask .facts dd").first().textContent(), "example-org/api", `${engine}: the question names the repository`);
         await page.screenshot({ path: `${out}/${engine}-1440-confirm.png` });
+        // GitHub's tag list can trail a new tag. Until it catches up the view is still the release before, whose
+        // finished runs must not end the wait: the new tag's run shows without a reload.
+        h.fake.tagListLagMs = 3000;
         await page.locator("#ask-submit", { hasText: "Cut v1.4.1" }).click();
         await page.locator("#d-runs h3", { hasText: "Runs for v1.4.1" }).waitFor();
-        await page.locator("#d-runs a", { hasText: "v1.4.1" }).waitFor();
+        await page.locator("#d-runs a", { hasText: "v1.4.1" }).waitFor({ timeout: 25_000 });
+        h.fake.tagListLagMs = 0;
         assert.equal(h.fake.taggedCommit("example-org/api", "v1.4.1"), (await h.call("GET", "/api/releases?repository=example-org/api")).body.head.sha);
         await page.screenshot({ path: `${out}/${engine}-1440-release-cut.png`, fullPage: true });
         console.log(`${engine}: a repository is added, a release is cut from the page and its run is followed`);

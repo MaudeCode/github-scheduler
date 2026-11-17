@@ -29,9 +29,15 @@ let repositories = [];
 let views = recallAnswer(KEPT) ?? {};
 /** When this visit read each repository, or why it couldn't. @type {Map<string, { at: number, error?: string }>} */
 const read = new Map();
-/** Until when a new tag's runs are awaited, and the tag being cut right now. */
-let awaitRunsUntil = 0;
+/** The tag just cut, whose runs are awaited until `until`, and the tag being cut right now. */
+let awaited = { tag: "", until: 0 };
 let cutting = "";
+/**
+ * Whether the page is still waiting on the tag it cut: GitHub can take a moment to list a new tag and to start its
+ * runs, and until both show, the view is still the release before it, whose finished runs must not end the wait.
+ * @param {any} v
+ */
+const awaiting = (v) => Date.now() < awaited.until && (v?.latest?.tag !== awaited.tag || !v.runs.length);
 
 /** What the Status filter's choices mean for a repository's release state. @type {Record<string, (v: any) => boolean>} */
 const STATUSES = {
@@ -77,7 +83,7 @@ const split = splitPage({
   back: "Back to releases",
   render,
   changed() {
-    awaitRunsUntil = 0;
+    awaited = { tag: "", until: 0 };
     form.reset();
     $("e-tag").textContent = "";
     void refresh();
@@ -185,15 +191,17 @@ function renderDetail() {
 
   syncForm();
 
-  show($("d-runs"), [repository, v?.runs, v?.latest, Date.now() < awaitRunsUntil], () => {
+  show($("d-runs"), [repository, v?.runs, v?.latest, awaiting(v)], () => {
     if (!v) return [...block("Runs").children, skeletonList("pick-list flush", 1)];
     if (!v.latest) return [];
     const all = el("a", "All runs");
     all.href = `/runs?${new URLSearchParams({ repository })}`;
     const list = el("ul", undefined, "pick-list flush");
     list.append(...v.runs.map((/** @type {any} */ run) => runItem(run).li));
-    const none = !v.latest ? "" : Date.now() < awaitRunsUntil ? `Waiting for GitHub to start ${v.latest.tag}'s runs…` : `${v.latest.tag} started no runs`;
-    return [...block(v.latest ? `Runs for ${v.latest.tag}` : "Runs", all).children, ...(v.runs.length ? [list] : [el("p", none, "muted small")])];
+    // While the tag just cut is awaited, the release before it is not what was asked about.
+    const tag = awaiting(v) ? awaited.tag : v.latest.tag;
+    const waiting = awaiting(v) ? `Waiting for GitHub to start ${tag}'s runs…` : "";
+    return [...block(`Runs for ${tag}`, all).children, ...(waiting ? [el("p", waiting, "muted small")] : v.runs.length ? [list] : [el("p", `${tag} started no runs`, "muted small")])];
   });
 }
 
@@ -223,7 +231,7 @@ async function readAll() {
   const due = repositories.filter((r) => r === split.selected || Date.now() - (read.get(r)?.at ?? 0) > ROW_FRESH_MS);
   await Promise.all(due.map(load));
   const v = view();
-  return Boolean(v && (v.runs.some((/** @type {any} */ r) => r.active) || (Date.now() < awaitRunsUntil && !v.runs.length)));
+  return Boolean(v && (v.runs.some((/** @type {any} */ r) => r.active) || awaiting(v)));
 }
 
 async function cut() {
@@ -232,14 +240,16 @@ async function cut() {
   const v = view();
   const repository = split.selected;
   if (!v || !tag || !repository) return;
-  const body = `This tags ${v.defaultBranch} at ${v.head.sha.slice(0, 7)} (“${v.head.message}”) in ${repository} and starts its release workflow. A release tag can't be moved afterwards.`;
-  if (!(await confirmAction({ title: `Cut ${tag}?`, body, action: `Cut ${tag}` }))) return;
+  const commit = el("span");
+  commit.append(el("code", v.head.sha.slice(0, 7)), ` on ${v.defaultBranch}`, el("span", v.head.message, "sub"));
+  const facts = /** @type {[string, (Node | string)[]][]} */ ([["Repository", [repository]], ["Commit", [commit]]]);
+  if (!(await confirmAction({ title: `Cut ${tag}?`, facts, body: "Starts the release workflow. The tag can't be moved afterwards.", action: `Cut ${tag}` }))) return;
   cutting = tag;
   syncForm();
   try {
     const { release } = await api("POST", "/api/releases", { repository, tag, sha: v.head.sha });
     notify(`Tagged ${release.tag} in ${repository}`);
-    awaitRunsUntil = Date.now() + AWAIT_RUNS_MS;
+    awaited = { tag: release.tag, until: Date.now() + AWAIT_RUNS_MS };
     form.reset();
   } catch (err) {
     const fields = /** @type {any} */ (err).data?.fields;

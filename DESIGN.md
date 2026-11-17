@@ -139,7 +139,7 @@ Built by `dialogChrome` from a `<dialog data-title data-submit>` that holds only
 The header and actions do not shrink. The body scrolls within the dynamic safe content viewport. Touch inputs are at least 16 px to prevent focus zoom; permission radios use a 44 px label target.
 
 ### Confirmation
-`confirmAction` and `askFor` open `dialog.confirm`, the dialog frame at 440 px: the action as a question for its title ("Delete Nightly?"), what follows from it as one muted paragraph, Cancel, and a submit that names the action, filled red (`.danger-fill`) when it destroys something. The browser's own `confirm()` and `prompt()` are never used.
+`confirmAction` and `askFor` open `dialog.confirm`, the dialog frame at 440 px: the action as a question for its title ("Delete Nightly?"), what exactly it acts on as a `.facts` list when there is something to check (`facts`: a release names its repository and commit), what follows from it as one muted sentence, Cancel, and a submit that names the action, filled red (`.danger-fill`) when it destroys something. The browser's own `confirm()` and `prompt()` are never used.
 
 ### Schedule editor
 Name, then a **Workflow** section (organization, repository, workflow, branch or tag, inputs) and a **Timing** section (repeat builder and cron on the left, time zone and the next three runs on the right). The cron expression is read-only unless Repeat is Custom. `describeCron()` turns the four builder shapes into a sentence; anything else shows as code.
