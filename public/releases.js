@@ -1,6 +1,8 @@
 // @ts-check
 // The repositories the operator added, each with its latest release and what is unreleased. The chosen one shows
-// its unreleased commits, cuts a release (a tag on the default branch head) and follows the runs that tag started.
+// its unreleased commits, cuts a release from the default branch head and follows its runs. A repository releases by
+// tag (the page creates the tag, which starts its workflow) or tag last (the page starts its release workflow, which
+// tags when it succeeds, and a failed version is offered again).
 import { confirmAction } from "./ui/confirm.js";
 import { listFilters } from "./ui/filters.js";
 import { splitPage } from "./ui/split.js";
@@ -16,6 +18,9 @@ import { repositoryPicker } from "./ui/repositories.js";
 const form = /** @type {HTMLFormElement} */ ($("cut-form"));
 const customTag = /** @type {HTMLInputElement} */ ($("f-tag"));
 const cutButton = /** @type {HTMLButtonElement} */ ($("cut-button"));
+const retry = /** @type {HTMLInputElement} */ (form.querySelector('input[value="retry"]'));
+/** The failed version Retry was last made the choice for. */
+let offeredRetry = "";
 /** Each repository's last answer, so the next visit paints at once. */
 const KEPT = "releases.views";
 /** After a cut, how long to keep reading until GitHub has started the tag's runs. */
@@ -30,19 +35,25 @@ let views = recallAnswer(KEPT) ?? {};
 /** When this visit read each repository, or why it couldn't. @type {Map<string, { at: number, error?: string }>} */
 const read = new Map();
 /** The tag just cut, whose runs are awaited until `until`, and the tag being cut right now. */
-let awaited = { tag: "", until: 0 };
+/** `after` is the failed attempt a retry replaces: still seeing that run is not the new one arriving. */
+let awaited = { tag: "", until: 0, after: /** @type {number | null} */ (null) };
 let cutting = "";
 /**
  * Whether the page is still waiting on the tag it cut: GitHub can take a moment to list a new tag and to start its
  * runs, and until both show, the view is still the release before it, whose finished runs must not end the wait.
  * @param {any} v
  */
-const awaiting = (v) => Date.now() < awaited.until && (v?.latest?.tag !== awaited.tag || !v.runs.length);
+const awaiting = (v) => Date.now() < awaited.until && (v?.attempt?.tag !== awaited.tag || v.attempt.run.id === awaited.after) && (v?.latest?.tag !== awaited.tag || !v.runs.length);
+
+/** How a repository's release stands: a tag-last attempt running or failed, else its latest release run. @param {any} v */
+const releaseStatus = (v) => v?.attempt?.badge ?? v?.runs[0]?.badge;
+/** The version a failed tag-last attempt left, which the form offers again. @param {any} v */
+const failedTag = (v) => (v?.attempt?.state === "failed" ? v.attempt.tag : "");
 
 /** What the Status filter's choices mean for a repository's release state. @type {Record<string, (v: any) => boolean>} */
 const STATUSES = {
   unreleased: (v) => Boolean(v?.latest && v.unreleased),
-  failing: (v) => v?.runs[0]?.badge.tone === "error",
+  failing: (v) => releaseStatus(v)?.tone === "error",
   none: (v) => Boolean(v && !v.latest),
 };
 
@@ -83,7 +94,7 @@ const split = splitPage({
   back: "Back to releases",
   render,
   changed() {
-    awaited = { tag: "", until: 0 };
+    awaited = { tag: "", until: 0, after: null };
     form.reset();
     $("e-tag").textContent = "";
     void refresh();
@@ -94,19 +105,35 @@ const view = () => (split.selected ? views[split.selected] : null);
 /** Only what this visit has read is cut from: a kept answer may name an old head. */
 const fresh = () => Boolean(split.selected && read.has(split.selected) && !read.get(split.selected)?.error && view());
 
+/** The tag each choice would cut: the next versions, and the failed one to retry. @param {any} v @returns {Record<string, string>} */
+const choices = (v) => ({ ...v?.next, retry: failedTag(v) });
+
 /** The tag the form would cut. */
 function chosenTag() {
   const bump = new FormData(form).get("bump");
-  return bump === "custom" ? customTag.value.trim() : (view()?.next[String(bump)] ?? "");
+  return bump === "custom" ? customTag.value.trim() : (choices(view())[String(bump)] ?? "");
 }
 
 function syncForm() {
   const v = view();
-  for (const code of form.querySelectorAll("code[data-tag]")) code.textContent = v?.next[/** @type {HTMLElement} */ (code).dataset.tag ?? ""] ?? "";
+  // Retry comes first and is the default while there is a failed version; otherwise Patch is.
+  /** @type {HTMLElement} */ (retry.parentElement).hidden = !failedTag(v);
+  // The failed version is offered once, as Retry, not again as the bump that happens to equal it.
+  for (const bump of ["patch", "minor", "major"]) {
+    const choice = /** @type {HTMLElement} */ (form.querySelector(`input[value="${bump}"]`)?.parentElement);
+    choice.hidden = Boolean(failedTag(v)) && v.next[bump] === failedTag(v);
+  }
+  if (v && !failedTag(v) && retry.checked) /** @type {HTMLInputElement} */ (form.querySelector('input[value="patch"]')).checked = true;
+  // A version that has just failed, here or while being followed, becomes the choice once. After that the choice is
+  // the person's, and a refresh leaves it alone.
+  if (failedTag(v) && failedTag(v) !== offeredRetry) retry.checked = true;
+  if (v) offeredRetry = failedTag(v);
+  for (const code of form.querySelectorAll("code[data-tag]")) code.textContent = choices(v)[/** @type {HTMLElement} */ (code).dataset.tag ?? ""] ?? "";
   const tag = chosenTag();
   /** @type {HTMLElement} */ (cutButton.querySelector("span")).textContent = cutting ? `Cutting ${cutting}…` : tag ? `Cut ${tag}` : "Cut release";
   cutButton.disabled = Boolean(cutting) || !fresh() || !tag;
-  $("h-cut").textContent = !v ? "" : `Tags ${v.defaultBranch} at ${v.head.sha.slice(0, 7)} and starts the release workflow`;
+  const at = v && `${v.defaultBranch} at ${v.head.sha.slice(0, 7)}`;
+  $("h-cut").textContent = !v ? "" : v.mode === "dispatch" ? `Starts the release workflow on ${at}` : `Tags ${at} and starts the release workflow`;
 }
 
 function renderList() {
@@ -119,11 +146,11 @@ function renderList() {
       const v = views[r];
       const error = read.get(r)?.error;
       const { li, a } = pickItem({
-        status: v?.runs[0]?.badge ?? { label: error ?? "", tone: error && !v ? "error" : "neutral" },
+        status: releaseStatus(v) ?? { label: error ?? "", tone: error && !v ? "error" : "neutral" },
         name: repositoryName(r),
         sub: repositoryOwner(r),
         lead: v ? (v.latest?.tag ?? "No release") : error ? "Unavailable" : bone("w2"),
-        trail: v?.latest ? (v.unreleased ? `${v.unreleased} unreleased` : "Up to date") : "",
+        trail: v?.attempt?.badge.label ?? (v?.latest ? (v.unreleased ? `${v.unreleased} unreleased` : "Up to date") : ""),
         off: Boolean(v && !v.latest),
       });
       split.link(a, r);
@@ -191,17 +218,21 @@ function renderDetail() {
 
   syncForm();
 
-  show($("d-runs"), [repository, v?.runs, v?.latest, awaiting(v)], () => {
+  show($("d-runs"), [repository, v?.runs, v?.latest, v?.attempt, awaiting(v)], () => {
     if (!v) return [...block("Runs").children, skeletonList("pick-list flush", 1)];
-    if (!v.latest) return [];
+    // While the tag just cut is awaited, the release before it is not what was asked about. A tag-last version
+    // running or failed comes before the latest release.
+    const waiting = awaiting(v);
+    const attempt = waiting ? null : v.attempt;
+    const tag = waiting ? awaited.tag : (attempt?.tag ?? v.latest?.tag);
+    if (!tag) return [];
     const all = el("a", "All runs");
     all.href = `/runs?${new URLSearchParams({ repository })}`;
+    const runs = attempt ? [attempt.run] : waiting ? [] : v.runs;
     const list = el("ul", undefined, "pick-list flush");
-    list.append(...v.runs.map((/** @type {any} */ run) => runItem(run).li));
-    // While the tag just cut is awaited, the release before it is not what was asked about.
-    const tag = awaiting(v) ? awaited.tag : v.latest.tag;
-    const waiting = awaiting(v) ? `Waiting for GitHub to start ${tag}'s runs…` : "";
-    return [...block(`Runs for ${tag}`, all).children, ...(waiting ? [el("p", waiting, "muted small")] : v.runs.length ? [list] : [el("p", `${tag} started no runs`, "muted small")])];
+    list.append(...runs.map((/** @type {any} */ run) => runItem(run).li));
+    const note = waiting ? `Waiting for GitHub to start ${tag}'s runs…` : runs.length ? "" : `${tag} started no runs`;
+    return [...block(attempt ? attempt.badge.label : `Runs for ${tag}`, all).children, note ? el("p", note, "muted small") : list];
   });
 }
 
@@ -231,7 +262,7 @@ async function readAll() {
   const due = repositories.filter((r) => r === split.selected || Date.now() - (read.get(r)?.at ?? 0) > ROW_FRESH_MS);
   await Promise.all(due.map(load));
   const v = view();
-  return Boolean(v && (v.runs.some((/** @type {any} */ r) => r.active) || awaiting(v)));
+  return Boolean(v && (v.runs.some((/** @type {any} */ r) => r.active) || v.attempt?.state === "running" || awaiting(v)));
 }
 
 async function cut() {
@@ -243,13 +274,15 @@ async function cut() {
   const commit = el("span");
   commit.append(el("code", v.head.sha.slice(0, 7)), ` on ${v.defaultBranch}`, el("span", v.head.message, "sub"));
   const facts = /** @type {[string, (Node | string)[]][]} */ ([["Repository", [repository]], ["Commit", [commit]]]);
-  if (!(await confirmAction({ title: `Cut ${tag}?`, facts, body: "Starts the release workflow. The tag can't be moved afterwards.", action: `Cut ${tag}` }))) return;
+  const dispatch = v.mode === "dispatch";
+  const body = dispatch ? "Starts the release workflow. The tag is created when it succeeds." : "Starts the release workflow. The tag can't be moved afterwards.";
+  if (!(await confirmAction({ title: `Cut ${tag}?`, facts, body, action: `Cut ${tag}` }))) return;
   cutting = tag;
   syncForm();
   try {
     const { release } = await api("POST", "/api/releases", { repository, tag, sha: v.head.sha });
-    notify(`Tagged ${release.tag} in ${repository}`);
-    awaited = { tag: release.tag, until: Date.now() + AWAIT_RUNS_MS };
+    notify(dispatch ? `Started the release of ${release.tag} in ${repository}` : `Tagged ${release.tag} in ${repository}`);
+    awaited = { tag: release.tag, until: Date.now() + AWAIT_RUNS_MS, after: v.attempt?.tag === release.tag ? v.attempt.run.id : null };
     form.reset();
   } catch (err) {
     const fields = /** @type {any} */ (err).data?.fields;

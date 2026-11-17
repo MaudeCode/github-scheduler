@@ -144,6 +144,7 @@ try {
           }
           if (path === "/releases") {
             await page.locator("#release-list a", { hasText: "api" }).click();
+            await page.locator("#d-runs h3", { hasText: "Runs for v1.4" }).waitFor();
             await page.locator("#d-runs a").first().waitFor();
             assert.equal(await page.locator("#cut-button").textContent(), `Cut ${await page.locator('code[data-tag="patch"]').textContent()}`, `${engine} ${width}: patch is the default`);
             await page.locator("#f-tag").fill("v1.5.0-rc.1");
@@ -153,6 +154,15 @@ try {
             assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${engine} ${width} /releases: release detail overflows`);
             await page.evaluate(() => scrollTo(0, 0));
             await page.screenshot({ path: `${out}/${engine}-${width}-release-detail.png`, fullPage: true });
+            // A tag-last repository whose last version failed: the version shows as failed with its run, and comes first to cut again.
+            await page.goto(origin + "/releases?repository=acme-labs/cli");
+            await page.locator("#d-runs h3", { hasText: "v0.5.0 failed" }).waitFor();
+            await page.locator("#d-runs a", { hasText: "Release v0.5.0" }).waitFor();
+            await page.locator("#cut-button:not([disabled])").waitFor();
+            assert.equal(await page.locator("#cut-button").textContent(), "Cut v0.5.0", `${engine} ${width}: a failed version is offered again first`);
+            assert.equal(await page.locator("#cut-form code[data-tag]:visible, form code[data-tag]:visible").filter({ hasText: /^v0\.5\.0$/ }).count(), 1, `${engine} ${width}: the failed version is offered once`);
+            assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${engine} ${width} /releases: retry overflows`);
+            await page.screenshot({ path: `${out}/${engine}-${width}-release-retry.png`, fullPage: true });
             continue;
           }
           if (path === "/runs") {
@@ -297,7 +307,24 @@ try {
         await page.locator("#d-runs a", { hasText: "v1.4.1" }).waitFor({ timeout: 25_000 });
         assert.equal(h.fake.taggedCommit("example-org/api", "v1.4.1"), (await h.call("GET", "/api/releases?repository=example-org/api")).body.head.sha);
         await page.screenshot({ path: `${out}/${engine}-1440-release-cut.png`, fullPage: true });
-        console.log(`${engine}: a repository is added, a release is cut from the page and its run is followed`);
+        // A tag-last repository: the page starts its release workflow and creates no tag; the workflow tags when it succeeds.
+        await page.goto(origin + "/releases?repository=acme-labs/cli");
+        await page.locator("#cut-button:not([disabled])", { hasText: "Cut v0.5.0" }).click();
+        await page.locator("#ask p", { hasText: "The tag is created when it succeeds." }).waitFor();
+        await page.screenshot({ path: `${out}/${engine}-1440-confirm-dispatch.png` });
+        await page.locator("#ask-submit", { hasText: "Cut v0.5.0" }).click();
+        await page.locator("#d-runs h3", { hasText: "Releasing v0.5.0" }).waitFor();
+        await page.locator("#d-runs a", { hasText: "Release v0.5.0" }).waitFor();
+        assert.deepEqual(h.fake.dispatchRequests.at(-1)?.inputs, { tag: "v0.5.0", sha: (await h.call("GET", "/api/releases?repository=acme-labs/cli")).body.head.sha });
+        assert.equal(h.fake.taggedCommit("acme-labs/cli", "v0.5.0"), null, "Starting a tag-last release creates no tag");
+        await page.screenshot({ path: `${out}/${engine}-1440-release-dispatch.png`, fullPage: true });
+        // It fails again, so the next engine finds the demo's failed version as this one did.
+        h.fake.completeRun(h.fake.runs.findLast((r) => r.repository === "acme-labs/cli").id, "failure");
+        // Followed to its failure, the version becomes the choice again: the button retries it, not the next patch.
+        await page.locator("#d-runs h3", { hasText: "v0.5.0 failed" }).waitFor({ timeout: 25_000 });
+        await page.locator("#cut-button:not([disabled])").waitFor();
+        assert.equal(await page.locator("#cut-button").textContent(), "Cut v0.5.0", `${engine}: a release followed to its failure is offered again`);
+        console.log(`${engine}: a repository is added, a release is cut from the page and its run is followed, and a failed tag-last version is started again`);
       }
       await page.goto(origin + "/");
       {

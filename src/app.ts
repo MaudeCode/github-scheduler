@@ -6,7 +6,7 @@ import { GitHubClient, GitHubError, LOG_LIMIT_BYTES, type WorkflowRun } from "./
 import { Logger } from "./log";
 import { createMcp } from "./mcp";
 import { CALLBACK_PATH, Oidc } from "./oidc";
-import { OUTCOMES, jobView, occurrenceViews, runView, scheduleView, tokenView, type Outcome } from "./projection";
+import { OUTCOMES, jobView, occurrenceViews, releaseAttempt, releaseRunTag, runView, scheduleView, tokenView, type Outcome } from "./projection";
 import { TIME_ZONES, occurrences, parseCron, runsCloserThan } from "./cron";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
 import { Store, type Permissions, type ScheduleFields, type ScheduleRow, type TokenRow } from "./store";
@@ -137,6 +137,9 @@ export const TOKEN_ROUTES = new Set([
 type Action = keyof Permissions;
 
 /** Routes for the operator alone say so themselves; `TOKEN_ROUTES` leaving them out is the second lock, not the only one. */
+/** Who acted, for the log. */
+const who = (principal: Principal) => (principal.kind === "token" ? `token ${principal.token.name}` : "operator");
+
 function operatorOnly(principal: Principal): void {
   if (principal.kind !== "operator") throw new HttpError(403, { error: "API tokens cannot use this route" });
 }
@@ -218,6 +221,14 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   }
 
   const recent = new Map<string, { at: number; runs: WorkflowRun[] }>();
+  /** The run a release start named, as the cut's answer carries it. */
+  type ReleaseRun = { id: number; htmlUrl: string | null };
+  /** The release start in progress per repository, so starts queue behind one another. */
+  const releaseStarts = new Map<string, Promise<unknown>>();
+  /** A release started moments ago, by repository and tag: when, of which commit, the runs for that tag listed before it, and its run if GitHub named one. */
+  const startedReleases = new Map<string, { at: number; sha: string; known: Set<number>; run: ReleaseRun | null }>();
+  /** How long a start stands for a run GitHub has not listed yet. */
+  const RELEASE_START_MS = 30_000;
   /** A repository's newest runs for the all-repositories list, reused briefly so that list costs GitHub about one call per repository a minute. */
   // ponytail: a fixed TTL per repository; conditional requests (a 304 costs no rate limit) if the App covers many more repositories.
   async function recentRuns(repository: string): Promise<WorkflowRun[]> {
@@ -246,16 +257,29 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return { repository: null, runs: runs.slice(0, limit), unavailable };
   }
 
-  /** What releasing a repository would start from: its head, latest release, what is unreleased, and that release's runs. */
+  /** A dispatch repository's release runs, newest first. Each names its version in its title. */
+  // A release is a dispatch of its workflow. Asking for those alone, a full page of them, keeps a release that is
+  // still running in view when the workflow also runs for pushes or pull requests.
+  const releaseRuns = (repository: string, workflow: string) => fromGitHub("the release's runs", () => github.listRuns(repository, { workflow, event: "workflow_dispatch", limit: 100 }));
+
+  /**
+   * What releasing a repository would start from: its head, latest release, what is unreleased, and that release's
+   * runs. A repository releasing by tag runs what the tag's push starts; one releasing by dispatch has the runs titled
+   * after the version, and the attempt at a later version that is running or failed.
+   */
   async function releaseView(repository: string) {
     const state = await fromGitHub("the repository's releases", () => github.releaseState(repository));
     const latest = latestRelease(state.tags);
     const [unreleased, runs] = await Promise.all([
       latest ? fromGitHub("unreleased commits", () => github.unreleased(repository, latest, state.head.sha)) : null,
-      latest ? fromGitHub("the release's runs", () => github.listRuns(repository, { branch: latest, event: "push", limit: 10 })) : [],
+      state.workflow
+        ? releaseRuns(repository, state.workflow)
+        : latest ? fromGitHub("the release's runs", () => github.listRuns(repository, { branch: latest, event: "push", limit: 10 })) : [],
     ]);
     return remember("release", repository, {
       repository,
+      mode: state.workflow ? ("dispatch" as const) : ("tag" as const),
+      attempt: state.workflow ? releaseAttempt(runs, latest, repository, now()) : null,
       htmlUrl: state.htmlUrl,
       defaultBranch: state.defaultBranch,
       head: state.head,
@@ -264,13 +288,14 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       commits: unreleased?.commits ?? [],
       compareUrl: latest && `${state.htmlUrl}/compare/${encodeURIComponent(latest)}...${state.head.sha}`,
       next: nextReleases(latest),
-      runs: runs.map((r) => runView(r, repository)),
+      runs: (state.workflow ? runs.filter((r) => latest !== null && releaseRunTag(r) === latest) : runs).map((r) => runView(r, repository)),
     });
   }
 
   /**
-   * Tag the default branch's head, which starts the repository's tag-triggered release workflow. Safe to retry:
-   * a tag already at that commit is the same release. What was reviewed is what gets tagged, and versions only go up.
+   * Release the default branch's head. Safe to retry: a tag already at that commit is the same release. What was
+   * reviewed is what gets released, and versions only go up. A repository releasing by tag gets the tag, which starts
+   * its tag-triggered workflow; one releasing by dispatch gets its release workflow started, which tags last.
    */
   async function cutRelease(principal: Principal, { repository, tag, sha }: ReleaseFields): Promise<Response> {
     const [existing, state] = await Promise.all([
@@ -290,6 +315,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     if (latest && compareVersions(parseVersion(tag)!, parseVersion(latest)!) <= 0) {
       return json({ error: "Invalid release", fields: { tag: `Choose a version after ${latest}` } }, 400);
     }
+    if (state.workflow) return dispatchRelease(principal, release, state.workflow, state.defaultBranch);
     let outcome: "created" | "exists";
     try {
       outcome = await github.createTag(repository, tag, sha, `${repository.split("/")[1]} ${tag.slice(1)}`);
@@ -306,8 +332,62 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       return json({ release });
     }
     recent.delete(repository); // Its release run should show in the all-repositories list at once.
-    log.info("Release tag created", { repository, tag, sha, by: principal.kind === "token" ? `token ${principal.token.name}` : "operator" });
+    log.info("Release tag created", { repository, tag, sha, by: who(principal) });
     return json({ release }, 201);
+  }
+
+  /**
+   * Start a dispatch repository's release workflow with the version and commit; the workflow creates the tag when it
+   * succeeds. While that version's run is queued or running, cutting it again returns that run and starts nothing.
+   */
+  async function dispatchRelease(principal: Principal, release: ReleaseFields & { tagUrl: string }, workflow: string, branch: string): Promise<Response> {
+    const { repository, tag, sha } = release;
+    // One start at a time per repository: a dispatch has no uniqueness of its own, so two cuts of a version that both
+    // looked before either dispatched would each start a run and publish twice.
+    const turn = (releaseStarts.get(repository) ?? Promise.resolve()).then(start, start);
+    releaseStarts.set(repository, turn.catch(() => undefined));
+    return turn;
+
+    async function start(): Promise<Response> {
+      const runs = (await releaseRuns(repository, workflow)).filter((r) => releaseRunTag(r) === tag);
+      // The same release only when it is of the same commit: a version under way from another commit is not this
+      // request's, and answering as if it were would report a commit no workflow was given.
+      const same = (run: ReleaseRun | null, from: string) => {
+        if (from !== sha) throw new HttpError(409, { error: `${tag} is already being released from ${from.slice(0, 7)}`, fields: { tag: `${tag} is already being released` } });
+        return json({ release: { ...release, run } });
+      };
+      // A run still going, or one that succeeded and whose tag is about to show. Only a failure is retried.
+      const standing = runs.find((r) => r.status !== "completed") ?? runs.find((r) => r.conclusion === "success");
+      if (standing) return same({ id: standing.id, htmlUrl: standing.htmlUrl }, standing.headSha);
+      // GitHub's run list can trail a dispatch it accepted. Until a run it did not list before shows up, the start
+      // made moments ago stands; once one has, and finished, cutting again is a retry.
+      const key = `${repository} ${tag}`;
+      const started = startedReleases.get(key);
+      if (started && now() - started.at < RELEASE_START_MS && runs.every((r) => started.known.has(r.id))) return same(started.run, started.sha);
+      const outcome = await github.dispatch({ repository, workflow, ref: branch, inputs: { tag, sha } });
+      if (outcome.state === "rejected") {
+        log.warn("Starting a release workflow failed", { repository, tag, error: outcome.error });
+        throw new HttpError(409, { error: `GitHub refused ${tag}: ${outcome.error}` });
+      }
+      if (outcome.state === "not_sent" || outcome.state === "rate_limited") {
+        // Nothing reached GitHub, or it turned the request away for now: there is no start to remember, and the
+        // next cut dispatches.
+        log.warn("Starting a release workflow failed", { repository, tag, error: outcome.error });
+        const retryAt = outcome.retryAt ? { retryAt: new Date(outcome.retryAt).toISOString() } : {};
+        throw new HttpError(outcome.state === "rate_limited" ? 503 : 502, { error: `Could not start ${tag}: ${outcome.error}. Retrying is safe.`, ...retryAt });
+      }
+      // Recorded for an unknown outcome too: a lost answer or a 5xx can follow a run GitHub did create, and a second
+      // dispatch before that run is listed would publish the version twice.
+      const run: ReleaseRun | null = outcome.runId ? { id: outcome.runId, htmlUrl: outcome.htmlUrl ?? null } : null;
+      startedReleases.set(key, { at: now(), sha, known: new Set(runs.map((r) => r.id)), run });
+      if (outcome.state === "unknown") {
+        log.warn("Starting a release workflow may have failed", { repository, tag, error: outcome.error });
+        throw new HttpError(502, { error: `Could not confirm ${tag} started: ${outcome.error}. Cutting it again is safe: a run GitHub did start is found, not started twice.` });
+      }
+      recent.delete(repository); // Its release run should show in the all-repositories list at once.
+      log.info("Release workflow started", { repository, tag, sha, workflow, by: who(principal) });
+      return json({ release: { ...release, run } }, 202);
+    }
   }
 
   /** Validate a schedule body against the repositories and shortest run interval this caller can use. */

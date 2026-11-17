@@ -14,6 +14,8 @@ export type FakeRun = {
   /** What started it; workflow_dispatch when left out. */
   event?: string;
   ref: string;
+  /** The commit it runs on; made up from its ID when left out. */
+  sha?: string;
   inputs: Record<string, unknown>;
   status: string;
   conclusion: string | null;
@@ -27,7 +29,7 @@ type IssuedToken = { installation: number; repositories?: string[]; permissions:
  * The repositories of the demo world, across two owners. `FakeGitHub.demo()` fills them in so every state the UI
  * shows exists somewhere: see `seedDemo`.
  */
-export const DEMO_REPOSITORIES = ["example-org/api", "example-org/web", "example-org/mobile", "acme-labs/site", "acme-labs/docs"];
+export const DEMO_REPOSITORIES = ["example-org/api", "example-org/web", "example-org/mobile", "acme-labs/site", "acme-labs/docs", "acme-labs/cli"];
 /** A workflow as the Actions API lists it. `content` is the file in `.github/workflows`; absent for dynamic workflows. */
 export type FakeWorkflow = { name: string; path: string; state?: string; content?: string };
 export type FakeRefs = { defaultBranch: string; branches: string[]; tags: string[] };
@@ -37,6 +39,12 @@ const DEMO_WORKFLOWS: FakeWorkflow[] = [
   { name: "Release", path: ".github/workflows/release.yml", content: "on: [push, workflow_dispatch]\n" },
   { name: "CI", path: ".github/workflows/ci.yml", content: "on: push\n" },
 ];
+/** A release workflow by the tag-last contract (RELEASES.md in MaudeCode/.github): dispatched with the version and commit, it tags last. */
+export const TAG_LAST_RELEASE: FakeWorkflow = {
+  name: "Release",
+  path: ".github/workflows/release.yml",
+  content: "name: Release\nrun-name: Release ${{ inputs.tag }}\non:\n  workflow_dispatch:\n    inputs:\n      tag: { required: true, type: string }\n      sha: { required: true, type: string }\n",
+};
 
 /**
  * Local stand-in for the GitHub REST endpoints the scheduler uses: App installation tokens,
@@ -77,6 +85,9 @@ export class FakeGitHub {
   refuseRefs: string | null = null;
   /** How long a tag just created stays out of the tag list, as GitHub's list can trail a new ref. */
   tagListLagMs = 0;
+  /** How long a run just dispatched stays out of the run lists, as GitHub's lists can trail a dispatch it accepted. */
+  runListLagMs = 0;
+  private runListedAt = new Map<number, number>();
   private tagListedAt = new Map<string, number>();
   /** Default-branch commits per repository, oldest first. */
   private history = new Map<string, { sha: string; message: string; date: number }[]>();
@@ -119,6 +130,8 @@ export class FakeGitHub {
     // A tag just cut is missing from the tag list for a moment, as it can be on GitHub, so every page that follows
     // a cut is seen waiting through it.
     fake.tagListLagMs = 3000;
+    // The same for a run just dispatched: the run lists catch up a moment after GitHub accepts the dispatch.
+    fake.runListLagMs = 3000;
     return fake;
   }
 
@@ -131,9 +144,11 @@ export class FakeGitHub {
    * - `example-org/mobile`: its last release run failed, and one commit is unreleased.
    * - `acme-labs/site`: commits but no release yet, and a run on a branch with a very long name.
    * - `acme-labs/docs`: nothing but the first commit and no runs.
+   * - `acme-labs/cli`: releases tag last, by dispatching its release workflow; v0.4.0 shipped, and the run for v0.5.0
+   *   failed, so v0.5.0 is offered again.
    */
   private seedDemo(): void {
-    const [api, web, mobile, site] = DEMO_REPOSITORIES as [string, string, string, string];
+    const [api, web, mobile, site, , cli] = DEMO_REPOSITORIES as [string, string, string, string, string, string];
     const ago = (minutes: number) => this.now() - minutes * 60_000;
     const done = (repository: string, workflow: string, event: string, ref: string, conclusion: string, minutes: number) =>
       this.addRun({ repository, workflow, event, ref, status: "completed", conclusion, createdAt: ago(minutes) });
@@ -164,6 +179,15 @@ export class FakeGitHub {
     done(site, "ci.yml", "push", "main", "success", 3 * 60);
     // A branch name longer than a list row, as dependency bots make them.
     done(site, "ci.yml", "pull_request", "fast-update/ghcr.io-example-org-github-scheduler-1.x", "success", 25);
+
+    this.setWorkflows(cli, [DEMO_WORKFLOWS[0]!, TAG_LAST_RELEASE, DEMO_WORKFLOWS[2]!]);
+    this.setRefs(cli, { defaultBranch: "main", branches: ["main"], tags: ["v0.4.0"] });
+    const release = (tag: string, conclusion: string, minutes: number) =>
+      this.addRun({ repository: cli, workflow: "release.yml", ref: "main", inputs: { tag, sha: this.head(cli).sha }, status: "completed", conclusion, createdAt: ago(minutes) });
+    release("v0.4.0", "success", 3 * 24 * 60);
+    this.commit(cli, "Add the --json flag");
+    release("v0.5.0", "failure", 90);
+    done(cli, "ci.yml", "push", "main", "success", 100);
   }
 
   setWorkflows(repository: string, workflows: FakeWorkflow[]): void {
@@ -270,7 +294,31 @@ export class FakeGitHub {
 
   completeRun(id: number, conclusion = "success"): void {
     const run = this.runs.find((r) => r.id === id);
-    if (run) Object.assign(run, { status: "completed", conclusion });
+    if (run) this.finish(run, conclusion);
+  }
+
+  /** A run ends. A tag-last release run creates its tag as its last step, so only when it succeeds. */
+  private finish(run: FakeRun, conclusion: string): void {
+    Object.assign(run, { status: "completed", conclusion });
+    const { tag, sha } = run.inputs;
+    if (conclusion !== "success" || typeof tag !== "string" || typeof sha !== "string" || this.runName(run) !== `Release ${tag}`) return;
+    const tags = this.tagRefs.get(run.repository) ?? new Map();
+    if (!tags.has(tag)) {
+      tags.set(tag, { sha, type: "commit" });
+      if (this.tagListLagMs) this.tagListedAt.set(`${run.repository}/${tag}`, this.now() + this.tagListLagMs);
+    }
+    this.tagRefs.set(run.repository, tags);
+  }
+
+  private workflowOf(run: FakeRun) {
+    return this.workflows.get(run.repository)?.find((w) => w.path.endsWith(`/${run.workflow}`) || String(w.id) === run.workflow);
+  }
+
+  /** The run's title as its workflow's `run-name` makes it, with `${{ inputs.x }}` filled in; null without one. */
+  private runName(run: FakeRun): string | null {
+    const content = this.workflowOf(run)?.content;
+    const name = content ? (Bun.YAML.parse(content) as { "run-name"?: unknown } | null)?.["run-name"] : undefined;
+    return typeof name === "string" ? name.replace(/\$\{\{\s*inputs\.(\w+)\s*\}\}/g, (_, key: string) => String(run.inputs[key] ?? "")) : null;
   }
 
   private reposOf(installation: number): string[] {
@@ -295,21 +343,21 @@ export class FakeGitHub {
   private view(run: FakeRun) {
     if (this.autoCompleteMs !== undefined && run.status !== "completed") {
       const age = this.now() - run.createdAt;
-      if (age >= this.autoCompleteMs) Object.assign(run, { status: "completed", conclusion: "success" });
+      if (age >= this.autoCompleteMs) this.finish(run, "success");
       else if (age >= 5_000) run.status = "in_progress";
     }
-    const workflow = this.workflows.get(run.repository)?.find((w) => w.path.endsWith(`/${run.workflow}`) || String(w.id) === run.workflow);
+    const workflow = this.workflowOf(run);
     return {
       id: run.id,
       name: workflow?.name ?? run.workflow,
-      display_title: `${workflow?.name ?? run.workflow} on ${run.ref}`,
+      display_title: this.runName(run) ?? `${workflow?.name ?? run.workflow} on ${run.ref}`,
       url: `${this.url}/repos/${run.repository}/actions/runs/${run.id}`,
       html_url: `${this.web}/${run.repository}/actions/runs/${run.id}`,
       status: run.status,
       conclusion: run.conclusion,
       event: run.event ?? "workflow_dispatch",
       head_branch: run.ref,
-      head_sha: createHash("sha1").update(`${run.repository}#${run.id}`).digest("hex"),
+      head_sha: run.sha ?? createHash("sha1").update(`${run.repository}#${run.id}`).digest("hex"),
       run_attempt: 1,
       created_at: new Date(run.createdAt).toISOString(),
       updated_at: new Date(run.createdAt + (run.status === "completed" ? 60_000 : 0)).toISOString(),
@@ -537,8 +585,10 @@ export class FakeGitHub {
       const fault = this.faults.dispatch.shift();
       if (fault?.kind === "status") return this.respond(fault);
       if (fault?.kind === "hang") return this.hang();
-      const run: FakeRun = { id: this.nextRunId++, repository, workflow, ref: body.ref, inputs: body.inputs ?? {}, status: "queued", conclusion: null, createdAt: this.now() };
+      // A dispatch runs on the branch's head at that moment.
+      const run: FakeRun = { id: this.nextRunId++, repository, workflow, ref: body.ref, sha: this.head(repository).sha, inputs: body.inputs ?? {}, status: "queued", conclusion: null, createdAt: this.now() };
       this.runs.push(run);
+      if (this.runListLagMs) this.runListedAt.set(run.id, this.now() + this.runListLagMs);
       if (fault?.kind === "create-then-hang") return this.hang();
       if (fault?.kind === "create-then-status") return Response.json({ message: "Server Error" }, { status: fault.status });
       const view = this.view(run);
@@ -551,7 +601,7 @@ export class FakeGitHub {
       const branch = url.searchParams.get("branch");
       const event = url.searchParams.get("event");
       const runs = this.runs
-        .filter((r) => r.repository === repository && (!workflow || r.workflow === workflow) && r.createdAt >= since)
+        .filter((r) => r.repository === repository && (!workflow || r.workflow === workflow) && r.createdAt >= since && this.now() >= (this.runListedAt.get(r.id) ?? 0))
         .filter((r) => (!branch || r.ref === branch) && (!event || (r.event ?? "workflow_dispatch") === event))
         .sort((a, b) => b.createdAt - a.createdAt || b.id - a.id)
         .slice(0, Number(url.searchParams.get("per_page") ?? 30));

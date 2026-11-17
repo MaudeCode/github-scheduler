@@ -24,7 +24,8 @@
         <form id="cut-form" novalidate>
           <fieldset class="versions">
             <legend class="sr-only">Version</legend>
-            <label class="check"><input type="radio" name="bump" value="patch" checked data-1p-ignore /> <span>Patch</span> <code data-tag="patch"></code></label>
+            <label class="check" hidden><input type="radio" name="bump" value="retry" checked data-1p-ignore /> <span>Retry</span> <code data-tag="retry"></code></label>
+            <label class="check"><input type="radio" name="bump" value="patch" data-1p-ignore /> <span>Patch</span> <code data-tag="patch"></code></label>
             <label class="check"><input type="radio" name="bump" value="minor" data-1p-ignore /> <span>Minor</span> <code data-tag="minor"></code></label>
             <label class="check"><input type="radio" name="bump" value="major" data-1p-ignore /> <span>Major</span> <code data-tag="major"></code></label>
             <label class="check"><input type="radio" name="bump" value="custom" data-1p-ignore /> <span>Custom</span> <input id="f-tag" class="mono" placeholder="v1.2.3-rc.1" aria-label="Version tag" autocomplete="off" spellcheck="false" autocapitalize="off" data-1p-ignore /></label>

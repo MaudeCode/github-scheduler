@@ -3,6 +3,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig } from "../src/config";
+import { TAG_LAST_RELEASE } from "../src/fake-github";
 import { tagPayload } from "../src/signing";
 import { compareVersions, latestRelease, nextReleases, parseVersion } from "../src/validation";
 import { REPOS, harness, type Harness } from "./harness";
@@ -102,6 +103,150 @@ test("with a signing key, the tag names the signer and carries an SSH signature 
   expect(() => loadConfig({ ...base, TAG_SIGNER_NAME: "Release Bot" })).toThrow("Tag signing is partially configured");
   writeFileSync(keyFile, "not a key");
   expect(() => loadConfig({ ...base, ...signer })).toThrow("must be an OpenSSH ed25519 private key without a passphrase");
+});
+
+test("a tag-last repository releases by dispatching its release workflow, which tags only when it succeeds", async () => {
+  const head = released();
+  h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
+  const dispatches = () => h.fake.dispatchRequests.length;
+  expect((await state()).body).toMatchObject({ mode: "dispatch", attempt: null, latest: { tag: "v1.1.0-rc.1" }, runs: [] });
+
+  const started = await cut("v1.1.0", head);
+  expect([started.status, started.body.release]).toEqual([202, expect.objectContaining({ tag: "v1.1.0", sha: head, run: expect.objectContaining({ id: expect.any(Number) }) })]);
+  expect(h.fake.dispatchRequests).toEqual([{ repository, workflow: "release.yml", ref: "main", inputs: { tag: "v1.1.0", sha: head } }]);
+  // The scheduler never tags a tag-last repository: it asks for no Contents: write and writes no ref.
+  expect([h.fake.taggedCommit(repository, "v1.1.0"), refWrites(), h.fake.tokenRequests.some((t) => t.permissions.contents === "write")]).toEqual([null, 0, false]);
+  expect((await state()).body.attempt).toMatchObject({ tag: "v1.1.0", state: "running", badge: { tone: "pending" }, run: { id: started.body.release.run.id, title: "Release v1.1.0" } });
+
+  // While its run is going, cutting it again is the same release.
+  const again = await cut("v1.1.0", head);
+  expect([again.status, again.body.release.run.id, dispatches()]).toEqual([200, started.body.release.run.id, 1]);
+
+  // A failed run leaves no tag, and the same version is cut again.
+  h.fake.completeRun(started.body.release.run.id, "failure");
+  const failed = (await state()).body;
+  expect([failed.latest.tag, failed.attempt]).toEqual(["v1.1.0-rc.1", expect.objectContaining({ tag: "v1.1.0", state: "failed", badge: { label: "v1.1.0 failed", tone: "error" } })]);
+  const retried = await cut("v1.1.0", head);
+  expect([retried.status, dispatches(), h.fake.taggedCommit(repository, "v1.1.0")]).toEqual([202, 2, null]);
+
+  // The run that succeeds creates the tag. Until GitHub's tag list holds it, the version is still being released,
+  // so a page following it does not settle on the release before.
+  h.fake.tagListLagMs = 10_000;
+  h.fake.completeRun(retried.body.release.run.id);
+  const settling = (await state()).body;
+  expect([settling.latest.tag, settling.attempt]).toEqual(["v1.1.0-rc.1", expect.objectContaining({ tag: "v1.1.0", state: "running" })]);
+  h.clock.advance(11_000);
+  // Listed, the version is released and no longer an attempt.
+  const shipped = (await state()).body;
+  expect([h.fake.taggedCommit(repository, "v1.1.0"), shipped.latest.tag, shipped.attempt]).toEqual([head, "v1.1.0", null]);
+  expect(shipped.runs.map((r: { id: number }) => r.id)).toEqual([retried.body.release.run.id, started.body.release.run.id]);
+  expect([(await cut("v1.1.0", head)).status, dispatches()]).toEqual([200, 2]);
+});
+
+test("one version starts one release: cuts at the same moment, and a cut before GitHub lists the run, start nothing more", async () => {
+  const head = released();
+  h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
+  const dispatches = () => h.fake.dispatchRequests.length;
+  // Both look for a run before either has dispatched; a dispatch has no uniqueness of its own.
+  const both = await Promise.all([cut("v1.1.0", head), cut("v1.1.0", head)]);
+  expect([both.map((r) => r.status).sort(), dispatches()]).toEqual([[200, 202], 1]);
+  expect(both[0]!.body.release.run.id).toBe(both[1]!.body.release.run.id);
+
+  // GitHub accepted the dispatch but its run list has not caught up: the start still stands.
+  h.fake.completeRun(both[0]!.body.release.run.id, "failure");
+  h.fake.runListLagMs = 10_000;
+  const retried = await cut("v1.1.0", head);
+  const again = await cut("v1.1.0", head);
+  expect([retried.status, again.status, again.body.release.run.id, dispatches()]).toEqual([202, 200, retried.body.release.run.id, 2]);
+  // Listed and failed, it is a retry again.
+  h.clock.advance(11_000);
+  h.fake.completeRun(retried.body.release.run.id, "failure");
+  expect([(await cut("v1.1.0", head)).status, dispatches()]).toEqual([202, 3]);
+
+  // GitHub made the run but its answer was a 5xx: the start is unknown, and cutting again must not make a second.
+  h.clock.advance(11_000);
+  h.fake.completeRun(h.fake.runs.at(-1)!.id, "failure");
+  h.fake.faults.dispatch.push({ kind: "create-then-status", status: 502 });
+  const lost = await cut("v1.1.0", head);
+  expect([lost.status, lost.body.error]).toEqual([502, expect.stringContaining("Could not confirm v1.1.0 started")]);
+  expect([(await cut("v1.1.0", head)).status, dispatches()]).toEqual([200, 4]);
+  // Once the run GitHub made is listed, it is the release in progress.
+  h.clock.advance(11_000);
+  const found = await cut("v1.1.0", head);
+  expect([found.status, found.body.release.run.id, dispatches()]).toEqual([200, h.fake.runs.at(-1)!.id, 4]);
+
+  // A request GitHub turned away before any run could exist leaves nothing to remember: the next cut starts the release.
+  h.fake.completeRun(found.body.release.run.id, "failure");
+  h.clock.advance(31_000);
+  h.fake.faults.dispatch.push({ kind: "status", status: 401, body: { message: "Bad credentials" } });
+  const unsent = await cut("v1.1.0", head);
+  expect([unsent.status, unsent.body.error]).toEqual([502, expect.stringContaining("Could not start v1.1.0")]);
+  const before = dispatches();
+  expect([(await cut("v1.1.0", head)).status, dispatches() - before]).toEqual([202, 1]);
+
+  // The same when GitHub is rate limiting: an error saying when to try again, never "started".
+  h.fake.completeRun(h.fake.runs.at(-1)!.id, "failure");
+  h.clock.advance(31_000);
+  h.fake.faults.dispatch.push({ kind: "status", status: 429, headers: { "retry-after": "60" }, body: { message: "API rate limit exceeded" } });
+  const limited = await cut("v1.1.0", head);
+  expect([limited.status, limited.body.error, limited.body.retryAt]).toEqual([503, expect.stringContaining("Could not start v1.1.0"), expect.any(String)]);
+  h.clock.advance(61_000);
+  expect((await cut("v1.1.0", head)).status).toBe(202);
+});
+
+test("a release still running is found behind many newer runs of the same workflow for other events", async () => {
+  const head = released();
+  h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
+  const started = await cut("v1.1.0", head);
+  // The workflow also builds pushes, and a busy branch has made more of those than a first page holds.
+  for (let i = 0; i < 40; i++) {
+    h.clock.advance(1000);
+    h.fake.addRun({ repository, workflow: "release.yml", event: "push", ref: "main", status: "completed", conclusion: "success", createdAt: h.clock.t });
+  }
+  const again = await cut("v1.1.0", head);
+  expect([again.status, again.body.release.run.id, h.fake.dispatchRequests.length]).toEqual([200, started.body.release.run.id, 1]);
+  expect((await state()).body.attempt).toMatchObject({ tag: "v1.1.0", state: "running" });
+});
+
+test("a version being released from one commit is refused for another, not answered as the same release", async () => {
+  const head = released();
+  h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
+  expect((await cut("v1.1.0", head)).status).toBe(202);
+  const moved = h.fake.commit(repository, "Land something else");
+  const other = await cut("v1.1.0", moved);
+  expect([other.status, other.body.error, h.fake.dispatchRequests.length]).toEqual([409, `v1.1.0 is already being released from ${head.slice(0, 7)}`, 1]);
+});
+
+test("a version whose release run succeeded is not started again while its tag has yet to show", async () => {
+  const head = released();
+  h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
+  // The run finished between the tag check and the run list: it succeeded, and GitHub does not show the tag yet.
+  const shipped = h.fake.addRun({ repository, workflow: "release.yml", event: "workflow_dispatch", ref: "main", sha: head, inputs: { tag: "v1.1.0" }, status: "completed", conclusion: "success", createdAt: h.clock.t });
+  const again = await cut("v1.1.0", head);
+  expect([again.status, again.body.release.run.id, h.fake.dispatchRequests.length]).toEqual([200, shipped.id, 0]);
+});
+
+test("a repository releases by dispatch when release.yml, or else a workflow named Release, takes tag and sha", async () => {
+  h = harness();
+  const mode = async () => (await state()).body.mode;
+  const other = { ...TAG_LAST_RELEASE, path: ".github/workflows/publish.yml" };
+  const plain = { ...TAG_LAST_RELEASE, content: "name: Release\non: [push, workflow_dispatch]\n" };
+  for (const [workflows, expected] of [
+    [[], "tag"],
+    [[plain], "tag"],
+    [[other], "dispatch"],
+    [[{ ...other, name: "Publish", content: other.content!.replace("name: Release", "name: Publish") }], "tag"],
+    [[plain, other], "tag"],
+  ] as const) {
+    h.fake.setWorkflows(repository, [...workflows]);
+    h.clock.advance(61_000); // past the cached answer
+    expect([workflows.map((w) => w.path), await mode()]).toEqual([workflows.map((w) => w.path), expected]);
+  }
+  // The workflow named Release is the one dispatched.
+  h.fake.setWorkflows(repository, [other]);
+  h.clock.advance(61_000);
+  expect((await cut("v0.0.1", (await state()).body.head.sha)).status).toBe(202);
+  expect(h.fake.dispatchRequests.at(-1)?.workflow).toBe("publish.yml");
 });
 
 test("API tokens need the release permission and stay inside their repositories", async () => {
