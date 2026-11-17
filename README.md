@@ -56,9 +56,9 @@ The image runs as the `bun` user (uid 1000); the mounted data directory must be 
 This repository releases [tag last](#tag-last-releases): the `Release` workflow is dispatched on `main`, publishes, and creates the `vX.Y.Z` tag as its last step. A release that fails leaves no tag.
 
 1. Merge the intended changes to `main` through a PR with green `Checks`.
-2. Start the release from the Releases page (`/releases`), the `cut_release` tool, or `gh workflow run release.yml --ref main -f tag=vX.Y.Z -f sha=<main head>`. The run is titled `Release vX.Y.Z`.
-3. `Check the release` (the shared `release-preflight` action) refuses a run that is not a dispatch on `main`, a `sha` that is not the run's commit, a malformed or existing tag, and a version that does not come after every `vX.Y.Z` tag. Every other job reads the version and commit from it.
-4. CI runs again on that commit and smoke-tests amd64 and arm64 images built with that version. Those exact images are pushed as `X.Y.Z-amd64` and `X.Y.Z-arm64`, then joined under `X.Y.Z`; `latest` moves to them unless the version is a prerelease such as `v1.2.0-rc.1`.
+2. Start the release from the Releases page (`/releases`), the `cut_release` tool, or `gh workflow run release.yml --ref main -f tag=vX.Y.Z -f sha=<commit>`. The commit is the head of `main` or any commit on it since the last release, and the release stays on it whatever is merged afterwards. The run is titled `Release vX.Y.Z`.
+3. `Check the release` (the shared `release-preflight` action) refuses a run that is not a dispatch on `main`, a `sha` that is not on `main` after the last release or whose workflow files differ from `main`'s, a malformed or existing tag, and a version that does not come after every `vX.Y.Z` tag. Every other job reads the version and commit from it.
+4. The tests and browser checks run on that commit unless they already passed there in `main`'s CI, in which case they are not run again; the release waits on no other run. amd64 and arm64 images are always built with that version and smoke-tested. Those exact images are pushed as `X.Y.Z-amd64` and `X.Y.Z-arm64`, then joined under `X.Y.Z`; `latest` moves to them unless the version is a prerelease such as `v1.2.0-rc.1`.
 5. Last, `release-tag` creates the annotated tag at the commit, and the GitHub release is created with generated notes and the image digest.
 6. Verify with `docker buildx imagetools inspect ghcr.io/maudecode/github-scheduler:X.Y.Z`, and confirm an anonymous `docker pull` works.
 

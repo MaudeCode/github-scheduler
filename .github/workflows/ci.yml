@@ -10,6 +10,10 @@ on:
       sha:
         type: string
         default: ""
+      # release-preflight's `checks` output: which of these jobs already passed on the commit, so the release skips them.
+      passed:
+        type: string
+        default: ""
   pull_request:
   push:
     branches: [main]
@@ -25,6 +29,7 @@ concurrency:
 jobs:
   test:
     name: Typecheck and tests
+    if: "${{ !(inputs.passed && fromJSON(inputs.passed)['ci.yml: Typecheck and tests']) }}"
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -42,6 +47,7 @@ jobs:
 
   web:
     name: Browser checks
+    if: "${{ !(inputs.passed && fromJSON(inputs.passed)['ci.yml: Browser checks']) }}"
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -106,7 +112,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      # A job a release skipped because it already passed on the commit counts; any other skip does not.
       - name: Require every job
         env:
           RESULTS: ${{ toJSON(needs) }}
-        run: echo "$RESULTS" | jq -e 'all(.[]; .result == "success")'
+          PASSED: ${{ inputs.passed || '{}' }}
+        run: |
+          echo "$RESULTS" | jq -e --argjson passed "$PASSED" '
+            def ok($job; $check): .[$job].result == "success" or (.[$job].result == "skipped" and $passed[$check] == true);
+            ok("test"; "ci.yml: Typecheck and tests") and ok("web"; "ci.yml: Browser checks") and .docker.result == "success"'
