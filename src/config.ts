@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { parseSshKey, type TagSigner } from "./signing";
 
 export type Config = {
   /** Release version baked into the image; 0.0.0-dev outside a release build. */
@@ -23,6 +24,8 @@ export type Config = {
     apiUrl: string;
     appId: string;
     privateKey: string;
+    /** Signs the release tags it cuts; null when TAG_SIGNING_KEY is unset. */
+    tagSigner: TagSigner | null;
   };
 };
 
@@ -100,6 +103,24 @@ function positive(env: Env, name: string, fallback: number, errors: string[]): n
   return n;
 }
 
+/** The key and identity release tags are signed with: all three settings, or none. */
+function loadTagSigner(env: Env, errors: string[]): TagSigner | null {
+  const key = secret(env, "TAG_SIGNING_KEY");
+  const name = env.TAG_SIGNER_NAME?.trim();
+  const email = env.TAG_SIGNER_EMAIL?.trim();
+  if (!key && !name && !email) return null;
+  if (!key || !name || !email) {
+    errors.push("Tag signing is partially configured; set TAG_SIGNING_KEY (or TAG_SIGNING_KEY_FILE), TAG_SIGNER_NAME and TAG_SIGNER_EMAIL");
+    return null;
+  }
+  // These go into the tag's "tagger" line as written.
+  if (/[<>\n]/.test(name)) errors.push("TAG_SIGNER_NAME must not contain <, > or a line break");
+  if (!/^[^<>\s@]+@[^<>\s@]+$/.test(email)) errors.push("TAG_SIGNER_EMAIL must be an email address");
+  const parsed = parseSshKey(key);
+  if (!parsed) errors.push("TAG_SIGNING_KEY (or TAG_SIGNING_KEY_FILE) must be an OpenSSH ed25519 private key without a passphrase");
+  return parsed && { name, email, ...parsed };
+}
+
 export class ConfigError extends Error {}
 
 export function loadConfig(env: Env = process.env): Config {
@@ -141,6 +162,7 @@ export function loadConfig(env: Env = process.env): Config {
       apiUrl: (env.GITHUB_API_URL ?? "https://api.github.com").replace(/\/$/, ""),
       appId,
       privateKey,
+      tagSigner: loadTagSigner(env, errors),
     },
   };
   if (errors.length) throw new ConfigError(`Invalid configuration:\n- ${errors.join("\n- ")}`);

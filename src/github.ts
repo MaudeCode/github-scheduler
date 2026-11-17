@@ -1,5 +1,6 @@
 import { createPrivateKey, sign, type KeyObject } from "node:crypto";
 import type { Logger } from "./log";
+import { signedTag, type TagSigner } from "./signing";
 import type { AttemptOutcome, DispatchRequest } from "./store";
 
 export const API_VERSION = "2026-03-10";
@@ -74,6 +75,8 @@ export type GitHubOptions = {
   apiUrl: string;
   appId: string;
   privateKey: string;
+  /** Signs release tags; null leaves them unsigned. */
+  tagSigner: TagSigner | null;
   timeoutMs: number;
   now: () => number;
   log: Logger;
@@ -501,7 +504,9 @@ export class GitHubClient {
   async createTag(repository: string, tag: string, sha: string, message: string): Promise<"created" | "exists"> {
     const target = await this.installedOrThrow(repository);
     const token = await this.installationToken(target, CONTENTS_WRITE);
-    const object = await this.request("POST", `${repoPath(target)}/git/tags`, token, { tag, message, object: sha, type: "commit" });
+    const signer = this.opts.tagSigner;
+    const content = signer ? signedTag(signer, tag, sha, message, this.opts.now()) : { message };
+    const object = await this.request("POST", `${repoPath(target)}/git/tags`, token, { tag, object: sha, type: "commit", ...content });
     if (!object.ok) throw await this.fail(object, "Creating the tag failed");
     const ref = await this.request("POST", `${repoPath(target)}/git/refs`, token, { ref: `refs/tags/${tag}`, sha: ((await object.json()) as { sha: string }).sha });
     if (ref.ok) return "created";
