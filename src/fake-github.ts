@@ -145,7 +145,7 @@ export class FakeGitHub {
    * - `acme-labs/site`: commits but no release yet, and a run on a branch with a very long name.
    * - `acme-labs/docs`: nothing but the first commit and no runs.
    * - `acme-labs/cli`: releases tag last, by dispatching its release workflow; v0.4.0 shipped, and the run for v0.5.0
-   *   failed, so v0.5.0 is offered again.
+   *   failed, so v0.5.0 is offered again. A commit has landed since, so two are unreleased and the failed one's is not the head.
    */
   private seedDemo(): void {
     const [api, web, mobile, site, , cli] = DEMO_REPOSITORIES as [string, string, string, string, string, string];
@@ -187,6 +187,8 @@ export class FakeGitHub {
     release("v0.4.0", "success", 3 * 24 * 60);
     this.commit(cli, "Add the --json flag");
     release("v0.5.0", "failure", 90);
+    // The branch has moved since that attempt, so its commit is no longer the head.
+    this.commit(cli, "Print the version with --version");
     done(cli, "ci.yml", "push", "main", "success", 100);
   }
 

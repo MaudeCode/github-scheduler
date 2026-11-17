@@ -143,6 +143,17 @@ test("a tag-last repository releases by dispatching its release workflow, which 
   expect([(await cut("v1.1.0", head)).status, dispatches()]).toEqual([200, 2]);
 });
 
+test("a tag-last repository releases a commit its default branch has moved past", async () => {
+  const picked = released();
+  h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
+  h.fake.commit(repository, "Land something else");
+  const started = await cut("v1.1.0", picked);
+  expect([started.status, h.fake.dispatchRequests]).toEqual([202, [{ repository, workflow: "release.yml", ref: "main", inputs: { tag: "v1.1.0", sha: picked } }]]);
+  // Its run is on the head, and cutting it again for the picked commit is still the same release.
+  const again = await cut("v1.1.0", picked);
+  expect([again.status, again.body.release.run.id, h.fake.dispatchRequests.length]).toEqual([200, started.body.release.run.id, 1]);
+});
+
 test("one version starts one release: cuts at the same moment, and a cut before GitHub lists the run, start nothing more", async () => {
   const head = released();
   h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
