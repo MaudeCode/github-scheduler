@@ -277,7 +277,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return remember("release", repository, {
       repository,
       mode: state.workflow ? ("dispatch" as const) : ("tag" as const),
-      attempt: state.workflow ? releaseAttempt(runs, latest, repository) : null,
+      attempt: state.workflow ? releaseAttempt(runs, latest, repository, now()) : null,
       htmlUrl: state.htmlUrl,
       defaultBranch: state.defaultBranch,
       head: state.head,
@@ -361,11 +361,16 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         log.warn("Starting a release workflow failed", { repository, tag, error: outcome.error });
         throw new HttpError(409, { error: `GitHub refused ${tag}: ${outcome.error}` });
       }
+      if (outcome.state === "not_sent") {
+        // Nothing reached GitHub, so there is no start to remember and the next cut dispatches.
+        log.warn("Starting a release workflow failed", { repository, tag, error: outcome.error });
+        throw new HttpError(502, { error: `Could not start ${tag}: ${outcome.error}. Retrying is safe.` });
+      }
       // Recorded for an unknown outcome too: a lost answer or a 5xx can follow a run GitHub did create, and a second
       // dispatch before that run is listed would publish the version twice.
       const run: ReleaseRun | null = outcome.runId ? { id: outcome.runId, htmlUrl: outcome.htmlUrl ?? null } : null;
       startedReleases.set(key, { at: now(), known: new Set(runs.map((r) => r.id)), run });
-      if (outcome.state !== "accepted") {
+      if (outcome.state === "unknown") {
         log.warn("Starting a release workflow may have failed", { repository, tag, error: outcome.error });
         throw new HttpError(502, { error: `Could not confirm ${tag} started: ${outcome.error}. Cutting it again is safe: a run GitHub did start is found, not started twice.` });
       }

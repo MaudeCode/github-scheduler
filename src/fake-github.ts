@@ -301,7 +301,10 @@ export class FakeGitHub {
     const { tag, sha } = run.inputs;
     if (conclusion !== "success" || typeof tag !== "string" || typeof sha !== "string" || this.runName(run) !== `Release ${tag}`) return;
     const tags = this.tagRefs.get(run.repository) ?? new Map();
-    if (!tags.has(tag)) tags.set(tag, { sha, type: "commit" });
+    if (!tags.has(tag)) {
+      tags.set(tag, { sha, type: "commit" });
+      if (this.tagListLagMs) this.tagListedAt.set(`${run.repository}/${tag}`, this.now() + this.tagListLagMs);
+    }
     this.tagRefs.set(run.repository, tags);
   }
 

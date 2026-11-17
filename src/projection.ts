@@ -72,16 +72,23 @@ export function releaseRunTag(r: WorkflowRun): string | null {
   return tag && parseVersion(tag) ? tag : null;
 }
 
+/** How long a release run that succeeded is given for its tag to show in GitHub's tag list. */
+const RELEASE_SETTLE_MS = 2 * 60_000;
+
 /**
  * A tag-last release under way: the newest release run for a version after `latest`, running or failed. One that
- * succeeded is not an attempt, since its tag exists and is the latest release. `runs` are newest first.
+ * succeeded is not an attempt once its tag is the latest release. Just after it succeeds the tag list may not hold the
+ * tag yet; for that moment it is still the release in progress, so a page following it keeps looking and does not
+ * settle on the release before. `runs` are newest first.
  */
-export function releaseAttempt(runs: WorkflowRun[], latest: string | null, repository: string) {
+export function releaseAttempt(runs: WorkflowRun[], latest: string | null, repository: string, now: number) {
   const after = (tag: string) => !latest || compareVersions(parseVersion(tag)!, parseVersion(latest)!) > 0;
   const run = runs.find((r) => releaseRunTag(r) !== null && after(releaseRunTag(r)!));
-  if (!run || run.conclusion === "success") return null;
+  if (!run) return null;
+  const succeeded = run.conclusion === "success";
+  if (succeeded && now - run.updatedAt > RELEASE_SETTLE_MS) return null;
   const tag = releaseRunTag(run)!;
-  const running = run.status !== "completed";
+  const running = succeeded || run.status !== "completed";
   return {
     tag,
     state: running ? ("running" as const) : ("failed" as const),

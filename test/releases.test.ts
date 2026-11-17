@@ -129,8 +129,14 @@ test("a tag-last repository releases by dispatching its release workflow, which 
   const retried = await cut("v1.1.0", head);
   expect([retried.status, dispatches(), h.fake.taggedCommit(repository, "v1.1.0")]).toEqual([202, 2, null]);
 
-  // The run that succeeds creates the tag: the version is released and no longer an attempt.
+  // The run that succeeds creates the tag. Until GitHub's tag list holds it, the version is still being released,
+  // so a page following it does not settle on the release before.
+  h.fake.tagListLagMs = 10_000;
   h.fake.completeRun(retried.body.release.run.id);
+  const settling = (await state()).body;
+  expect([settling.latest.tag, settling.attempt]).toEqual(["v1.1.0-rc.1", expect.objectContaining({ tag: "v1.1.0", state: "running" })]);
+  h.clock.advance(11_000);
+  // Listed, the version is released and no longer an attempt.
   const shipped = (await state()).body;
   expect([h.fake.taggedCommit(repository, "v1.1.0"), shipped.latest.tag, shipped.attempt]).toEqual([head, "v1.1.0", null]);
   expect(shipped.runs.map((r: { id: number }) => r.id)).toEqual([retried.body.release.run.id, started.body.release.run.id]);
@@ -168,6 +174,15 @@ test("one version starts one release: cuts at the same moment, and a cut before 
   h.clock.advance(11_000);
   const found = await cut("v1.1.0", head);
   expect([found.status, found.body.release.run.id, dispatches()]).toEqual([200, h.fake.runs.at(-1)!.id, 4]);
+
+  // A request GitHub turned away before any run could exist leaves nothing to remember: the next cut starts the release.
+  h.fake.completeRun(found.body.release.run.id, "failure");
+  h.clock.advance(31_000);
+  h.fake.faults.dispatch.push({ kind: "status", status: 401, body: { message: "Bad credentials" } });
+  const unsent = await cut("v1.1.0", head);
+  expect([unsent.status, unsent.body.error]).toEqual([502, expect.stringContaining("Could not start v1.1.0")]);
+  const before = dispatches();
+  expect([(await cut("v1.1.0", head)).status, dispatches() - before]).toEqual([202, 1]);
 });
 
 test("a repository releases by dispatch when release.yml, or else a workflow named Release, takes tag and sha", async () => {

@@ -256,7 +256,7 @@ async function readAll() {
   const due = repositories.filter((r) => r === split.selected || Date.now() - (read.get(r)?.at ?? 0) > ROW_FRESH_MS);
   await Promise.all(due.map(load));
   const v = view();
-  return Boolean(v && (v.runs.some((/** @type {any} */ r) => r.active) || v.attempt?.run.active || awaiting(v)));
+  return Boolean(v && (v.runs.some((/** @type {any} */ r) => r.active) || v.attempt?.state === "running" || awaiting(v)));
 }
 
 async function cut() {
