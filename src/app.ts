@@ -225,8 +225,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   type ReleaseRun = { id: number; htmlUrl: string | null };
   /** The release start in progress per repository, so starts queue behind one another. */
   const releaseStarts = new Map<string, Promise<unknown>>();
-  /** A release started moments ago, by repository and tag: when, the runs for that tag listed before it, and its run if GitHub named one. */
-  const startedReleases = new Map<string, { at: number; known: Set<number>; run: ReleaseRun | null }>();
+  /** A release started moments ago, by repository and tag: when, of which commit, the runs for that tag listed before it, and its run if GitHub named one. */
+  const startedReleases = new Map<string, { at: number; sha: string; known: Set<number>; run: ReleaseRun | null }>();
   /** How long a start stands for a run GitHub has not listed yet. */
   const RELEASE_START_MS = 30_000;
   /** A repository's newest runs for the all-repositories list, reused briefly so that list costs GitHub about one call per repository a minute. */
@@ -350,17 +350,20 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
 
     async function start(): Promise<Response> {
       const runs = (await releaseRuns(repository, workflow)).filter((r) => releaseRunTag(r) === tag);
-      const same = (run: ReleaseRun | null) => json({ release: { ...release, run } });
-      const active = runs.find((r) => r.status !== "completed");
-      if (active) return same({ id: active.id, htmlUrl: active.htmlUrl });
-      // A run for this version that succeeded has released it; its tag is about to show. Only a failure is retried.
-      const shipped = runs.find((r) => r.conclusion === "success");
-      if (shipped) return same({ id: shipped.id, htmlUrl: shipped.htmlUrl });
+      // The same release only when it is of the same commit: a version under way from another commit is not this
+      // request's, and answering as if it were would report a commit no workflow was given.
+      const same = (run: ReleaseRun | null, from: string) => {
+        if (from !== sha) throw new HttpError(409, { error: `${tag} is already being released from ${from.slice(0, 7)}`, fields: { tag: `${tag} is already being released` } });
+        return json({ release: { ...release, run } });
+      };
+      // A run still going, or one that succeeded and whose tag is about to show. Only a failure is retried.
+      const standing = runs.find((r) => r.status !== "completed") ?? runs.find((r) => r.conclusion === "success");
+      if (standing) return same({ id: standing.id, htmlUrl: standing.htmlUrl }, standing.headSha);
       // GitHub's run list can trail a dispatch it accepted. Until a run it did not list before shows up, the start
       // made moments ago stands; once one has, and finished, cutting again is a retry.
       const key = `${repository} ${tag}`;
       const started = startedReleases.get(key);
-      if (started && now() - started.at < RELEASE_START_MS && runs.every((r) => started.known.has(r.id))) return same(started.run);
+      if (started && now() - started.at < RELEASE_START_MS && runs.every((r) => started.known.has(r.id))) return same(started.run, started.sha);
       const outcome = await github.dispatch({ repository, workflow, ref: branch, inputs: { tag, sha } });
       if (outcome.state === "rejected") {
         log.warn("Starting a release workflow failed", { repository, tag, error: outcome.error });
@@ -376,7 +379,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       // Recorded for an unknown outcome too: a lost answer or a 5xx can follow a run GitHub did create, and a second
       // dispatch before that run is listed would publish the version twice.
       const run: ReleaseRun | null = outcome.runId ? { id: outcome.runId, htmlUrl: outcome.htmlUrl ?? null } : null;
-      startedReleases.set(key, { at: now(), known: new Set(runs.map((r) => r.id)), run });
+      startedReleases.set(key, { at: now(), sha, known: new Set(runs.map((r) => r.id)), run });
       if (outcome.state === "unknown") {
         log.warn("Starting a release workflow may have failed", { repository, tag, error: outcome.error });
         throw new HttpError(502, { error: `Could not confirm ${tag} started: ${outcome.error}. Cutting it again is safe: a run GitHub did start is found, not started twice.` });

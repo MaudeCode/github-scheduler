@@ -208,11 +208,20 @@ test("a release still running is found behind many newer runs of the same workfl
   expect((await state()).body.attempt).toMatchObject({ tag: "v1.1.0", state: "running" });
 });
 
+test("a version being released from one commit is refused for another, not answered as the same release", async () => {
+  const head = released();
+  h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
+  expect((await cut("v1.1.0", head)).status).toBe(202);
+  const moved = h.fake.commit(repository, "Land something else");
+  const other = await cut("v1.1.0", moved);
+  expect([other.status, other.body.error, h.fake.dispatchRequests.length]).toEqual([409, `v1.1.0 is already being released from ${head.slice(0, 7)}`, 1]);
+});
+
 test("a version whose release run succeeded is not started again while its tag has yet to show", async () => {
   const head = released();
   h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
   // The run finished between the tag check and the run list: it succeeded, and GitHub does not show the tag yet.
-  const shipped = h.fake.addRun({ repository, workflow: "release.yml", event: "workflow_dispatch", ref: "main", inputs: { tag: "v1.1.0" }, status: "completed", conclusion: "success", createdAt: h.clock.t });
+  const shipped = h.fake.addRun({ repository, workflow: "release.yml", event: "workflow_dispatch", ref: "main", sha: head, inputs: { tag: "v1.1.0" }, status: "completed", conclusion: "success", createdAt: h.clock.t });
   const again = await cut("v1.1.0", head);
   expect([again.status, again.body.release.run.id, h.fake.dispatchRequests.length]).toEqual([200, shipped.id, 0]);
 });

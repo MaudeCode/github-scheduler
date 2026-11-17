@@ -14,6 +14,8 @@ export type FakeRun = {
   /** What started it; workflow_dispatch when left out. */
   event?: string;
   ref: string;
+  /** The commit it runs on; made up from its ID when left out. */
+  sha?: string;
   inputs: Record<string, unknown>;
   status: string;
   conclusion: string | null;
@@ -355,7 +357,7 @@ export class FakeGitHub {
       conclusion: run.conclusion,
       event: run.event ?? "workflow_dispatch",
       head_branch: run.ref,
-      head_sha: createHash("sha1").update(`${run.repository}#${run.id}`).digest("hex"),
+      head_sha: run.sha ?? createHash("sha1").update(`${run.repository}#${run.id}`).digest("hex"),
       run_attempt: 1,
       created_at: new Date(run.createdAt).toISOString(),
       updated_at: new Date(run.createdAt + (run.status === "completed" ? 60_000 : 0)).toISOString(),
@@ -583,7 +585,8 @@ export class FakeGitHub {
       const fault = this.faults.dispatch.shift();
       if (fault?.kind === "status") return this.respond(fault);
       if (fault?.kind === "hang") return this.hang();
-      const run: FakeRun = { id: this.nextRunId++, repository, workflow, ref: body.ref, inputs: body.inputs ?? {}, status: "queued", conclusion: null, createdAt: this.now() };
+      // A dispatch runs on the branch's head at that moment.
+      const run: FakeRun = { id: this.nextRunId++, repository, workflow, ref: body.ref, sha: this.head(repository).sha, inputs: body.inputs ?? {}, status: "queued", conclusion: null, createdAt: this.now() };
       this.runs.push(run);
       if (this.runListLagMs) this.runListedAt.set(run.id, this.now() + this.runListLagMs);
       if (fault?.kind === "create-then-hang") return this.hang();

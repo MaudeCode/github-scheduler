@@ -435,10 +435,12 @@ export class GitHubClient {
   private releaseWorkflow(target: Installed): Promise<string | null> {
     return this.listing("release-workflow", target.fullName, async () => {
       const files = await this.workflowDirectory(target);
-      const own = files.find((f) => f.path === ".github/workflows/release.yml");
-      const read = await Promise.all((own ? [own] : files).map(async (f) => ({ f, w: await this.workflowFile(target, f.sha) })));
-      const found = read.find(({ w }) => w.release && (own || w.name === "Release"));
-      return found ? found.f.path.split("/").pop()! : null;
+      // One file is read: release.yml, or the workflow GitHub itself lists as active under the name Release. The
+      // directory can hold anything a collaborator pushed, so it is never read through to find one.
+      const named = () => this.listWorkflows(target.fullName).then((list) => list.workflows.find((w) => w.name === "Release")?.file);
+      const file = files.some((f) => f.path === ".github/workflows/release.yml") ? "release.yml" : await named();
+      const candidate = file && files.find((f) => f.path === `.github/workflows/${file}`);
+      return candidate && (await this.workflowFile(target, candidate.sha)).release ? file : null;
     });
   }
 
