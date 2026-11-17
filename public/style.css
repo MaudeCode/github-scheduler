@@ -115,7 +115,6 @@ svg.i { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor;
 .side nav a[aria-current="page"] svg { stroke: var(--accent); }
 /* How many things on that page wait for a person. */
 .side nav a .nav-count { margin-left: auto; }
-@media (max-width: 1100px) { .side nav a .nav-count { margin-left: 0; } }
 .nav-count { min-width: 18px; padding: 0 5px; border-radius: 999px; background: color-mix(in srgb, var(--error) 14%, transparent); color: var(--error); font-size: var(--text-xs); font-weight: 600; line-height: 18px; text-align: center; }
 .session { margin-top: auto; display: grid; grid-template-columns: 1fr auto; align-items: center; gap: var(--space-1) var(--space-2); padding: 0 var(--space-2); color: var(--fg-muted); font-size: var(--text-sm); }
 .session form { display: contents; }
@@ -461,18 +460,6 @@ body.login-page { display: block; }
 .login .error { margin-top: var(--space-2); font-size: var(--text-sm); }
 
 /* 12. Smaller screens ------------------------------------------------------------------------- */
-/* A content-sized flex bar cannot inherit spare grid height after a viewport change or resume. */
-@media (max-width: 1100px) {
-  body { display: flex; flex-direction: column; }
-  body > main { flex: 1; }
-  .side { align-self: stretch; flex: none; height: auto; flex-direction: row; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-right: 0; border-bottom: 1px solid var(--line); z-index: 2; }
-  .side .brand { display: none; }
-  .side nav { flex-direction: row; flex: 1; min-width: 0; gap: var(--space-1); }
-  .side nav a { min-height: var(--control); padding: 0 var(--space-3); flex: none; }
-  .session { margin: 0; display: flex; flex: none; }
-  .session > .who, .session #version { display: none; }
-  .session { align-items: center; gap: var(--space-1); }
-}
 @media (max-width: 900px) {
   .split { grid-template-columns: 1fr; min-height: 0; }
   .list-pane { border-right: 0; }
@@ -501,20 +488,26 @@ body.login-page { display: block; }
   .matrix td { padding: 0; }
   .combobox li { min-height: var(--control); }
 }
-@media (max-width: 680px) {
-  /* Phones, foldable split view and the inner display in portrait: the pages are a tab bar along the bottom, where a
-     thumb reaches. It is sticky in the page's column, so it stays on screen and covers nothing. */
-  .side { order: 2; position: sticky; top: auto; bottom: 0; gap: 0; padding: 0 var(--space-1); border-bottom: 0; border-top: 1px solid var(--line); }
-  .side nav { gap: 0; }
-  .side nav a { position: relative; flex: 1 1 0; min-width: 0; min-height: 54px; flex-direction: column; justify-content: center; gap: 3px; padding: 0 2px; border-radius: 0; }
-  .side nav a span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 0.6875rem; font-weight: 500; line-height: 1; }
+/* Too narrow or too short for a sidebar (a phone, a foldable's outer display either way up, two windows side by
+   side): the pages are a tab bar along the bottom, where a thumb reaches. It is a content-sized flex bar, sticky in
+   the page's column, so it stays on screen and covers nothing. Everything wider and taller keeps the sidebar. */
+@media (max-width: 640px), (max-height: 480px) {
+  body { display: flex; flex-direction: column; }
+  body > main { flex: 1; }
+  /* The tabs sit in the bar's upper part: the system's home indicator is drawn over its lowest strip. */
+  .side { order: 2; position: sticky; top: auto; bottom: 0; z-index: 2; align-self: stretch; flex: none; height: auto; flex-direction: row; align-items: flex-start; gap: 0; padding: 0 var(--space-1) 14px; border-right: 0; border-top: 1px solid var(--line); }
+  .side .brand, .session > .who, .session #version, .session .avatar { display: none; }
+  .side nav { flex-direction: row; flex: 1; min-width: 0; gap: 0; }
+  .side nav a { position: relative; flex: 1 1 0; min-width: 0; min-height: 56px; flex-direction: column; justify-content: center; gap: 4px; padding: 0 2px; border-radius: 0; }
+  .side nav a svg { width: 24px; height: 24px; }
+  .side nav a span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-xs); font-weight: 500; line-height: 1; }
   .side nav a[aria-current="page"] { color: var(--accent); background: transparent; box-shadow: none; }
   .side nav a:hover { background: transparent; }
   /* The count is a mark on the icon's corner. */
-  .side nav a .nav-count { position: absolute; top: 5px; left: calc(50% + 4px); min-width: 16px; padding: 0 4px; line-height: 16px; background: var(--error); color: var(--bg); }
-  .session .avatar { display: none; }
+  .side nav a .nav-count { position: absolute; top: 4px; left: calc(50% + 6px); margin: 0; min-width: 16px; padding: 0 4px; line-height: 16px; background: var(--error); color: var(--bg); }
+  .session { margin: 0; display: flex; flex: none; align-items: center; min-height: 56px; padding: 0 var(--space-1); }
   /* The notification clears the bar. */
-  #status { bottom: calc(54px + var(--space-3)); }
+  #status { bottom: calc(70px + var(--space-3)); }
 }
 @media (max-width: 520px) {
   /* The next run goes under the name instead of beside it. */

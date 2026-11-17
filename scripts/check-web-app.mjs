@@ -61,14 +61,20 @@ try {
           if (width > 900 && geometry.split) assert(!geometry.pageScrolls, `${engine} ${width} ${path}: the page scrolls; its panes should`);
           assert(geometry.navFits, `${engine} ${width} ${path}: navigation overflows its bar`);
           assert(geometry.width <= geometry.viewport, `${engine} ${width} ${path}: horizontal overflow`);
-          if (width <= 1100) assert(geometry.bar <= geometry.control + 20, `${engine} ${width} ${path}: enlarged navigation bar`);
-          // On a phone-width screen the pages are a tab bar at the bottom edge, every label showing; wider, a bar at the top.
+          // Too narrow or too short for a sidebar, the pages are a tab bar at the bottom edge, every label showing and
+          // its icons a size a thumb finds. Everything else, a foldable's inner display included, has the sidebar.
+          const tabs = width <= 640 || height <= 480;
           const bar = await page.locator(".side").boundingBox();
-          if (width <= 680) {
+          if (tabs) {
+            assert(geometry.bar <= geometry.control + 20, `${engine} ${width} ${path}: enlarged navigation bar`);
             assert(Math.abs(bar.y + bar.height - height) <= 1, `${engine} ${width} ${path}: the tab bar sits at the bottom edge (${bar.y + bar.height} of ${height})`);
             assert.equal(await page.locator(".side nav a span:visible").count(), paths.length, `${engine} ${width} ${path}: every tab is labelled`);
-          } else if (width <= 1100) assert.equal(bar.y, 0, `${engine} ${width} ${path}: the bar sits at the top`);
-          if (cdp && width <= 1100) {
+            assert.equal(await page.locator(".side nav a svg").first().evaluate(el => el.getBoundingClientRect().width), 24, `${engine} ${width} ${path}: tab icons are 24 px`);
+          } else {
+            assert.deepEqual([bar.x, bar.y, bar.height], [0, 0, height], `${engine} ${width} ${path}: the sidebar fills the left edge`);
+            assert(await page.locator(".side .brand").isVisible() && await page.locator(".session .who").isVisible(), `${engine} ${width} ${path}: the sidebar shows the brand and who is signed in`);
+          }
+          if (cdp && tabs) {
             // The browser owns the safe content viewport. Raw insets must not pad it a second time.
             await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 80, right: 84, bottom: 34, left: 0 } });
             const insetBar = await page.locator(".side").boundingBox();
