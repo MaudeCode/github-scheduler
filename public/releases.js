@@ -1,6 +1,6 @@
 // @ts-check
 // The repositories the operator added, each with its latest release and what is unreleased. The chosen one shows
-// its unreleased commits, cuts a release from the default branch head and follows its runs. A repository releases by
+// its unreleased commits, cuts a release from the default branch head (tag last, from any of them) and follows its runs. A repository releases by
 // tag (the page creates the tag, which starts its workflow) or tag last (the page starts its release workflow, which
 // tags when it succeeds, and a failed version is offered again).
 import { confirmAction } from "./ui/confirm.js";
@@ -192,7 +192,7 @@ function renderDetail() {
     return [...hero("Latest release", v.latest ? externalLink(v.latest.url, v.latest.tag) : "None yet", sub, { off: !v.latest }), ...(error ? [el("p", error, "error small")] : [])];
   });
 
-  show($("d-commits"), [repository, v?.commits, v?.unreleased, v?.compareUrl, v?.latest, v?.head], () => {
+  show($("d-commits"), [repository, v?.commits, v?.unreleased, v?.compareUrl, v?.latest, v?.head, v?.mode], () => {
     if (!v) return [...block("Unreleased").children, skeletonList("rows", 3)];
     const rows = el("ol", undefined, "rows");
     // With no release yet there is nothing to compare with, so the head stands for what a first release would hold.
@@ -202,6 +202,8 @@ function renderDetail() {
         const li = el("li");
         const aside = el("span");
         aside.append(c.url ? externalLink(c.url, c.sha.slice(0, 7)) : el("code", c.sha.slice(0, 7)), ...(c.committedAt ? [" · ", relativeEl(c.committedAt)] : []));
+        // Tag last, a release stays on the commit it was started for, so any unreleased commit can be the one.
+        if (v.mode === "dispatch") aside.append(button(`Release ${c.sha.slice(0, 7)}`, "tag", () => cut(c), "quiet"));
         li.append(el("span", c.message, "label"), aside);
         return li;
       }),
@@ -265,14 +267,20 @@ async function readAll() {
   return Boolean(v && (v.runs.some((/** @type {any} */ r) => r.active) || v.attempt?.state === "running" || awaiting(v)));
 }
 
-async function cut() {
+/** Cut the chosen version at `at`, one of the unreleased commits; the head when none is given. @param {any} [at] */
+async function cut(at) {
   $("e-tag").textContent = "";
   const tag = chosenTag();
   const v = view();
   const repository = split.selected;
-  if (!v || !tag || !repository) return;
+  if (!v || !repository) return;
+  if (!tag) {
+    $("e-tag").textContent = "Choose a version";
+    return;
+  }
+  at ??= v.head;
   const commit = el("span");
-  commit.append(el("code", v.head.sha.slice(0, 7)), ` on ${v.defaultBranch}`, el("span", v.head.message, "sub"));
+  commit.append(el("code", at.sha.slice(0, 7)), ` on ${v.defaultBranch}`, el("span", at.message, "sub"));
   const facts = /** @type {[string, (Node | string)[]][]} */ ([["Repository", [repository]], ["Commit", [commit]]]);
   const dispatch = v.mode === "dispatch";
   const body = dispatch ? "Starts the release workflow. The tag is created when it succeeds." : "Starts the release workflow. The tag can't be moved afterwards.";
@@ -280,7 +288,7 @@ async function cut() {
   cutting = tag;
   syncForm();
   try {
-    const { release } = await api("POST", "/api/releases", { repository, tag, sha: v.head.sha });
+    const { release } = await api("POST", "/api/releases", { repository, tag, sha: at.sha });
     notify(dispatch ? `Started the release of ${release.tag} in ${repository}` : `Tagged ${release.tag} in ${repository}`);
     awaited = { tag: release.tag, until: Date.now() + AWAIT_RUNS_MS, after: v.attempt?.tag === release.tag ? v.attempt.run.id : null };
     form.reset();

@@ -226,6 +226,7 @@ button.icon.active { color: var(--accent); background: var(--accent-soft); }
 .rows { list-style: none; margin: 0; padding: 0; }
 .rows li { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-2) 0; border-bottom: 1px solid var(--line); }
 .rows li > span:last-child { margin-left: auto; color: var(--fg-muted); font-size: var(--text-sm); white-space: nowrap; }
+.rows li > span:last-child:has(button) { display: inline-flex; align-items: center; gap: var(--space-1); }
 .rows .dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--tone, var(--neutral)); }
 .rows .label { min-width: 0; overflow-wrap: anywhere; }
 

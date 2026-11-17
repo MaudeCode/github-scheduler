@@ -42,7 +42,7 @@ jobs:
       prerelease: ${{ steps.check.outputs.prerelease }}
     steps:
       - id: check
-        uses: MaudeCode/.github/actions/release-preflight@3e8fc1995784e2d3004e4de05205a767472efb7c # main
+        uses: MaudeCode/.github/actions/release-preflight@08c2f55e411fda2d193638c89b3a923efdf66c0b # main
         with:
           tag: ${{ inputs.tag }}
           sha: ${{ inputs.sha }}
@@ -159,7 +159,7 @@ jobs:
       contents: write
     steps:
       - name: Tag the released commit
-        uses: MaudeCode/.github/actions/release-tag@3e8fc1995784e2d3004e4de05205a767472efb7c # main
+        uses: MaudeCode/.github/actions/release-tag@08c2f55e411fda2d193638c89b3a923efdf66c0b # main
         with:
           tag: ${{ needs.preflight.outputs.tag }}
           sha: ${{ needs.preflight.outputs.sha }}

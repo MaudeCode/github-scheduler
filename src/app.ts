@@ -293,8 +293,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   }
 
   /**
-   * Release the default branch's head. Safe to retry: a tag already at that commit is the same release. What was
-   * reviewed is what gets released, and versions only go up. A repository releasing by tag gets the tag, which starts
+   * Release a commit of the default branch: its head, or for a tag-last repository any commit since the last release.
+   * Safe to retry: a tag already at that commit is the same release. Versions only go up. A repository releasing by tag gets the tag, which starts
    * its tag-triggered workflow; one releasing by dispatch gets its release workflow started, which tags last.
    */
   async function cutRelease(principal: Principal, { repository, tag, sha }: ReleaseFields): Promise<Response> {
@@ -308,7 +308,9 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       if (existing === sha) return json({ release });
       throw alreadyAt(existing);
     }
-    if (state.head.sha !== sha) {
+    // A tag-last repository releases any commit of its default branch, which its release workflow checks. A tag is
+    // created here, at the head that was shown.
+    if (!state.workflow && state.head.sha !== sha) {
       throw new HttpError(409, { error: `${state.defaultBranch} has moved to ${state.head.sha.slice(0, 7)}. Review it and cut the release again.`, head: state.head });
     }
     const latest = latestRelease(state.tags);
@@ -358,11 +360,13 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       };
       // A run still going, or one that succeeded and whose tag is about to show. Only a failure is retried.
       const standing = runs.find((r) => r.status !== "completed") ?? runs.find((r) => r.conclusion === "success");
-      if (standing) return same({ id: standing.id, htmlUrl: standing.htmlUrl }, standing.headSha);
-      // GitHub's run list can trail a dispatch it accepted. Until a run it did not list before shows up, the start
-      // made moments ago stands; once one has, and finished, cutting again is a retry.
       const key = `${repository} ${tag}`;
       const started = startedReleases.get(key);
+      // A run is on the branch's head whatever commit it releases, so the commit is the one this process started it
+      // for; a run it did not start is taken to release its own commit.
+      if (standing) return same({ id: standing.id, htmlUrl: standing.htmlUrl }, started?.run?.id === standing.id ? started.sha : standing.headSha);
+      // GitHub's run list can trail a dispatch it accepted. Until a run it did not list before shows up, the start
+      // made moments ago stands; once one has, and finished, cutting again is a retry.
       if (started && now() - started.at < RELEASE_START_MS && runs.every((r) => started.known.has(r.id))) return same(started.run, started.sha);
       const outcome = await github.dispatch({ repository, workflow, ref: branch, inputs: { tag, sha } });
       if (outcome.state === "rejected") {

@@ -324,6 +324,16 @@ try {
         await page.locator("#d-runs h3", { hasText: "v0.5.0 failed" }).waitFor({ timeout: 25_000 });
         await page.locator("#cut-button:not([disabled])").waitFor();
         assert.equal(await page.locator("#cut-button").textContent(), "Cut v0.5.0", `${engine}: a release followed to its failure is offered again`);
+        // Tag last, any unreleased commit can be the one released: the commit under the head has its own button,
+        // the question names that commit, and the workflow is started for it.
+        const earlier = (await h.call("GET", "/api/releases?repository=acme-labs/cli")).body.commits[1];
+        await page.locator("#d-commits li", { hasText: earlier.message }).getByRole("button", { name: `Release ${earlier.sha.slice(0, 7)}` }).click();
+        assert.match(await page.locator("#ask .facts dd").nth(1).textContent(), new RegExp(earlier.sha.slice(0, 7)), `${engine}: the question names the commit that was picked`);
+        await page.locator("#ask-submit", { hasText: "Cut v0.5.0" }).click();
+        await page.locator("#d-runs h3", { hasText: "Releasing v0.5.0" }).waitFor();
+        assert.deepEqual(h.fake.dispatchRequests.at(-1)?.inputs, { tag: "v0.5.0", sha: earlier.sha }, `${engine}: the picked commit is the one released`);
+        h.fake.completeRun(h.fake.runs.findLast((r) => r.repository === "acme-labs/cli").id, "failure");
+        await page.locator("#d-runs h3", { hasText: "v0.5.0 failed" }).waitFor({ timeout: 25_000 });
         console.log(`${engine}: a repository is added, a release is cut from the page and its run is followed, and a failed tag-last version is started again`);
       }
       await page.goto(origin + "/");
