@@ -1,11 +1,20 @@
 name: Release
+run-name: Release ${{ inputs.tag }}
 
-# Push an annotated vX.Y.Z tag on a main commit. This reruns CI on that commit, publishes the
-# exact amd64 and arm64 images CI tested, and then creates the GitHub release. See README "Releases".
+# Tag last (RELEASES.md in MaudeCode/.github): dispatched on main with a version and the commit to release. It reruns
+# CI on that commit, publishes the exact amd64 and arm64 images CI tested, and only then tags the commit and creates the
+# GitHub release. A failed run leaves no tag, so the same version is released again. See README "Releases".
 on:
-  push:
-    tags:
-      - v*
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version to release, such as v1.2.3
+        required: true
+        type: string
+      sha:
+        description: Full SHA of the commit to release; empty for the head of main
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -23,26 +32,27 @@ env:
 
 jobs:
   preflight:
-    name: Verify release tag
+    name: Check the release
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+      sha: ${{ steps.check.outputs.sha }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: check
+        uses: MaudeCode/.github/actions/release-preflight@3e8fc1995784e2d3004e4de05205a767472efb7c # main
         with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Check the tag format and main ancestry
-        id: version
-        run: |
-          version="$(scripts/release-version.sh)"
-          git merge-base --is-ancestor HEAD origin/main || { echo "$GITHUB_REF_NAME is not on main." >&2; exit 1; }
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+          tag: ${{ inputs.tag }}
+          sha: ${{ inputs.sha }}
 
   validate:
     needs: preflight
     uses: ./.github/workflows/ci.yml
+    with:
+      version: ${{ needs.preflight.outputs.version }}
+      sha: ${{ needs.preflight.outputs.sha }}
 
   image:
     name: Publish Docker (${{ matrix.arch }})
@@ -70,17 +80,18 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
           VERSION: ${{ needs.preflight.outputs.version }}
+          SHA: ${{ needs.preflight.outputs.sha }}
         run: |
           set -euo pipefail
           ref="$IMAGE:$VERSION-$ARCH"
           docker load --input release/image.tar.gz
           labels="$(docker image inspect github-scheduler:local --format '{{json .Config.Labels}}')"
           [[ "$(docker image inspect github-scheduler:local --format '{{.Architecture}}')" == "$ARCH" ]]
-          [[ "$(jq -r '."org.opencontainers.image.revision"' <<<"$labels")" == "$GITHUB_SHA" ]]
+          [[ "$(jq -r '."org.opencontainers.image.revision"' <<<"$labels")" == "$SHA" ]]
           [[ "$(jq -r '."org.opencontainers.image.version"' <<<"$labels")" == "$VERSION" ]]
           if existing="$(docker buildx imagetools inspect "$ref" --format '{{json .Image}}' 2>&1)"; then
             # A rerun keeps an image from this commit and refuses one from anywhere else.
-            jq -e --arg sha "$GITHUB_SHA" "($REVISIONS) == [\$sha]" <<<"$existing" >/dev/null \
+            jq -e --arg sha "$SHA" "($REVISIONS) == [\$sha]" <<<"$existing" >/dev/null \
               || { echo "$ref already exists from another commit." >&2; exit 1; }
           elif grep -qi 'not found' <<<"$existing"; then
             docker tag github-scheduler:local "$ref"
@@ -115,43 +126,55 @@ jobs:
           path: digests
           merge-multiple: true
       - *login
-      - name: Join both architectures under the version and latest
+      - name: Join both architectures under the version, and latest unless a prerelease
         id: publish
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
+          SHA: ${{ needs.preflight.outputs.sha }}
+          PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
         run: |
           set -euo pipefail
+          tags=(--tag "$IMAGE:$VERSION")
+          [[ "$PRERELEASE" == true ]] || tags+=(--tag "$IMAGE:latest")
           sources=()
           for arch in amd64 arm64; do sources+=("$IMAGE@$(cat "digests/$arch")"); done
           if existing="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Image}}' 2>&1)"; then
-            jq -e --arg sha "$GITHUB_SHA" "($REVISIONS) == [\$sha]" <<<"$existing" >/dev/null \
+            jq -e --arg sha "$SHA" "($REVISIONS) == [\$sha]" <<<"$existing" >/dev/null \
               || { echo "$IMAGE:$VERSION already exists from another commit." >&2; exit 1; }
           elif ! grep -qi 'not found' <<<"$existing"; then
             echo "$existing" >&2
             exit 1
           fi
-          docker buildx imagetools create --tag "$IMAGE:$VERSION" --tag "$IMAGE:latest" "${sources[@]}"
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
           digest="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "Published \`$IMAGE:$VERSION\` = \`$IMAGE@$digest\`" >> "$GITHUB_STEP_SUMMARY"
 
   release:
-    name: Create GitHub release
+    name: Tag and create the GitHub release
     needs: [preflight, manifest]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: write
     steps:
+      - name: Tag the released commit
+        uses: MaudeCode/.github/actions/release-tag@3e8fc1995784e2d3004e4de05205a767472efb7c # main
+        with:
+          tag: ${{ needs.preflight.outputs.tag }}
+          sha: ${{ needs.preflight.outputs.sha }}
       - name: Create the release with generated notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
           VERSION: ${{ needs.preflight.outputs.version }}
+          PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
           DIGEST: ${{ needs.manifest.outputs.digest }}
         run: |
+          flags=(--verify-tag --generate-notes)
+          [[ "$PRERELEASE" != true ]] || flags+=(--prerelease)
           if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" --verify-tag --generate-notes \
+            gh release create "$RELEASE_TAG" "${flags[@]}" \
               --notes "Image: \`$IMAGE:$VERSION\` (\`$IMAGE@$DIGEST\`), linux/amd64 and linux/arm64."
           fi
