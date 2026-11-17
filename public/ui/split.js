@@ -25,6 +25,9 @@ export function splitPage({ param, back, render, changed, params }) {
     if (url.href !== location.href) history[push ? "pushState" : "replaceState"](null, "", url);
   }
 
+  /** A newly chosen item starts at its top; beside the list the detail pane scrolls on its own, and it is the same element from one item to the next. */
+  const toTop = () => $("split").querySelector(".detail-pane")?.scrollTo(0, 0);
+
   function draw() {
     $("split").classList.toggle("has-selection", selected !== null);
     render();
@@ -32,7 +35,9 @@ export function splitPage({ param, back, render, changed, params }) {
 
   /** @param {string | number | null} id @param {boolean} [push] @param {boolean} [animate] false when the list itself is changing under an open control, such as its filter */
   function choose(id, push = false, animate = true) {
+    const before = selected;
     selected = id === null ? null : String(id);
+    if (selected !== before) toTop();
     changed?.(selected, false);
     syncUrl(push);
     if (animate) transition(draw);
@@ -40,7 +45,9 @@ export function splitPage({ param, back, render, changed, params }) {
   }
 
   window.addEventListener("popstate", () => {
+    const before = selected;
     selected = new URLSearchParams(location.search).get(param);
+    if (selected !== before) toTop();
     changed?.(selected, true);
     draw();
   });

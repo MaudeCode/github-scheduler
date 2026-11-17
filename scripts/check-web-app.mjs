@@ -54,7 +54,11 @@ try {
             bar: document.querySelector(".side").getBoundingClientRect().height,
             control: document.querySelector("nav a").getBoundingClientRect().height,
             navFits: document.querySelector(".side nav").scrollWidth <= document.querySelector(".side nav").clientWidth,
+            split: Boolean(document.querySelector("main.split")),
+            pageScrolls: document.documentElement.scrollHeight > innerHeight,
           }));
+          // Beside each other, the list and the detail scroll on their own, so the page itself has nothing to scroll.
+          if (width > 900 && geometry.split) assert(!geometry.pageScrolls, `${engine} ${width} ${path}: the page scrolls; its panes should`);
           assert(geometry.navFits, `${engine} ${width} ${path}: navigation overflows its bar`);
           assert(geometry.width <= geometry.viewport, `${engine} ${width} ${path}: horizontal overflow`);
           if (width <= 1100) assert(geometry.bar <= geometry.control + 20, `${engine} ${width} ${path}: enlarged navigation bar`);
@@ -182,6 +186,15 @@ try {
             assert.deepEqual(await page.locator("#schedule-list .name").allTextContents(), ["Web smoke test"], `${engine} ${width}: schedules narrow by repository`);
             await page.locator(".filter-chips .chip").click();
             assert((await page.locator("#schedule-list .name").count()) > 1, `${engine} ${width}: removing the chip shows every schedule again`);
+            if (width === 951) {
+              // The detail pane scrolls on its own and is reused, so another schedule must open at its top, not where this one was left.
+              const detail = page.locator(".detail-pane");
+              const title = await detail.locator("h2").first().textContent();
+              assert(await detail.evaluate(el => (el.scrollTo(0, el.scrollHeight), el.scrollTop > 0)), `${engine} ${width}: the schedule detail is long enough to scroll`);
+              await page.locator("#schedule-list a:not([aria-current])").first().click();
+              await page.waitForFunction((was) => document.querySelector(".detail-pane h2")?.textContent !== was, title);
+              assert.equal(await detail.evaluate(el => el.scrollTop), 0, `${engine} ${width}: a newly chosen schedule opens at its top`);
+            }
           }
           await page.locator(path === "/" ? "#new-schedule" : "#new-token").click();
           const footer = await page.locator("#editor .actions").boundingBox();
