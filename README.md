@@ -71,6 +71,8 @@ Every secret can be given directly or as `<NAME>_FILE` pointing at a file.
 | `OPERATOR_TOKEN` / `_FILE` | required | Administrator credential for the UI and API, at least 16 characters. Generate one with `openssl rand -base64 32`. |
 | `GITHUB_APP_ID` | required | Numeric GitHub App ID. |
 | `GITHUB_APP_PRIVATE_KEY` / `_FILE` | required | The App's PEM private key. |
+| `TAG_SIGNING_KEY` / `_FILE` | unset | OpenSSH ed25519 private key, without a passphrase, that signs the release tags the scheduler cuts. Unset, tags are unsigned. See [Signed release tags](#signed-release-tags). |
+| `TAG_SIGNER_NAME` / `TAG_SIGNER_EMAIL` | — | The tagger written into signed tags. Required with `TAG_SIGNING_KEY`. |
 | `GITHUB_API_URL` | `https://api.github.com` | API base, for GitHub Enterprise Server. |
 | `DATA_DIR` | `./data` (`/data` in the image) | Directory holding `scheduler.sqlite`. |
 | `PORT` / `HOST` | `8080` / `0.0.0.0` | Listen address. |
@@ -313,7 +315,17 @@ The rules, checked against GitHub at the moment of the cut:
 - **A retry is the same release.** If the tag already points at that commit, the answer is `200` with the release and nothing is written. The same tag at another commit is a `409`.
 - GitHub refusing the tag (a ruleset, a missing permission) is a `409` with GitHub's message. A timeout or GitHub error is a `502`; retrying is safe.
 
-Each cut is logged with the repository, tag, commit and who cut it. Repositories whose release workflow requires a signed tag (verified by GitHub against a person's key) can't be released from here, because a tag made through the API is not signed by a person.
+Each cut is logged with the repository, tag, commit and who cut it. Tags are unsigned unless a signing key is set.
+
+### Signed release tags
+
+Some release workflows accept only a tag GitHub marks verified. GitHub signs nothing for a GitHub App's tags, and an App can't register a key, so the signature is checked against a signing key on a user account, and the tag shows as signed by that account:
+
+1. Create a GitHub user account for the purpose. It needs no organization membership, repository access or token; it only owns the key.
+2. Generate a key with `ssh-keygen -t ed25519 -N '' -C release-tags -f tag-signing-key`, and add `tag-signing-key.pub` to that account under **Settings → SSH and GPG keys** as a **Signing key**.
+3. Set `TAG_SIGNING_KEY_FILE` to the private key, `TAG_SIGNER_NAME` to the account's name, and `TAG_SIGNER_EMAIL` to a verified email address of the account (its `ID+login@users.noreply.github.com` address works).
+
+The App still creates the tag, so tag rulesets still name the App. A setup with only some of the three settings does not start.
 
 ## Persistence and backup
 

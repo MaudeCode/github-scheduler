@@ -1,4 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadConfig } from "../src/config";
+import { tagPayload } from "../src/signing";
 import { compareVersions, latestRelease, nextReleases, parseVersion } from "../src/validation";
 import { REPOS, harness, type Harness } from "./harness";
 
@@ -36,6 +41,8 @@ test("a release tags the default branch head with a repository-limited Contents:
   expect(created.body.release).toMatchObject({ repository, tag: "v1.1.0", sha: head });
   expect(h.fake.taggedCommit(repository, "v1.1.0")).toBe(head);
   expect(h.fake.tokenRequests.at(-1)).toMatchObject({ repositories: ["api"], permissions: { contents: "write" } });
+  expect(h.fake.tagObject(repository, "v1.1.0")).toMatchObject({ message: "api 1.1.0" });
+  expect(h.fake.tagObject(repository, "v1.1.0")!.tagger).toBeUndefined(); // unsigned without a signing key
 
   // The tag started the release workflow, and the release view follows it.
   const after = await state();
@@ -70,6 +77,31 @@ test("a release is refused, and nothing is tagged, for a malformed or older vers
   await refused("v1.1.0", moved, 409, "GitHub refused v1.1.0: Creating the tag failed: HTTP 422 Repository rule violations found");
   expect(refWrites()).toBe(1); // the one the ruleset refused
   expect(h.fake.taggedCommit(repository, "v1.1.0")).toBeNull();
+});
+
+test("with a signing key, the tag names the signer and carries an SSH signature over git's tag payload", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tag-signing-"));
+  const keyFile = join(dir, "key");
+  expect(Bun.spawnSync(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", keyFile]).exitCode).toBe(0);
+  const signer = { TAG_SIGNING_KEY_FILE: keyFile, TAG_SIGNER_NAME: "Release Bot", TAG_SIGNER_EMAIL: "release-bot@example.com" };
+  h = harness({ env: signer });
+  const head = (await state()).body.head.sha;
+  expect((await cut("v1.0.0", head)).status).toBe(201);
+
+  const { message, tagger } = h.fake.tagObject(repository, "v1.0.0")!;
+  expect(tagger).toMatchObject({ name: "Release Bot", email: "release-bot@example.com", date: new Date(h.clock.t).toISOString().replace(/\.\d+Z$/, "Z") });
+  // GitHub stores the message as sent, so the signature at its end covers the object GitHub writes. OpenSSH is the judge.
+  const [text, signature] = message.split(/(?=-----BEGIN SSH SIGNATURE-----)/);
+  expect(text).toBe("api 1.0.0\n");
+  writeFileSync(join(dir, "sig"), signature!);
+  const check = Bun.spawnSync(["ssh-keygen", "-Y", "check-novalidate", "-n", "git", "-s", join(dir, "sig")], { stdin: Buffer.from(tagPayload("v1.0.0", head, "api 1.0.0", tagger!)) });
+  expect([check.exitCode, check.stdout.toString()]).toEqual([0, expect.stringContaining("Good \"git\" signature")]);
+
+  // Half a setup would cut unsigned tags without saying so; it does not start.
+  const base = { FAKE_GITHUB: "1", OPERATOR_TOKEN: "x".repeat(16) };
+  expect(() => loadConfig({ ...base, TAG_SIGNER_NAME: "Release Bot" })).toThrow("Tag signing is partially configured");
+  writeFileSync(keyFile, "not a key");
+  expect(() => loadConfig({ ...base, ...signer })).toThrow("must be an OpenSSH ed25519 private key without a passphrase");
 });
 
 test("API tokens need the release permission and stay inside their repositories", async () => {
