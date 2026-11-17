@@ -53,12 +53,22 @@ The image runs as the `bun` user (uid 1000); the mounted data directory must be 
 
 ## Releases
 
-1. Merge the intended changes to `main` through a PR with green `Checks`.
-2. Tag the `main` commit and push the tag: `git tag -a vX.Y.Z <commit> -m "GitHub Scheduler X.Y.Z"` then `git push origin vX.Y.Z`. Only repository admins can create `v*` tags, and a pushed release tag cannot be moved or deleted.
-3. The `Release` workflow rejects tags that are not `vX.Y.Z`, are `v0.0.0`, or point outside `main`. It reruns CI on the commit, then pushes the exact amd64 and arm64 images that CI smoke-tested as `X.Y.Z-amd64` and `X.Y.Z-arm64`. It joins them under `X.Y.Z` and moves `latest` to them. Last, it creates the GitHub release with generated notes and the image digest.
-4. Verify with `docker buildx imagetools inspect ghcr.io/maudecode/github-scheduler:X.Y.Z`, and confirm an anonymous `docker pull` works.
+This repository releases [tag last](#tag-last-releases): the `Release` workflow is dispatched on `main`, publishes, and creates the `vX.Y.Z` tag as its last step. A release that fails leaves no tag.
 
-Reruns are safe: a publisher keeps an image already pushed from the same commit and fails rather than replace one built from another commit. Publishing never deploys; roll out by changing the image reference (preferably the digest from the release notes) where the service runs.
+1. Merge the intended changes to `main` through a PR with green `Checks`.
+2. Start the release from the Releases page (`/releases`), the `cut_release` tool, or `gh workflow run release.yml --ref main -f tag=vX.Y.Z -f sha=<main head>`. The run is titled `Release vX.Y.Z`.
+3. `Check the release` (the shared `release-preflight` action) refuses a run that is not a dispatch on `main`, a `sha` that is not the run's commit, a malformed or existing tag, and a version that does not come after every `vX.Y.Z` tag. Every other job reads the version and commit from it.
+4. CI runs again on that commit and smoke-tests amd64 and arm64 images built with that version. Those exact images are pushed as `X.Y.Z-amd64` and `X.Y.Z-arm64`, then joined under `X.Y.Z`; `latest` moves to them unless the version is a prerelease such as `v1.2.0-rc.1`.
+5. Last, `release-tag` creates the annotated tag at the commit, and the GitHub release is created with generated notes and the image digest.
+6. Verify with `docker buildx imagetools inspect ghcr.io/maudecode/github-scheduler:X.Y.Z`, and confirm an anonymous `docker pull` works.
+
+Publishing runs again safely: a publisher keeps an image already pushed from the same commit and fails rather than replace one built from another commit; tagging the same commit again succeeds; an existing GitHub release is left alone. After a failure:
+
+- **Nothing published yet** (a failing test or build): fix it on `main`, then release the same version from the new commit.
+- **A flaky step:** re-run the failed jobs of the same run. This is also the way through when the tag exists but the GitHub release does not, since a new dispatch refuses an existing tag.
+- **Images published, and the fix needs a new commit:** `X.Y.Z` is taken by the old commit's images, so release the next version.
+
+Publishing never deploys; roll out by changing the image reference (preferably the digest from the release notes) where the service runs.
 
 Dependabot proposes weekly updates for Bun packages, the base image (pinned by digest in the `Dockerfile`), and the SHA-pinned GitHub Actions.
 

@@ -2,6 +2,14 @@ name: CI
 
 on:
   workflow_call:
+    # Given by the Release workflow: the commit to test and the version its images carry and are saved for.
+    inputs:
+      version:
+        type: string
+        default: ""
+      sha:
+        type: string
+        default: ""
   pull_request:
   push:
     branches: [main]
@@ -10,7 +18,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  # A called workflow sees its caller's context: a release on main must not cancel, or be cancelled by, main's CI.
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -22,6 +31,7 @@ jobs:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.sha }}
           persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -69,17 +79,18 @@ jobs:
         id: build
         env:
           ARCH: ${{ matrix.arch }}
+          VERSION: ${{ inputs.version || '0.0.0-dev' }}
+          REVISION: ${{ inputs.sha || github.sha }}
         run: |
-          version="$(scripts/release-version.sh)"
           docker build --platform "linux/$ARCH" --tag github-scheduler:local \
-            --build-arg "VERSION=$version" --build-arg "REVISION=$GITHUB_SHA" .
-          echo "version=$version" >> "$GITHUB_OUTPUT"
+            --build-arg "VERSION=$VERSION" --build-arg "REVISION=$REVISION" .
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       - name: Smoke-test the image with a mounted data directory
         run: scripts/container-smoke.sh github-scheduler:local "${{ steps.build.outputs.version }}"
       - name: Save the tested release image
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: inputs.version
         run: docker save github-scheduler:local | gzip -1 > "$RUNNER_TEMP/image.tar.gz"
-      - if: startsWith(github.ref, 'refs/tags/v')
+      - if: inputs.version
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: docker-release-${{ matrix.arch }}
