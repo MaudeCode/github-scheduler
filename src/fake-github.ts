@@ -83,6 +83,9 @@ export class FakeGitHub {
   refuseRefs: string | null = null;
   /** How long a tag just created stays out of the tag list, as GitHub's list can trail a new ref. */
   tagListLagMs = 0;
+  /** How long a run just dispatched stays out of the run lists, as GitHub's lists can trail a dispatch it accepted. */
+  runListLagMs = 0;
+  private runListedAt = new Map<number, number>();
   private tagListedAt = new Map<string, number>();
   /** Default-branch commits per repository, oldest first. */
   private history = new Map<string, { sha: string; message: string; date: number }[]>();
@@ -125,6 +128,8 @@ export class FakeGitHub {
     // A tag just cut is missing from the tag list for a moment, as it can be on GitHub, so every page that follows
     // a cut is seen waiting through it.
     fake.tagListLagMs = 3000;
+    // The same for a run just dispatched: the run lists catch up a moment after GitHub accepts the dispatch.
+    fake.runListLagMs = 3000;
     return fake;
   }
 
@@ -577,6 +582,7 @@ export class FakeGitHub {
       if (fault?.kind === "hang") return this.hang();
       const run: FakeRun = { id: this.nextRunId++, repository, workflow, ref: body.ref, inputs: body.inputs ?? {}, status: "queued", conclusion: null, createdAt: this.now() };
       this.runs.push(run);
+      if (this.runListLagMs) this.runListedAt.set(run.id, this.now() + this.runListLagMs);
       if (fault?.kind === "create-then-hang") return this.hang();
       if (fault?.kind === "create-then-status") return Response.json({ message: "Server Error" }, { status: fault.status });
       const view = this.view(run);
@@ -589,7 +595,7 @@ export class FakeGitHub {
       const branch = url.searchParams.get("branch");
       const event = url.searchParams.get("event");
       const runs = this.runs
-        .filter((r) => r.repository === repository && (!workflow || r.workflow === workflow) && r.createdAt >= since)
+        .filter((r) => r.repository === repository && (!workflow || r.workflow === workflow) && r.createdAt >= since && this.now() >= (this.runListedAt.get(r.id) ?? 0))
         .filter((r) => (!branch || r.ref === branch) && (!event || (r.event ?? "workflow_dispatch") === event))
         .sort((a, b) => b.createdAt - a.createdAt || b.id - a.id)
         .slice(0, Number(url.searchParams.get("per_page") ?? 30));

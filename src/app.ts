@@ -221,6 +221,14 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   }
 
   const recent = new Map<string, { at: number; runs: WorkflowRun[] }>();
+  /** The run a release start named, as the cut's answer carries it. */
+  type ReleaseRun = { id: number; htmlUrl: string | null };
+  /** The release start in progress per repository, so starts queue behind one another. */
+  const releaseStarts = new Map<string, Promise<unknown>>();
+  /** A release started moments ago, by repository and tag: when, the runs for that tag listed before it, and its run if GitHub named one. */
+  const startedReleases = new Map<string, { at: number; known: Set<number>; run: ReleaseRun | null }>();
+  /** How long a start stands for a run GitHub has not listed yet. */
+  const RELEASE_START_MS = 30_000;
   /** A repository's newest runs for the all-repositories list, reused briefly so that list costs GitHub about one call per repository a minute. */
   // ponytail: a fixed TTL per repository; conditional requests (a 304 costs no rate limit) if the App covers many more repositories.
   async function recentRuns(repository: string): Promise<WorkflowRun[]> {
@@ -332,17 +340,34 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
    */
   async function dispatchRelease(principal: Principal, release: ReleaseFields & { tagUrl: string }, workflow: string, branch: string): Promise<Response> {
     const { repository, tag, sha } = release;
-    const active = (await releaseRuns(repository, workflow)).find((r) => releaseRunTag(r) === tag && r.status !== "completed");
-    if (active) return json({ release: { ...release, run: { id: active.id, htmlUrl: active.htmlUrl } } });
-    const outcome = await github.dispatch({ repository, workflow, ref: branch, inputs: { tag, sha } });
-    if (outcome.state !== "accepted") {
-      log.warn("Starting a release workflow failed", { repository, tag, error: outcome.error });
-      if (outcome.state === "rejected") throw new HttpError(409, { error: `GitHub refused ${tag}: ${outcome.error}` });
-      throw new HttpError(502, { error: `Could not start ${tag}: ${outcome.error}. Retrying is safe.` });
+    // One start at a time per repository: a dispatch has no uniqueness of its own, so two cuts of a version that both
+    // looked before either dispatched would each start a run and publish twice.
+    const turn = (releaseStarts.get(repository) ?? Promise.resolve()).then(start, start);
+    releaseStarts.set(repository, turn.catch(() => undefined));
+    return turn;
+
+    async function start(): Promise<Response> {
+      const runs = (await releaseRuns(repository, workflow)).filter((r) => releaseRunTag(r) === tag);
+      const same = (run: ReleaseRun | null) => json({ release: { ...release, run } });
+      const active = runs.find((r) => r.status !== "completed");
+      if (active) return same({ id: active.id, htmlUrl: active.htmlUrl });
+      // GitHub's run list can trail a dispatch it accepted. Until a run it did not list before shows up, the start
+      // made moments ago stands; once one has, and finished, cutting again is a retry.
+      const key = `${repository} ${tag}`;
+      const started = startedReleases.get(key);
+      if (started && now() - started.at < RELEASE_START_MS && runs.every((r) => started.known.has(r.id))) return same(started.run);
+      const outcome = await github.dispatch({ repository, workflow, ref: branch, inputs: { tag, sha } });
+      if (outcome.state !== "accepted") {
+        log.warn("Starting a release workflow failed", { repository, tag, error: outcome.error });
+        if (outcome.state === "rejected") throw new HttpError(409, { error: `GitHub refused ${tag}: ${outcome.error}` });
+        throw new HttpError(502, { error: `Could not start ${tag}: ${outcome.error}. Retrying is safe.` });
+      }
+      const run: ReleaseRun | null = outcome.runId ? { id: outcome.runId, htmlUrl: outcome.htmlUrl ?? null } : null;
+      startedReleases.set(key, { at: now(), known: new Set(runs.map((r) => r.id)), run });
+      recent.delete(repository); // Its release run should show in the all-repositories list at once.
+      log.info("Release workflow started", { repository, tag, sha, workflow, by: who(principal) });
+      return json({ release: { ...release, run } }, 202);
     }
-    recent.delete(repository); // Its release run should show in the all-repositories list at once.
-    log.info("Release workflow started", { repository, tag, sha, workflow, by: who(principal) });
-    return json({ release: { ...release, run: outcome.runId ? { id: outcome.runId, htmlUrl: outcome.htmlUrl } : null } }, 202);
   }
 
   /** Validate a schedule body against the repositories and shortest run interval this caller can use. */

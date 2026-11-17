@@ -33,14 +33,15 @@ let views = recallAnswer(KEPT) ?? {};
 /** When this visit read each repository, or why it couldn't. @type {Map<string, { at: number, error?: string }>} */
 const read = new Map();
 /** The tag just cut, whose runs are awaited until `until`, and the tag being cut right now. */
-let awaited = { tag: "", until: 0 };
+/** `after` is the failed attempt a retry replaces: still seeing that run is not the new one arriving. */
+let awaited = { tag: "", until: 0, after: /** @type {number | null} */ (null) };
 let cutting = "";
 /**
  * Whether the page is still waiting on the tag it cut: GitHub can take a moment to list a new tag and to start its
  * runs, and until both show, the view is still the release before it, whose finished runs must not end the wait.
  * @param {any} v
  */
-const awaiting = (v) => Date.now() < awaited.until && v?.attempt?.tag !== awaited.tag && (v?.latest?.tag !== awaited.tag || !v.runs.length);
+const awaiting = (v) => Date.now() < awaited.until && (v?.attempt?.tag !== awaited.tag || v.attempt.run.id === awaited.after) && (v?.latest?.tag !== awaited.tag || !v.runs.length);
 
 /** How a repository's release stands: a tag-last attempt running or failed, else its latest release run. @param {any} v */
 const releaseStatus = (v) => v?.attempt?.badge ?? v?.runs[0]?.badge;
@@ -91,7 +92,7 @@ const split = splitPage({
   back: "Back to releases",
   render,
   changed() {
-    awaited = { tag: "", until: 0 };
+    awaited = { tag: "", until: 0, after: null };
     form.reset();
     $("e-tag").textContent = "";
     void refresh();
@@ -115,6 +116,11 @@ function syncForm() {
   const v = view();
   // Retry comes first and is the default while there is a failed version; otherwise Patch is.
   /** @type {HTMLElement} */ (retry.parentElement).hidden = !failedTag(v);
+  // The failed version is offered once, as Retry, not again as the bump that happens to equal it.
+  for (const bump of ["patch", "minor", "major"]) {
+    const choice = /** @type {HTMLElement} */ (form.querySelector(`input[value="${bump}"]`)?.parentElement);
+    choice.hidden = Boolean(failedTag(v)) && v.next[bump] === failedTag(v);
+  }
   if (v && !failedTag(v) && retry.checked) /** @type {HTMLInputElement} */ (form.querySelector('input[value="patch"]')).checked = true;
   for (const code of form.querySelectorAll("code[data-tag]")) code.textContent = choices(v)[/** @type {HTMLElement} */ (code).dataset.tag ?? ""] ?? "";
   const tag = chosenTag();
@@ -270,7 +276,7 @@ async function cut() {
   try {
     const { release } = await api("POST", "/api/releases", { repository, tag, sha: v.head.sha });
     notify(dispatch ? `Started the release of ${release.tag} in ${repository}` : `Tagged ${release.tag} in ${repository}`);
-    awaited = { tag: release.tag, until: Date.now() + AWAIT_RUNS_MS };
+    awaited = { tag: release.tag, until: Date.now() + AWAIT_RUNS_MS, after: v.attempt?.tag === release.tag ? v.attempt.run.id : null };
     form.reset();
   } catch (err) {
     const fields = /** @type {any} */ (err).data?.fields;

@@ -160,6 +160,7 @@ try {
             await page.locator("#d-runs a", { hasText: "Release v0.5.0" }).waitFor();
             await page.locator("#cut-button:not([disabled])").waitFor();
             assert.equal(await page.locator("#cut-button").textContent(), "Cut v0.5.0", `${engine} ${width}: a failed version is offered again first`);
+            assert.equal(await page.locator("#cut-form code[data-tag]:visible, form code[data-tag]:visible").filter({ hasText: /^v0\.5\.0$/ }).count(), 1, `${engine} ${width}: the failed version is offered once`);
             assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${engine} ${width} /releases: retry overflows`);
             await page.screenshot({ path: `${out}/${engine}-${width}-release-retry.png`, fullPage: true });
             continue;

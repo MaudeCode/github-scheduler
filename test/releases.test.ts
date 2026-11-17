@@ -137,6 +137,27 @@ test("a tag-last repository releases by dispatching its release workflow, which 
   expect([(await cut("v1.1.0", head)).status, dispatches()]).toEqual([200, 2]);
 });
 
+test("one version starts one release: cuts at the same moment, and a cut before GitHub lists the run, start nothing more", async () => {
+  const head = released();
+  h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
+  const dispatches = () => h.fake.dispatchRequests.length;
+  // Both look for a run before either has dispatched; a dispatch has no uniqueness of its own.
+  const both = await Promise.all([cut("v1.1.0", head), cut("v1.1.0", head)]);
+  expect([both.map((r) => r.status).sort(), dispatches()]).toEqual([[200, 202], 1]);
+  expect(both[0]!.body.release.run.id).toBe(both[1]!.body.release.run.id);
+
+  // GitHub accepted the dispatch but its run list has not caught up: the start still stands.
+  h.fake.completeRun(both[0]!.body.release.run.id, "failure");
+  h.fake.runListLagMs = 10_000;
+  const retried = await cut("v1.1.0", head);
+  const again = await cut("v1.1.0", head);
+  expect([retried.status, again.status, again.body.release.run.id, dispatches()]).toEqual([202, 200, retried.body.release.run.id, 2]);
+  // Listed and failed, it is a retry again.
+  h.clock.advance(11_000);
+  h.fake.completeRun(retried.body.release.run.id, "failure");
+  expect([(await cut("v1.1.0", head)).status, dispatches()]).toEqual([202, 3]);
+});
+
 test("a repository releases by dispatch when release.yml, or else a workflow named Release, takes tag and sha", async () => {
   h = harness();
   const mode = async () => (await state()).body.mode;
