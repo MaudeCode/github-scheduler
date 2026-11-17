@@ -282,7 +282,8 @@ button.icon.active { color: var(--accent); background: var(--accent-soft); }
 .versions input.mono { min-width: 0; flex: 1; min-height: 28px; padding: 0 var(--space-2); font-size: var(--text-sm); }
 .cut-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) var(--space-3); margin-top: var(--space-3); }
 .pick-list.flush { padding: 0; }
-.pick-list.flush a, .pick-list.flush .skeleton { padding-left: 0; padding-right: 0; }
+/* The text lines up with the pane's edge; the row's highlight still reaches past it on both sides. */
+.pick-list.flush a, .pick-list.flush .skeleton { margin: 0 calc(-1 * var(--space-2)); }
 dialog .repository-list { max-height: none; border: 0; padding: 0; }
 
 /* Skeletons: bars where content is still loading, in the shape of what will arrive, so nothing moves when it does. */
@@ -429,6 +430,8 @@ dialog { padding: 0; border: 1px solid var(--line); border-radius: var(--radius-
 dialog.confirm { width: min(440px, calc(100% - 32px)); }
 dialog.confirm .dialog-body { padding-top: var(--space-4); }
 dialog.confirm .dialog-body p { color: var(--fg-muted); }
+/* What the action acts on, one fact to a line, above what follows from it. */
+dialog.confirm .facts { grid-template-columns: 1fr; gap: var(--space-3); padding: 0 0 var(--space-4); margin-bottom: var(--space-4); border-top: 0; }
 button.primary.danger-fill { background: var(--error); border-color: var(--error); color: var(--bg); }
 button.primary.danger-fill:hover { background: color-mix(in srgb, var(--error) 85%, var(--fg)); border-color: transparent; }
 dialog::backdrop { background: rgb(10 12 14 / 0.45); }

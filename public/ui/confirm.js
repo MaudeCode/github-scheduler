@@ -1,6 +1,7 @@
 // @ts-check
 // Asking before doing: the site's own dialog in place of the browser's confirm() and prompt().
 import { dialogChrome } from "./dialog.js";
+import { factList } from "./detail.js";
 import { el } from "./elements.js";
 
 /**
@@ -41,11 +42,14 @@ function ask({ title, action, danger = false }, content, result) {
 
 /**
  * Ask before an action that can't be taken back or that reaches outside the site. Resolves true when confirmed.
- * @param {{ title: string, body: string, action: string, danger?: boolean }} options title: the action as a question
- * ("Delete Nightly?"); body: what follows from it; action: the confirm button's words; danger: it destroys something
+ * @param {{ title: string, body: string, action: string, danger?: boolean, facts?: [string, (Node | string)[]][] }} options
+ * title: the action as a question ("Delete Nightly?"); facts: what exactly it acts on, as labelled values to check,
+ * above the body; body: what follows from it, in a sentence; action: the confirm button's words; danger: it destroys something
  */
-export async function confirmAction({ body, ...options }) {
-  return (await ask(options, [el("p", body)], () => true)) === true;
+export async function confirmAction({ body, facts = [], ...options }) {
+  const list = factList();
+  for (const [term, value] of facts) list.fact(term, value);
+  return (await ask(options, [...(facts.length ? [list.facts] : []), el("p", body)], () => true)) === true;
 }
 
 /**

@@ -75,6 +75,9 @@ export class FakeGitHub {
   contentsWriteGranted = true;
   /** When set, creating a tag ref is refused with this message, as a tag ruleset would. */
   refuseRefs: string | null = null;
+  /** How long a tag just created stays out of the tag list, as GitHub's list can trail a new ref. */
+  tagListLagMs = 0;
+  private tagListedAt = new Map<string, number>();
   /** Default-branch commits per repository, oldest first. */
   private history = new Map<string, { sha: string; message: string; date: number }[]>();
   /** Tag refs per repository: tag name to the object it points at, a commit or an annotated tag. */
@@ -113,6 +116,9 @@ export class FakeGitHub {
     const fake = FakeGitHub.start(DEMO_REPOSITORIES, now, 60_000);
     // Reachable from any machine looking at the demo, unlike this process's own port. The pages there do not exist.
     fake.htmlBase = "https://github.com";
+    // A tag just cut is missing from the tag list for a moment, as it can be on GitHub, so every page that follows
+    // a cut is seen waiting through it.
+    fake.tagListLagMs = 3000;
     return fake;
   }
 
@@ -475,7 +481,8 @@ export class FakeGitHub {
         return Response.json({ ahead_by: Math.max(tip - base, 0), behind_by: Math.max(base - tip, 0), commits: ahead });
       }
       if ((m = rest.match(/^git\/matching-refs\/tags\/(.*)$/)) && req.method === "GET") {
-        return Response.json([...tags.keys()].filter((t) => t.startsWith(decodeURIComponent(m![1]!))).map(tagRef));
+        const listed = (t: string) => this.now() >= (this.tagListedAt.get(`${repository}/${t}`) ?? 0);
+        return Response.json([...tags.keys()].filter((t) => t.startsWith(decodeURIComponent(m![1]!)) && listed(t)).map(tagRef));
       }
       if ((m = rest.match(/^git\/ref\/tags\/(.+)$/)) && req.method === "GET") {
         const name = decodeURIComponent(m[1]!);
@@ -499,6 +506,7 @@ export class FakeGitHub {
         if (tags.has(name)) return Response.json({ message: "Reference already exists" }, { status: 422 });
         if (!this.tagObjects.has(body.sha)) return Response.json({ message: "Object does not exist" }, { status: 422 });
         tags.set(name, { sha: body.sha, type: "tag" });
+        if (this.tagListLagMs) this.tagListedAt.set(`${repository}/${name}`, this.now() + this.tagListLagMs);
         // Like a pushed tag, a v* tag starts the repository's tag-triggered release workflow.
         if (name.startsWith("v")) this.addRun({ repository, workflow: "release.yml", event: "push", ref: name, status: "queued", conclusion: null, createdAt: this.now() });
         return Response.json({ ref: body.ref, object: { sha: body.sha, type: "tag" } }, { status: 201 });
