@@ -54,6 +54,23 @@ jobs:
             ci.yml: Typecheck and tests
             ci.yml: Browser checks
 
+  # A workflow change that merged now would leave this release published and untagged: GitHub refuses the workflow's
+  # token when it tags a commit whose workflow files differ from main's. So open pull requests that change one are
+  # held, by the release-freeze status, until `thaw` below.
+  freeze:
+    name: Hold workflow changes
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+      pull-requests: read
+      actions: read
+    steps:
+      - uses: MaudeCode/.github/actions/release-freeze@e3a3f4a5a3ee052259af8b7260234b7af12167ed # main
+        with:
+          mode: start
+
   # Tests that already passed on this commit in main's CI are not run again. The images always are: they carry the
   # version and are what this release publishes.
   validate:
@@ -188,3 +205,19 @@ jobs:
             gh release create "$RELEASE_TAG" "${flags[@]}" \
               --notes "Image: \`$IMAGE:$VERSION\` (\`$IMAGE@$DIGEST\`), linux/amd64 and linux/arm64."
           fi
+
+  thaw:
+    name: Let workflow changes merge again
+    needs: [freeze, release]
+    # However the release ended, and a cancelled one too.
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      statuses: write
+      pull-requests: read
+      actions: read
+    steps:
+      - uses: MaudeCode/.github/actions/release-freeze@e3a3f4a5a3ee052259af8b7260234b7af12167ed # main
+        with:
+          mode: end
