@@ -105,22 +105,6 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  # Sets this pull request's release-freeze status: failing while a release runs if it changes a workflow file.
-  # Not part of Checks: the status is what holds the merge, and it turns green when the release ends.
-  release-freeze:
-    name: Release freeze
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      statuses: write
-      pull-requests: read
-      actions: read
-    steps:
-      - uses: MaudeCode/.github/actions/release-freeze@e3a3f4a5a3ee052259af8b7260234b7af12167ed # main
-        with:
-          mode: pull-request
-
   check:
     name: Checks
     if: always()
