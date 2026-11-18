@@ -59,8 +59,9 @@ This repository releases [tag last](#tag-last-releases): the `Release` workflow 
 2. Start the release from the Releases page (`/releases`), the `cut_release` tool, or `gh workflow run release.yml --ref main -f tag=vX.Y.Z -f sha=<commit>`. The commit is the head of `main` or any commit on it since the last release, and the release stays on it whatever is merged afterwards. The run is titled `Release vX.Y.Z`.
 3. `Check the release` (the shared `release-preflight` action) refuses a run that is not a dispatch on `main`, a `sha` that is not on `main` after the last release or whose workflow files differ from `main`'s, a malformed or existing tag, and a version that does not come after every `vX.Y.Z` tag. Every other job reads the version and commit from it.
 4. The tests and browser checks run on that commit unless they already passed there in `main`'s CI, in which case they are not run again; the release waits on no other run. amd64 and arm64 images are always built with that version and smoke-tested. Those exact images are pushed as `X.Y.Z-amd64` and `X.Y.Z-arm64`, then joined under `X.Y.Z`; `latest` moves to them unless the version is a prerelease such as `v1.2.0-rc.1`.
-5. Last, `release-tag` creates the annotated tag at the commit, and the GitHub release is created with generated notes and the image digest.
-6. Verify with `docker buildx imagetools inspect ghcr.io/maudecode/github-scheduler:X.Y.Z`, and confirm an anonymous `docker pull` works.
+5. While the release runs, open pull requests that change a workflow file carry a failing `release-freeze` status, which turns green when the release ends. GitHub refuses a workflow's own token when it tags a commit whose workflow files differ from `main`'s, so such a change must not merge mid-release. `release-freeze` is a required status check on `main`.
+6. Last, `release-tag` creates the annotated tag at the commit, and the GitHub release is created with generated notes and the image digest.
+7. Verify with `docker buildx imagetools inspect ghcr.io/maudecode/github-scheduler:X.Y.Z`, and confirm an anonymous `docker pull` works.
 
 Publishing runs again safely: a publisher keeps an image already pushed from the same commit and fails rather than replace one built from another commit; tagging the same commit again succeeds; an existing GitHub release is left alone. After a failure:
 
