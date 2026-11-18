@@ -24,9 +24,15 @@ const sizes = [[382, 580], [594, 368], [385, 571], [669, 867], [951, 585], [1440
 try {
   for (const [engine, type] of Object.entries({ chromium, webkit })) {
     const browser = await type.launch(engine === "chromium" && process.env.CHROME ? { executablePath: process.env.CHROME } : {});
+    // The page's last navigations, so a step that gives up says where the page was and how it got there.
+    const trail = [];
+    const went = line => void (trail.push(line) > 12 && trail.shift());
+    let page;
     try {
       const context = await browser.newContext({ isMobile: true, hasTouch: true, colorScheme: "dark" });
-      const page = await context.newPage();
+      page = await context.newPage();
+      page.on("response", response => response.request().isNavigationRequest() && went(`${response.status()} ${response.url()}`));
+      page.on("requestfailed", request => request.isNavigationRequest() && went(`failed ${request.url()}: ${request.failure()?.errorText}`));
       const cdp = engine === "chromium" ? await context.newCDPSession(page) : null;
       const errors = [];
       // WebKit reports a request that navigation cut off as a page error ("… due to access control checks"). The
@@ -410,6 +416,13 @@ try {
       await page.locator('form[action="/login"]').waitFor();
       assert.deepEqual(errors, [], "No browser errors during SSO recovery");
       console.log(`${engine}: active provider restores the page; expired provider and explicit logout stay signed out`);
+    } catch (error) {
+      if (page) {
+        await page.screenshot({ path: `${out}/${engine}-failed.png` }).catch(() => {});
+        const shows = await page.locator("body").innerText({ timeout: 2_000 }).catch(() => "");
+        error.message += `\n${engine} stopped at ${page.url()}\nshowing: ${shows.replace(/\s+/g, " ").slice(0, 200)}\nlast navigations:\n  ${trail.join("\n  ")}`;
+      }
+      throw error;
     } finally {
       await browser.close();
     }

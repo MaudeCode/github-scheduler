@@ -56,7 +56,10 @@ jobs:
         with:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
+      # Under a minute as a rule. --with-deps downloads some 140 system packages for WebKit from the runner's Ubuntu
+      # mirror, and a slow mirror once kept this going until the job's limit cancelled it, so it fails here instead.
       - name: Install the browsers the pinned Playwright drives
+        timeout-minutes: 5
         run: bunx playwright-core install --with-deps chromium webkit
       - name: Every page, at every viewport, against a slow fake GitHub
         run: bun run check:web "$RUNNER_TEMP/web"
