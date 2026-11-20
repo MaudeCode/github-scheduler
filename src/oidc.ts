@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import * as client from "openid-client";
-import { cookieHeader, readCookie, type Identity } from "./auth";
+import { cookieHeader, readCookie, type Identity, type ProviderSession } from "./auth";
 import { isSecureOrLoopback, type OidcConfig } from "./config";
 import type { Logger } from "./log";
 
@@ -13,7 +13,7 @@ export const CALLBACK_PATH = "/auth/oidc/callback";
 type Pending = { state: string; nonce: string; verifier: string; createdAt: number; returnTo: string; silent: boolean };
 
 export type OidcResult =
-  | { ok: true; identity: Extract<Identity, { method: "oidc" }>; returnTo: string }
+  | { ok: true; identity: Extract<Identity, { method: "oidc" }>; returnTo: string; provider?: ProviderSession }
   | { ok: false; status: 401 | 403; message: string; silent: boolean };
 
 /**
@@ -87,7 +87,7 @@ export class Oidc {
     this.pending.set(id, pending);
     const url = client.buildAuthorizationUrl(config, {
       redirect_uri: this.redirectUri,
-      scope: "openid profile email groups",
+      scope: "openid profile email groups offline_access",
       state: pending.state,
       nonce: pending.nonce,
       code_challenge: await client.calculatePKCECodeChallenge(pending.verifier),
@@ -110,6 +110,7 @@ export class Oidc {
     if (this.now() - pending.createdAt > LOGIN_TTL_MS) return fail("login state expired", 401, "Sign-in expired. Start again.");
 
     let claims: client.IDToken | undefined;
+    let provider: ProviderSession | undefined;
     try {
       const config = await this.config();
       // The callback reaches us through the proxy; validate it against the registered redirect URI.
@@ -122,6 +123,16 @@ export class Oidc {
         idTokenExpected: true,
       });
       claims = tokens.claims();
+      if (tokens.refresh_token && config.serverMetadata().userinfo_endpoint) {
+        provider = {
+          issuer: this.settings.issuer.href,
+          clientId: this.settings.clientId,
+          accessToken: tokens.access_token,
+          refreshToken: tokens.refresh_token,
+          tokenExpires: this.now() + (tokens.expires_in ?? 300) * 1000,
+          checked: this.now(),
+        };
+      }
     } catch (err) {
       // Error codes only: messages and causes can echo provider responses.
       const code = (err as { code?: unknown }).code;
@@ -137,7 +148,34 @@ export class Oidc {
     const label = [claims.name, claims.preferred_username, claims.email].find((v): v is string => typeof v === "string" && v.length > 0);
     this.log.info("Sign-in", { method: "oidc", outcome: "accepted", subject: claims.sub });
     const email = typeof claims.email === "string" && claims.email ? claims.email : undefined;
-    return { ok: true, identity: { method: "oidc", subject: claims.sub, name: label ?? claims.sub, email, picture: this.picture(claims.picture) }, returnTo: pending.returnTo };
+    return { ok: true, identity: { method: "oidc", subject: claims.sub, name: label ?? claims.sub, email, picture: this.picture(claims.picture) }, returnTo: pending.returnTo, provider };
+  }
+
+  async recheck(provider: ProviderSession, subject: string, save: (session: ProviderSession) => boolean): Promise<boolean> {
+    if (provider.issuer !== this.settings.issuer.href || provider.clientId !== this.settings.clientId) return false;
+    try {
+      const config = await this.config();
+      if (provider.tokenExpires <= this.now() + 30_000) {
+        const tokens = await client.refreshTokenGrant(config, provider.refreshToken);
+        provider = {
+          ...provider,
+          accessToken: tokens.access_token,
+          refreshToken: tokens.refresh_token ?? provider.refreshToken,
+          checked: this.now() - 60_000,
+          tokenExpires: this.now() + (tokens.expires_in ?? 300) * 1000,
+        };
+        // Record rotation before UserInfo, which can fail independently.
+        if (!save(provider)) return false;
+      }
+      const info = await client.fetchUserInfo(config, provider.accessToken, subject);
+      return Array.isArray(info.groups) && info.groups.some((group) =>
+        typeof group === "string" && this.settings.allowedGroups.includes(group),
+      ) && save({ ...provider, checked: this.now() });
+    } catch (err) {
+      if (err instanceof client.WWWAuthenticateChallengeError && err.status === 401) return false;
+      if (err instanceof client.ResponseBodyError && ["invalid_grant", "invalid_token", "access_denied"].includes(err.error)) return false;
+      throw err;
+    }
   }
 
   /** The profile picture the provider names, when the provider itself serves it: pages may load images from there and nowhere else. */

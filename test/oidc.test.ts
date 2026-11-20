@@ -87,7 +87,7 @@ describe("OIDC sign-in", () => {
     const authorize = new URL(start.headers.get("location")!);
     expect(authorize.searchParams.get("code_challenge_method")).toBe("S256");
     expect(authorize.searchParams.get("redirect_uri")).toBe("http://localhost:8080/auth/oidc/callback");
-    expect(authorize.searchParams.get("scope")).toBe("openid profile email groups");
+    expect(authorize.searchParams.get("scope")).toBe("openid profile email groups offline_access");
     expect(loginCookie).toContain("HttpOnly; SameSite=Lax");
 
     expect(callback.status).toBe(200);
@@ -118,6 +118,31 @@ describe("OIDC sign-in", () => {
     const lapsed = await browser("/", { cookie });
     expect(lapsed.status).toBe(302);
     expect(new URL(lapsed.headers.get("location")!).searchParams.get("prompt")).toBe("none");
+  });
+
+  test("returning after the old SSO cutoff refreshes server-side across restarts", async () => {
+    await setup();
+    idp.refreshable = true;
+    const { callback } = await signIn(ADA);
+    const cookie = `gs_session=${cookieValue(setCookie(callback, "gs_session"))}; gs_sso=1`;
+    for (let visit = 0; visit < 2; visit++) {
+      h.clock.advance(13 * 60 * MINUTE);
+      h.restart();
+      const page = await browser("/", { cookie });
+      expect(page.status).toBe(200);
+      expect(await page.text()).toContain("/schedules.js");
+    }
+    expect(setCookie(callback, "gs_session")).toContain("Max-Age=2592000");
+  });
+
+  test("an existing session loses API access when the provider removes its allowed groups", async () => {
+    await setup();
+    idp.refreshable = true;
+    const { callback } = await signIn(ADA);
+    const cookie = `gs_session=${cookieValue(setCookie(callback, "gs_session"))}`;
+    idp.groupsOverride = [];
+    h.clock.advance(2 * MINUTE);
+    expect((await browser("/api/meta", { cookie })).status).toBe(401);
   });
 
   test.each(["expired", "missing", "legacy"])("an %s local session is restored through the still-valid provider session", async (local) => {

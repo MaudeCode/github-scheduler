@@ -3,12 +3,7 @@ import type { Store, TokenRow } from "./store";
 
 export const SESSION_COOKIE = "gs_session";
 const COOKIE = SESSION_COOKIE;
-/**
- * How long a single sign-on session stands before the provider is asked again. It is not renewed by use: a local
- * session is never checked against the provider, so one that slid forever would outlive the person's removal from
- * the allowed groups. When it ends, the next page load asks the provider silently and, if it still vouches for
- * them, starts a new one.
- */
+// Legacy sessions without a provider refresh token retain their original expiry.
 const SSO_SESSION_MS = 12 * 60 * 60_000;
 /** A session is renewed at most this often, so a request is rarely a database write; a short session renews by its half-life. */
 const RENEW_EVERY_MS = 24 * 60 * 60_000;
@@ -47,16 +42,13 @@ export function cookieHeader(
   return `${name}=${value}; Path=${opts.path ?? "/"}; HttpOnly; SameSite=${opts.sameSite}; Max-Age=${opts.maxAgeSeconds}${opts.secure ? "; Secure" : ""}`;
 }
 
-/**
- * Authentication for both UI and API. The operator uses a bearer token, or a session cookie
- * issued after signing in with the token or through OIDC. Sessions are stored in the database
- * by the hash of their cookie value, so they survive restarts. An operator-token session lasts
- * `sessionMs` from the last request it made, so it ends after that long unused. A single sign-on
- * session lasts twelve hours and is then re-verified with the provider. API tokens are bearer-only, so
- * they can't open a session.
- */
+export type ProviderSession = { issuer: string; clientId: string; accessToken: string; refreshToken: string; tokenExpires: number; checked: number };
+type Session = Identity & { provider?: ProviderSession };
+type Recheck = (session: ProviderSession, subject: string, save: (updated: ProviderSession) => boolean) => Promise<boolean>;
+
 export class Auth {
   private expected: Buffer;
+  private checking = new Map<string, Promise<boolean>>();
 
   constructor(
     operatorToken: string,
@@ -64,6 +56,7 @@ export class Auth {
     private now: () => number,
     private store: Store,
     private sessionMs: number,
+    private recheck?: Recheck,
   ) {
     this.expected = digest(operatorToken);
   }
@@ -72,14 +65,44 @@ export class Auth {
     return timingSafeEqual(digest(candidate), this.expected);
   }
 
+  private session(idHash: string): Session | null {
+    const stored = this.store.getSession(idHash, this.now());
+    return stored ? JSON.parse(stored) as Session : null;
+  }
+
   identity(req: Request): Identity | null {
     const id = readCookie(req, COOKIE);
-    const identity = id && this.store.getSession(digestHex(id), this.now());
-    return identity ? (JSON.parse(identity) as Identity) : null;
+    const session = id && this.session(digestHex(id));
+    if (!session) return null;
+    const { provider: _provider, ...identity } = session;
+    return identity;
+  }
+
+  private async verifiedSession(req: Request): Promise<boolean> {
+    const id = readCookie(req, COOKIE);
+    if (!id) return false;
+    const hash = digestHex(id);
+    const session = this.session(hash);
+    if (!session) return false;
+    if (session.method !== "oidc" || !session.provider) return true;
+    const recheck = this.recheck;
+    if (!recheck) return false;
+    const existing = this.checking.get(hash);
+    if (existing) return existing;
+    const provider = session.provider;
+    if (provider.checked + 60_000 > this.now() && provider.tokenExpires > this.now() + 30_000) return true;
+    const check = recheck(provider, session.subject, (updated) =>
+      this.store.updateSessionIdentity(hash, JSON.stringify({ ...session, provider: updated }), this.now()),
+    ).then((allowed) => {
+      if (!allowed) this.store.deleteSession(hash);
+      return allowed;
+    }).finally(() => this.checking.delete(hash));
+    this.checking.set(hash, check);
+    return check;
   }
 
   /** Who the request authenticated as, or null. A bearer is the operator token first, then an unrevoked API token. */
-  authenticate(req: Request): Principal | null {
+  async authenticate(req: Request): Promise<Principal | null> {
     const header = req.headers.get("authorization");
     if (header?.startsWith("Bearer ")) {
       const bearer = header.slice(7);
@@ -89,7 +112,7 @@ export class Auth {
       this.store.touchToken(token.id, this.now(), TOKEN_TOUCH_MS);
       return { kind: "token", token };
     }
-    return this.identity(req) ? { kind: "operator", via: "session" } : null;
+    return await this.verifiedSession(req) ? { kind: "operator", via: "session" } : null;
   }
 
   private cookie(value: string, maxAgeSeconds: number): string {
@@ -111,17 +134,16 @@ export class Auth {
     return headers;
   }
 
-  startSession(identity: Identity): Headers {
+  startSession(identity: Identity, provider?: ProviderSession): Headers {
     const id = randomBytes(32).toString("base64url");
-    const lasts = identity.method === "oidc" ? SSO_SESSION_MS : this.sessionMs;
-    this.store.insertSession(digestHex(id), JSON.stringify(identity), this.now() + lasts, this.now());
+    const lasts = identity.method === "oidc" ? (provider ? 30 * RENEW_EVERY_MS : SSO_SESSION_MS) : this.sessionMs;
+    this.store.insertSession(digestHex(id), JSON.stringify({ ...identity, provider }), this.now() + lasts, this.now());
     return this.sessionHeaders(this.cookie(id, lasts / 1000), identity.method === "oidc");
   }
 
   /**
    * A request keeps an operator-token session going: its full length starts again from now. The cookie to send
-   * back, or null when there is no such live session or it was renewed lately. A single sign-on session is left
-   * to run out, so the provider is asked again (see SSO_SESSION_MS).
+   * back, or null when there is no such live session or it was renewed lately. Single sign-on sessions have a fixed expiry.
    */
   renewSession(req: Request): string | null {
     const id = readCookie(req, COOKIE);
