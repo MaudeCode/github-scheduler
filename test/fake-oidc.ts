@@ -29,6 +29,7 @@ export class FakeOidc {
   private accessTokens = new Map<string, FakeUser>();
   refreshable = false;
   groupsOverride?: string[];
+  userInfoUnavailable = false;
   private signing!: CryptoKey;
   private foreign!: CryptoKey;
   private jwk!: Record<string, unknown>;
@@ -100,6 +101,7 @@ export class FakeOidc {
       }
     }
     if (path === "/userinfo") {
+      if (this.userInfoUnavailable) return new Response(null, { status: 503 });
       const user = this.accessTokens.get(req.headers.get("authorization")?.slice(7) ?? "");
       if (!user) return new Response(null, { status: 401, headers: { "WWW-Authenticate": 'Bearer error="invalid_token"' } });
       return Response.json({ sub: user.sub, groups: this.groupsOverride ?? user.groups });

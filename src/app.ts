@@ -1046,7 +1046,10 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     try {
       res = await route(req);
     } catch (err) {
-      if (err instanceof HttpError) res = json(err.body, err.status);
+      const signedInPage = req.method === "GET" && PAGES[new URL(req.url).pathname];
+      if (err instanceof HttpError && err.status === 503 && signedInPage) {
+        res = await page("login", 503, "Pocket ID verification is temporarily unavailable. Try again or sign in with the operator token.");
+      } else if (err instanceof HttpError) res = json(err.body, err.status);
       else {
         log.error("Request failed", { method: req.method, path: new URL(req.url).pathname, error: err });
         res = json({ error: "Internal error" }, 500);

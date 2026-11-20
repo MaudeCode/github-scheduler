@@ -145,6 +145,22 @@ describe("OIDC sign-in", () => {
     expect((await browser("/api/meta", { cookie })).status).toBe(401);
   });
 
+  test("a provider outage leaves operator-token sign-in available without losing the SSO session", async () => {
+    await setup();
+    idp.refreshable = true;
+    const { callback } = await signIn(ADA);
+    const cookie = `gs_session=${cookieValue(setCookie(callback, "gs_session"))}`;
+    h.clock.advance(13 * 60 * MINUTE);
+    idp.userInfoUnavailable = true;
+    const outage = await browser("/", { cookie });
+    expect(outage.status).toBe(503);
+    expect(await outage.text()).toContain('action="/login"');
+    expect((await browser("/api/meta", { cookie })).status).toBe(503);
+    idp.userInfoUnavailable = false;
+    const recovered = await browser("/", { cookie });
+    expect(await recovered.text()).toContain("/schedules.js");
+  });
+
   test.each(["expired", "missing", "legacy"])("an %s local session is restored through the still-valid provider session", async (local) => {
     await setup();
     const { callback } = await signIn(ADA);
