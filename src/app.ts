@@ -173,8 +173,14 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   const store = new Store(config.dbPath);
   const github = new GitHubClient({ ...config.github, timeoutMs: config.dispatchTimeoutMs, now, log });
   const scheduler = new Scheduler(store, github, now, log);
-  const auth = new Auth(config.operatorToken, config.cookieSecure, now, store, config.sessionMs);
   const oidc = config.oidc && new Oidc(config.oidc, config.cookieSecure, now, log);
+  const auth = new Auth(config.operatorToken, config.cookieSecure, now, store, config.sessionMs, oidc ? async (...args) => {
+    try {
+      return await oidc.recheck(...args);
+    } catch {
+      throw new HttpError(503, { error: "Pocket ID verification is temporarily unavailable" });
+    }
+  } : undefined);
   if (config.oidc) log.addSecret(config.oidc.clientSecret);
   // Everything comes from this server, except profile pictures, which the identity provider serves.
   const CONTENT_SECURITY_POLICY = `default-src 'self'; img-src 'self'${oidc ? ` ${oidc.origin}` : ""}; frame-ancestors 'none'; form-action 'self'; base-uri 'none'`;
@@ -957,7 +963,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         return res;
       }
       // Finish on a same-site navigation after the provider's callback.
-      const headers = auth.startSession(result.identity);
+      const headers = auth.startSession(result.identity, result.provider);
       headers.set("Content-Type", "text/html; charset=utf-8");
       headers.set("Cache-Control", "no-store");
       headers.append("Set-Cookie", oidc.clearLoginCookie());
@@ -972,7 +978,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     const signedInPage = method === "GET" ? PAGES[path] : undefined;
     if (signedInPage) {
       // An API token can't load a page, only the operator can.
-      if (auth.authenticate(req)?.kind !== "operator") {
+      if ((await auth.authenticate(req))?.kind !== "operator") {
         if (oidc && auth.prefersSso(req)) return beginOidc({ silent: true, returnTo: url.pathname + url.search });
         return page("login");
       }
@@ -984,14 +990,14 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       return res;
     }
     if (path === "/mcp") {
-      const principal = auth.authenticate(req);
+      const principal = await auth.authenticate(req);
       if (!principal || (principal.kind === "operator" && principal.via === "session")) return json({ error: "Authentication required" }, 401, { "WWW-Authenticate": "Bearer" });
       // The only callers in scope are command-line agents, which send no Origin; browsers have no reason to reach this.
       if (req.headers.has("origin")) return json({ error: "Requests with an Origin header are not allowed" }, 403);
       return mcp(req);
     }
     if (path.startsWith("/api/")) {
-      const principal = auth.authenticate(req);
+      const principal = await auth.authenticate(req);
       if (!principal) return json({ error: "Authentication required" }, 401, { "WWW-Authenticate": "Bearer" });
       // Browsers cannot send a cross-site JSON request without a CORS preflight, which this server never grants.
       if (principal.kind === "operator" && principal.via === "session" && method !== "GET" && !req.headers.get("content-type")?.startsWith("application/json")) {
@@ -1040,7 +1046,10 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     try {
       res = await route(req);
     } catch (err) {
-      if (err instanceof HttpError) res = json(err.body, err.status);
+      const signedInPage = req.method === "GET" && PAGES[new URL(req.url).pathname];
+      if (err instanceof HttpError && err.status === 503 && signedInPage) {
+        res = await page("login", 503, "Pocket ID verification is temporarily unavailable. Try again or sign in with the operator token.");
+      } else if (err instanceof HttpError) res = json(err.body, err.status);
       else {
         log.error("Request failed", { method: req.method, path: new URL(req.url).pathname, error: err });
         res = json({ error: "Internal error" }, 500);

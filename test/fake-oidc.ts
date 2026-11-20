@@ -25,6 +25,11 @@ export class FakeOidc {
   readonly clientSecret = `fake-oidc-client-secret-${randomBytes(12).toString("hex")}`;
   private server!: ReturnType<typeof Bun.serve>;
   private grants = new Map<string, Grant>();
+  private refreshTokens = new Map<string, FakeUser>();
+  private accessTokens = new Map<string, FakeUser>();
+  refreshable = false;
+  groupsOverride?: string[];
+  userInfoUnavailable = false;
   private signing!: CryptoKey;
   private foreign!: CryptoKey;
   private jwk!: Record<string, unknown>;
@@ -75,6 +80,7 @@ export class FakeOidc {
         issuer: this.issuer,
         authorization_endpoint: `${this.issuer}/authorize`,
         token_endpoint: `${this.issuer}/token`,
+        userinfo_endpoint: `${this.issuer}/userinfo`,
         jwks_uri: `${this.issuer}/jwks`,
         response_types_supported: ["code"],
         subject_types_supported: ["public"],
@@ -94,6 +100,12 @@ export class FakeOidc {
         return Response.redirect(back, 302);
       }
     }
+    if (path === "/userinfo") {
+      if (this.userInfoUnavailable) return new Response(null, { status: 503 });
+      const user = this.accessTokens.get(req.headers.get("authorization")?.slice(7) ?? "");
+      if (!user) return new Response(null, { status: 401, headers: { "WWW-Authenticate": 'Bearer error="invalid_token"' } });
+      return Response.json({ sub: user.sub, groups: this.groupsOverride ?? user.groups });
+    }
     if (path === "/token" && req.method === "POST") return this.token(req);
     return new Response("not found", { status: 404 });
   }
@@ -106,6 +118,13 @@ export class FakeOidc {
       .map((part) => decodeURIComponent(part.replace(/\+/g, " ")));
     if (id !== this.clientId || secret !== this.clientSecret) return Response.json({ error: "invalid_client" }, { status: 401 });
     const form = new URLSearchParams(await req.text());
+    if (form.get("grant_type") === "refresh_token") {
+      const token = form.get("refresh_token") ?? "";
+      const user = this.refreshTokens.get(token);
+      if (!user) return Response.json({ error: "invalid_grant" }, { status: 400 });
+      this.refreshTokens.delete(token);
+      return Response.json(this.credentials(user));
+    }
     const code = form.get("code") ?? "";
     const grant = this.grants.get(code);
     this.grants.delete(code);
@@ -133,8 +152,19 @@ export class FakeOidc {
       .setIssuedAt(fault.expired ? now - 7200 : now)
       .setExpirationTime(fault.expired ? now - 3600 : now + 300)
       .sign(fault.foreignKey ? this.foreign : this.signing);
+    this.issued.push(idToken);
+    return Response.json({ ...this.credentials(user), id_token: idToken });
+  }
+
+  private credentials(user: FakeUser) {
     const accessToken = randomBytes(24).toString("base64url");
-    this.issued.push(idToken, accessToken);
-    return Response.json({ access_token: accessToken, token_type: "Bearer", expires_in: 300, id_token: idToken });
+    this.issued.push(accessToken);
+    this.accessTokens.set(accessToken, user);
+    const refreshToken = this.refreshable ? randomBytes(24).toString("base64url") : undefined;
+    if (refreshToken) {
+      this.issued.push(refreshToken);
+      this.refreshTokens.set(refreshToken, user);
+    }
+    return { access_token: accessToken, refresh_token: refreshToken, token_type: "Bearer", expires_in: 300 };
   }
 }
