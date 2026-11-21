@@ -27,6 +27,7 @@ const STATIC = new Map<string, string>(
 /** Scripts and styles are linked under this prefix plus the version, so a release's files can be cached for good. */
 const VERSIONED = /^\/v\/[^/]+(\/.+)$/;
 const TITLE = "GitHub Scheduler";
+const BRAND_ICON = '<img class="brand-icon" src="/icon-192.png" width="24" height="24" alt="" />';
 const SECURITY_HEADERS = {
   "X-Content-Type-Options": "nosniff",
   "Referrer-Policy": "no-referrer",
@@ -570,7 +571,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       // The name is on the link itself, so it survives the narrow widths where the stylesheet hides the label.
       ([path, { label, icon }]) => `<a href="${path}" aria-label="${label}" title="${label}"${path === current ? ' aria-current="page"' : ""}><svg aria-hidden="true"><use href="#i-${icon}"></use></svg><span>${label}</span>${waiting[path] ? `<b class="nav-count" title="${waiting[path]} waiting for review">${waiting[path]}</b>` : ""}</a>`,
     );
-    return `<aside class="side"><a class="brand" href="/"><svg aria-hidden="true"><use href="#i-calendar-sync"></use></svg><h1>${TITLE}</h1></a><nav aria-label="Pages">${links.join("")}</nav><div class="session" title="${escapeHtml(session.label)}"><span class="avatar">${avatar}</span><span class="who"><b>${escapeHtml(session.name)}</b><span>${escapeHtml(session.detail)}</span></span><form method="post" action="/logout"><button type="submit" class="icon quiet" aria-label="Sign out" title="Sign out"><svg aria-hidden="true"><use href="#i-log-out"></use></svg></button></form><span id="version">${RELEASE.test(config.version) ? `<a href="https://github.com/MaudeCode/github-scheduler/releases/tag/v${config.version}">v${config.version}</a>` : `v${escapeHtml(config.version)}`}</span></div></aside>`;
+    return `<aside class="side"><a class="brand" href="/">${BRAND_ICON}<h1>${TITLE}</h1></a><nav aria-label="Pages">${links.join("")}</nav><div class="session" title="${escapeHtml(session.label)}"><span class="avatar">${avatar}</span><span class="who"><b>${escapeHtml(session.name)}</b><span>${escapeHtml(session.detail)}</span></span><form method="post" action="/logout"><button type="submit" class="icon quiet" aria-label="Sign out" title="Sign out"><svg aria-hidden="true"><use href="#i-log-out"></use></svg></button></form><span id="version">${RELEASE.test(config.version) ? `<a href="https://github.com/MaudeCode/github-scheduler/releases/tag/v${config.version}">v${config.version}</a>` : `v${escapeHtml(config.version)}`}</span></div></aside>`;
   }
 
   // Live updates: every open page holds an event stream and reloads its lists when the database changed.
@@ -1024,6 +1025,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       // Icons are part of the page, so they are there at its first paint. The prefix keeps their names apart from element IDs.
       sprite: icons.replace("<svg ", '<svg class="sprite" aria-hidden="true" ').replaceAll('<symbol id="', '<symbol id="i-'),
       header: top,
+      brand: BRAND_ICON,
       page: fragment.replaceAll('href="/icons.svg#', 'href="#i-'),
       // "<" is escaped so no stored text (a schedule name) can close the script element.
       data: data ? `<script id="first-view" type="application/json">${JSON.stringify(data).replace(/</g, "\\u003c")}</script>` : "",

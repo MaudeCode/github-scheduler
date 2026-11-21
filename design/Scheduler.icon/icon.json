@@ -1,0 +1,58 @@
+{
+  "fill": {
+    "automatic-gradient": "extended-srgb:0.03000,0.29000,0.95000,1.00000"
+  },
+  "groups": [
+    {
+      "layers": [
+        {
+          "image-name": "Stopwatch.svg",
+          "name": "Stopwatch",
+          "glass": true,
+          "blend-mode": "normal",
+          "fill": {
+            "solid": "extended-srgb:0.48000,0.67000,1.00000,1.00000"
+          }
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      },
+      "specular": true,
+      "lighting": "individual"
+    },
+    {
+      "layers": [
+        {
+          "image-name": "Play.svg",
+          "name": "Play",
+          "glass": true,
+          "blend-mode": "normal",
+          "fill": {
+            "solid": "extended-srgb:0.48000,0.67000,1.00000,1.00000"
+          }
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      },
+      "specular": true,
+      "lighting": "individual"
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "iOS"
+    ]
+  }
+}

@@ -9,6 +9,7 @@ Every piece of shared UI has one implementation. Find it here and call it; if wh
 | Piece | Call | Module |
 |---|---|---|
 | Element, icon, icon button | `el`, `svgIcon`, `button` | `ui/elements.js` |
+| App brand image, sign-in and sidebar | `BRAND_ICON` | `src/app.ts` |
 | Status badge, tone dot | `badge`, `toneDot` | `ui/elements.js` |
 | Link that leaves the site, "Open on GitHub" | `externalLink`, `githubLink` | `ui/elements.js` |
 | Relative time that stays current | `relativeEl` | `ui/elements.js` |
@@ -145,6 +146,8 @@ The header and actions do not shrink. The body scrolls within the dynamic safe c
 Name, then a **Workflow** section (organization, repository, workflow, branch or tag, inputs) and a **Timing** section (repeat builder and cron on the left, time zone and the next three runs on the right). The cron expression is read-only unless Repeat is Custom. `describeCron()` turns the four builder shapes into a sentence; anything else shows as code.
 
 ## Icons
+The app mark is the blue glass stopwatch and play button in `design/Scheduler.icon`, with its 1024 px render in `design/icon.png`. `BRAND_ICON` in `src/app.ts` supplies the same decorative 24 px image to the sign-in heading and sidebar. The favicon, Apple touch icon and manifest icons in `public/` are rendered from that source.
+
 `public/icons.svg` sprite (Lucide). In a page fragment, `<svg><use href="/icons.svg#name"/></svg>`; in script, `svgIcon("name")`. The server inlines the sprite into every page, so icons are there at first paint. Size and stroke come from the button or brand style. Add an icon to the sprite, never inline a path.
 
 ## Accessibility floor
