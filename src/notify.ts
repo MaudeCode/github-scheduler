@@ -14,7 +14,7 @@ function item(o: StoreOutcome): Item {
     case "needs_review":
       return { kind: "question", urgency: "today", title: `${o.schedule} needs review`, body: "GitHub Scheduler cannot tell whether this dispatch started a run. Open its History to reconcile or resolve the attempt." };
     case "missed":
-      return { kind: "fyi", urgency: "whenever", title: `${o.schedule} missed a run` };
+      return { kind: "fyi", urgency: "whenever", title: o.count === 1 ? `${o.schedule} missed a run` : `${o.schedule} missed ${o.count} runs` };
     case "run_failed":
       return { kind: "failure", urgency: "today", title: `${o.schedule} ${o.conclusion ?? "failed"}` };
   }

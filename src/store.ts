@@ -104,7 +104,7 @@ export type StoreOutcome = OutcomeSubject &
   (
     | { type: "dispatch_failed"; attemptId: number; occurrenceId: number; state: "rejected" | "not_sent"; error: string | null }
     | { type: "needs_review"; attemptId: number }
-    | { type: "missed"; occurrenceId: number }
+    | { type: "missed"; /** The newest missed occurrence. */ occurrenceId: number; count: number }
     | { type: "run_failed"; attemptId: number; conclusion: string | null; htmlUrl: string | null }
   );
 
@@ -261,6 +261,8 @@ export class Store {
   readonly db: Database;
   /** Hears each outcome once, after its write commits. A throwing listener never fails the write. */
   onOutcome?: (outcome: StoreOutcome) => void;
+  /** Outcomes told inside a transaction, heard once the outermost one commits. */
+  private heldOutcomes: StoreOutcome[] = [];
 
   constructor(path: string) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
@@ -279,7 +281,18 @@ export class Store {
 
   /** Run `fn` holding SQLite's write lock, so concurrent ticks and processes serialize. */
   locked<T>(fn: () => T): T {
-    return this.db.transaction(fn).immediate();
+    if (this.db.inTransaction) return this.db.transaction(fn).immediate();
+    let result: T;
+    try {
+      result = this.db.transaction(fn).immediate();
+    } catch (err) {
+      this.heldOutcomes = [];
+      throw err;
+    }
+    const held = this.heldOutcomes;
+    this.heldOutcomes = [];
+    for (const outcome of held) this.tell(outcome);
+    return result;
   }
 
   /** Rows written through this connection since it opened; it grows whenever anything changes. */
@@ -577,6 +590,10 @@ export class Store {
   }
 
   private tell(outcome: StoreOutcome): void {
+    if (this.db.inTransaction) {
+      this.heldOutcomes.push(outcome);
+      return;
+    }
     try {
       this.onOutcome?.(outcome);
     } catch {
@@ -618,7 +635,19 @@ export class Store {
     const subject = this.db
       .query("SELECT s.id AS scheduleId, s.name AS schedule, s.repository, s.workflow FROM occurrences o JOIN schedules s ON s.id = o.schedule_id WHERE o.id = ?")
       .get(occurrenceId) as OutcomeSubject | null;
-    if (subject) this.tell({ ...subject, type: "missed", occurrenceId });
+    if (subject) this.tell({ ...subject, type: "missed", occurrenceId, count: 1 });
+  }
+
+  /**
+   * Record due occurrences that were never dispatched (the service was down past their catch-up window). `total`
+   * counts every one, including those older than the ones recorded.
+   */
+  skipOccurrences(scheduleId: number, times: number[], total: number, now: number): void {
+    let newest: number | null = null;
+    for (const t of times) newest = this.insertOccurrence(scheduleId, "scheduled", t, "skipped", now) ?? newest;
+    if (newest === null || !this.onOutcome) return;
+    const s = this.getSchedule(scheduleId);
+    if (s) this.tell({ scheduleId, schedule: s.name, repository: s.repository, workflow: s.workflow, type: "missed", occurrenceId: newest, count: total });
   }
 
   listOccurrences(opts: { scheduleIds?: number[]; limit: number }): OccurrenceRow[] {

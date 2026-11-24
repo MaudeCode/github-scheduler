@@ -113,10 +113,10 @@ With `COWTAIL_URL` and `COWTAIL_TOKEN` set, Scheduler posts an item to Cowtail (
 | --- | --- | --- | --- |
 | GitHub rejects a dispatch, or it is never sent | `failure` | `today` | `<schedule> did not start`, with the error |
 | A dispatch's outcome is unknown and waits for review on History | `question` | `today` | `<schedule> needs review` |
-| An occurrence passes its 30-minute catch-up window without a dispatch | `fyi` | `whenever` | `<schedule> missed a run` |
+| An occurrence passes its 30-minute catch-up window without a dispatch, including runs due while the service was down | `fyi` | `whenever` | `<schedule> missed a run`, or `missed N runs` for several at once |
 | A dispatched run completes with a conclusion other than `success`, `skipped` or `neutral` | `failure` | `today` | `<schedule> <conclusion>` |
 
-Each item links to the GitHub run when there is one, and to the schedule (or, for a review, its History) when `PUBLIC_URL` is set. Its context names the repository, workflow and schedule, and its `dedupeKey` (`github-scheduler:<type>:<id>`) folds the retries of one occurrence into one item. Successful runs and rate-limited dispatches post nothing. Posting never holds up or fails the scheduler: a request that Cowtail refuses or that takes over 10 seconds is logged, without the token, and dropped.
+Each item links to the GitHub run when there is one, and to the schedule (or, for a review, its History) when `PUBLIC_URL` is set. Its context names the repository, workflow and schedule, and its `dedupeKey` (`github-scheduler:<type>:<id>`) folds the retries of one occurrence into one item. Successful runs, rate-limited dispatches and the runs a paused schedule skips post nothing. Posting never holds up or fails the scheduler: a request that Cowtail refuses or that takes over 10 seconds is logged, without the token, and dropped.
 
 ## Signing in
 

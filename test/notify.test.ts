@@ -64,6 +64,32 @@ describe("Cowtail notifications", () => {
     ]);
   });
 
+  test("a restart past the catch-up window posts one fyi counting the runs it missed", async () => {
+    const posts = withCowtail();
+    const s = await h.createSchedule({ cron: "*/10 * * * *" });
+    h.clock.set("2026-11-02T13:31:00Z");
+    h.restart();
+    await h.tick();
+    expect(h.fake.dispatchRequests).toHaveLength(1);
+    expect(posts.map((p) => p.body)).toEqual([
+      expect.objectContaining({ kind: "fyi", title: "Nightly missed 8 runs", links: [{ label: "Schedule", url: `https://scheduler.example.com/?schedule=${s.id}` }] }),
+    ]);
+  });
+
+  test("a paused schedule resumed later posts nothing for the runs it skipped", async () => {
+    const posts = withCowtail();
+    const s = await h.createSchedule({ cron: "*/10 * * * *" });
+    await h.call("POST", `/api/schedules/${s.id}/pause`);
+    h.clock.set("2026-11-02T13:31:00Z");
+    await h.tick();
+    await h.call("POST", `/api/schedules/${s.id}/resume`);
+    await h.tick();
+    h.clock.set("2026-11-02T13:40:05Z");
+    await h.tick();
+    expect(h.fake.dispatchRequests).toHaveLength(1);
+    expect(posts).toHaveLength(0);
+  });
+
   test("a restart with a pending attempt posts one needs_review", async () => {
     const posts = withCowtail();
     const s = await h.createSchedule();
