@@ -400,8 +400,8 @@ test("a suggested bump never guesses a first major, starts at v0.1.0, and finish
   expect(suggestRelease("v0.4.0", ["feat!: drop the old flags"])).toEqual({ bump: "minor", reason: "1 breaking change since v0.4.0" });
   expect(suggestRelease(null, ["feat: everything"])).toEqual({ bump: "minor", reason: "First release" });
   expect(suggestRelease("v1.1.0-rc.1", ["feat!: more"])).toEqual({ bump: "patch", reason: "Finishes v1.1.0-rc.1" });
-  // Past what one comparison lists, the commits are not all read, and the reason says so.
-  expect(suggestRelease("v1.0.0", [], 300)).toEqual({ bump: "patch", reason: "300 commits since v1.0.0, too many to read" });
+  // Past what one comparison lists, the commits are not all read: no bump is suggested, and the reason says why.
+  expect(suggestRelease("v1.0.0", [], 300)).toEqual({ bump: null, reason: "300 commits since v1.0.0, too many to read" });
 });
 
 test("versions order by Semantic Versioning precedence, ignoring tags that are not versions", () => {

@@ -331,6 +331,15 @@ try {
         console.log(`${engine}: slow GitHub shows placeholders, then content; return visits paint at once`);
       }
       if (engine === "chromium") {
+        // A version the person chose stays chosen when a refresh brings a new suggestion: only the line under the choices changes.
+        await page.goto(origin + "/releases?repository=example-org/mobile");
+        await page.locator("#h-suggested", { hasText: "Patch suggested" }).waitFor();
+        await page.locator("#cut-button:not([disabled])", { hasText: "Cut v0.8.1" }).waitFor();
+        await page.locator(".versions label", { hasText: "Major" }).click();
+        h.fake.commit("example-org/mobile", "feat: a new screen");
+        await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+        await page.locator("#h-suggested", { hasText: "Minor suggested · 1 feature since v0.8.0" }).waitFor();
+        assert.equal(await page.locator("#cut-button").textContent(), "Cut v1.0.0", `${engine}: a refresh with a new suggestion keeps the version the person chose`);
         // Add a repository, cut a release and follow the run its tag starts.
         await page.evaluate(() => localStorage.clear());
         await h.call("DELETE", "/api/release-repositories?repository=example-org/web");

@@ -21,8 +21,8 @@ const cutButton = /** @type {HTMLButtonElement} */ ($("cut-button"));
 const retry = /** @type {HTMLInputElement} */ (form.querySelector('input[value="retry"]'));
 /** The failed version Retry was last made the choice for. */
 let offeredRetry = "";
-/** The suggested bump last made the choice, with the repository and release it was for. */
-let offeredSuggestion = "";
+/** Whether the person has chosen a version themselves since the form was last reset. Until then the suggested bump is the choice. */
+let chosen = false;
 const BUMPS = /** @type {Record<string, string>} */ ({ patch: "Patch", minor: "Minor", major: "Major" });
 /** Each repository's last answer, so the next visit paints at once. */
 const KEPT = "releases.views";
@@ -133,7 +133,7 @@ function chosenTag() {
 /** Back to no choice of the person's, so the suggestion is made the choice again. */
 function resetForm() {
   form.reset();
-  offeredSuggestion = "";
+  chosen = false;
 }
 
 function syncForm() {
@@ -150,11 +150,11 @@ function syncForm() {
   // the person's, and a refresh leaves it alone.
   if (failedTag(v) && failedTag(v) !== offeredRetry) retry.checked = true;
   if (v) offeredRetry = failedTag(v);
-  // Likewise the bump the commits call for: the choice once per release, unless a failed version is waiting.
-  const suggestion = v?.suggested && !failedTag(v) ? `${split.selected} ${v.latest?.tag} ${v.suggested.bump}` : "";
-  if (suggestion && suggestion !== offeredSuggestion) /** @type {HTMLInputElement} */ (form.querySelector(`input[value="${v.suggested.bump}"]`)).checked = true;
-  if (v) offeredSuggestion = suggestion;
-  $("h-suggested").textContent = suggestion ? `${BUMPS[v.suggested.bump]} suggested · ${v.suggested.reason}` : failedTag(v) ? `Retry suggested · ${v.attempt.badge.label}` : "";
+  // The bump the commits call for is the choice until the person makes one, unless a failed version is waiting. A
+  // refresh that changes the suggestion changes the line under the choices, never a choice the person made.
+  const suggested = failedTag(v) ? null : v?.suggested;
+  if (suggested?.bump && !chosen) /** @type {HTMLInputElement} */ (form.querySelector(`input[value="${suggested.bump}"]`)).checked = true;
+  $("h-suggested").textContent = suggested ? (suggested.bump ? `${BUMPS[suggested.bump]} suggested · ${suggested.reason}` : suggested.reason) : failedTag(v) ? `Retry suggested · ${v.attempt.badge.label}` : "";
   for (const code of form.querySelectorAll("code[data-tag]")) code.textContent = choices(v)[/** @type {HTMLElement} */ (code).dataset.tag ?? ""] ?? "";
   const tag = chosenTag();
   /** @type {HTMLElement} */ (cutButton.querySelector("span")).textContent = cutting ? `Cutting ${cutting}…` : tag ? `Cut ${tag}` : "Cut release";
@@ -426,12 +426,17 @@ paintKept(split.render, () => {
 // Not left to the event stream's first connection, which a proxy can hold up.
 void refresh();
 form.addEventListener("change", (e) => {
+  chosen = true;
   // Choosing Custom is choosing to type one.
   if (/** @type {HTMLInputElement} */ (e.target).value === "custom" && e.target !== customTag) customTag.focus();
   syncForm();
 });
-customTag.addEventListener("input", syncForm);
+customTag.addEventListener("input", () => {
+  chosen = true;
+  syncForm();
+});
 customTag.addEventListener("focus", () => {
+  chosen = true;
   /** @type {HTMLInputElement} */ (form.querySelector('input[value="custom"]')).checked = true;
   syncForm();
 });
