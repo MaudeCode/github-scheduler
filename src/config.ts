@@ -18,6 +18,8 @@ export type Config = {
   fakeGitHub: boolean;
   /** How long the fake GitHub takes to answer, so loading states show as they do against the real one. */
   fakeGitHubLatencyMs: number;
+  /** Where failed, missed and unclear runs are reported; null when Cowtail is not set up. */
+  cowtail: CowtailConfig | null;
   /** Pocket ID (or any OIDC provider) sign-in; null when OIDC_ISSUER_URL is unset. */
   oidc: OidcConfig | null;
   github: {
@@ -36,6 +38,15 @@ export type OidcConfig = {
   /** External base URL; the redirect URI is PUBLIC_URL + /auth/oidc/callback. */
   publicUrl: string;
   allowedGroups: string[];
+};
+
+export type CowtailConfig = {
+  /** Cowtail's base URL, without a trailing slash. */
+  url: string;
+  /** The GitHub Scheduler source's token. */
+  token: string;
+  /** PUBLIC_URL, for links back to the schedule; null when unset. */
+  publicUrl: string | null;
 };
 
 const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
@@ -87,6 +98,28 @@ function loadOidc(env: Env, errors: string[]): OidcConfig | null {
 }
 
 type Env = Record<string, string | undefined>;
+
+/** Cowtail notifications: COWTAIL_URL and COWTAIL_TOKEN, both or neither. */
+function loadCowtail(env: Env, errors: string[]): CowtailConfig | null {
+  const raw = env.COWTAIL_URL?.trim() || undefined;
+  const token = secret(env, "COWTAIL_TOKEN");
+  if (!raw && !token) return null;
+  if (!raw || !token) {
+    errors.push(`Cowtail notifications are partially configured; also set ${raw ? "COWTAIL_TOKEN (or COWTAIL_TOKEN_FILE)" : "COWTAIL_URL"}`);
+    return null;
+  }
+  const url = parseUrl(raw);
+  if (!url || !isSecureOrLoopback(url)) {
+    errors.push("COWTAIL_URL must be an https URL");
+    return null;
+  }
+  const publicUrl = parseUrl(env.PUBLIC_URL?.trim());
+  return {
+    url: url.origin + url.pathname.replace(/\/$/, ""),
+    token,
+    publicUrl: publicUrl && isSecureOrLoopback(publicUrl) ? publicUrl.origin + publicUrl.pathname.replace(/\/$/, "") : null,
+  };
+}
 
 /** `NAME` or the contents of the file named by `NAME_FILE`. */
 function secret(env: Env, name: string): string | undefined {
@@ -157,6 +190,7 @@ export function loadConfig(env: Env = process.env): Config {
     dispatchTimeoutMs: positive(env, "DISPATCH_TIMEOUT_SECONDS", 15, errors) * 1000,
     fakeGitHub,
     fakeGitHubLatencyMs: Math.max(Number(env.FAKE_GITHUB_LATENCY_MS) || 0, 0),
+    cowtail: loadCowtail(env, errors),
     oidc: loadOidc(env, errors),
     github: {
       apiUrl: (env.GITHUB_API_URL ?? "https://api.github.com").replace(/\/$/, ""),

@@ -96,6 +96,21 @@ export type AttemptOutcome = {
   retryAt?: number;
 };
 
+/** Who and what an outcome is about, read from the schedule and the attempt's request. */
+export type OutcomeSubject = { scheduleId: number; schedule: string; repository: string; workflow: string };
+
+/** A state change someone should hear about. Successes and rate-limit re-queues are not outcomes. */
+export type StoreOutcome = OutcomeSubject &
+  (
+    | { type: "dispatch_failed"; attemptId: number; occurrenceId: number; state: "rejected" | "not_sent"; error: string | null }
+    | { type: "needs_review"; attemptId: number }
+    | { type: "missed"; occurrenceId: number }
+    | { type: "run_failed"; attemptId: number; conclusion: string | null; htmlUrl: string | null }
+  );
+
+/** Conclusions of a completed run that are not failures. */
+const QUIET_CONCLUSIONS = new Set(["success", "skipped", "neutral"]);
+
 const SCHEMA = `
 CREATE TABLE schedules (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -244,6 +259,8 @@ function attempt(raw: Raw): AttemptRow {
 /** SQLite persistence. Every state transition that guards against duplicate dispatch is a single guarded write. */
 export class Store {
   readonly db: Database;
+  /** Hears each outcome once, after its write commits. A throwing listener never fails the write. */
+  onOutcome?: (outcome: StoreOutcome) => void;
 
   constructor(path: string) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
@@ -510,8 +527,8 @@ export class Store {
 
   /** Record the dispatch outcome. A retryable outcome hands the occurrence back for a later attempt. */
   finishAttempt(attemptId: number, outcome: AttemptOutcome, now: number): void {
-    this.locked(() => {
-      this.db
+    const changed = this.locked(() => {
+      const finished = this.db
         .query(
           `UPDATE attempts SET state = ?, http_status = ?, error = ?, run_id = ?, run_url = ?, html_url = ?, finished_at = ?
            WHERE id = ? AND state = 'pending'`,
@@ -525,7 +542,7 @@ export class Store {
           outcome.htmlUrl ?? null,
           now,
           attemptId,
-        );
+        ).changes === 1;
       if (outcome.retryAt !== undefined) {
         this.db
           .query(
@@ -533,17 +550,50 @@ export class Store {
           )
           .run(outcome.retryAt, attemptId);
       }
+      return finished;
     });
+    if (!changed) return;
+    const { state } = outcome;
+    if (state === "rejected" || state === "not_sent") {
+      this.emit(attemptId, (subject, occurrenceId) => ({ ...subject, type: "dispatch_failed", attemptId, occurrenceId, state, error: outcome.error ?? null }));
+    } else if (state === "unknown") {
+      this.emit(attemptId, (subject) => ({ ...subject, type: "needs_review", attemptId }));
+    }
+  }
+
+  /** Tell the listener about an attempt's outcome, built from the attempt's subject. */
+  private emit(attemptId: number, build: (subject: OutcomeSubject, occurrenceId: number) => StoreOutcome): void {
+    if (!this.onOutcome) return;
+    const row = this.db
+      .query(
+        `SELECT o.schedule_id AS scheduleId, s.name AS schedule, json_extract(a.request, '$.repository') AS repository,
+           json_extract(a.request, '$.workflow') AS workflow, a.occurrence_id AS occurrenceId
+         FROM attempts a JOIN occurrences o ON o.id = a.occurrence_id JOIN schedules s ON s.id = o.schedule_id WHERE a.id = ?`,
+      )
+      .get(attemptId) as (OutcomeSubject & { occurrenceId: number }) | null;
+    if (!row) return;
+    const { occurrenceId, ...subject } = row;
+    this.tell(build(subject, occurrenceId));
+  }
+
+  private tell(outcome: StoreOutcome): void {
+    try {
+      this.onOutcome?.(outcome);
+    } catch {
+      // A listener's failure is its own; the write it heard about stands.
+    }
   }
 
   /** After a restart nothing is in flight: a pending attempt may or may not have reached GitHub. */
   markPendingUnknown(now: number): number {
-    return this.db
+    const ids = this.db
       .query(
         `UPDATE attempts SET state = 'unknown', finished_at = ?,
-           error = 'Service stopped before the dispatch outcome was recorded' WHERE state = 'pending'`,
+           error = 'Service stopped before the dispatch outcome was recorded' WHERE state = 'pending' RETURNING id`,
       )
-      .run(now).changes;
+      .all(now) as { id: number }[];
+    for (const { id } of ids) this.emit(id, (subject) => ({ ...subject, type: "needs_review", attemptId: id }));
+    return ids.length;
   }
 
   retryableOccurrences(now: number): OccurrenceRow[] {
@@ -563,7 +613,12 @@ export class Store {
   }
 
   markMissed(occurrenceId: number): void {
-    this.db.query("UPDATE occurrences SET status = 'missed', retry_at = NULL WHERE id = ? AND status = 'claimed'").run(occurrenceId);
+    if (this.db.query("UPDATE occurrences SET status = 'missed', retry_at = NULL WHERE id = ? AND status = 'claimed'").run(occurrenceId).changes !== 1) return;
+    if (!this.onOutcome) return;
+    const subject = this.db
+      .query("SELECT s.id AS scheduleId, s.name AS schedule, s.repository, s.workflow FROM occurrences o JOIN schedules s ON s.id = o.schedule_id WHERE o.id = ?")
+      .get(occurrenceId) as OutcomeSubject | null;
+    if (subject) this.tell({ ...subject, type: "missed", occurrenceId });
   }
 
   listOccurrences(opts: { scheduleIds?: number[]; limit: number }): OccurrenceRow[] {
@@ -678,12 +733,21 @@ export class Store {
 
   /** A null status records a failed check: the last known status stays, the check time advances. */
   recordWorkflowStatus(attemptId: number, status: string | null, conclusion: string | null, now: number): void {
-    this.db
-      .query(
-        `UPDATE attempts SET workflow_status = COALESCE(?1, workflow_status),
-           workflow_conclusion = CASE WHEN ?1 IS NULL THEN workflow_conclusion ELSE ?2 END, workflow_checked_at = ?3
-         WHERE id = ?4`,
-      )
-      .run(status, conclusion, now, attemptId);
+    const completed = this.locked(() => {
+      const before = this.db.query("SELECT workflow_status AS status, html_url AS htmlUrl FROM attempts WHERE id = ?").get(attemptId) as
+        | { status: string | null; htmlUrl: string | null }
+        | null;
+      this.db
+        .query(
+          `UPDATE attempts SET workflow_status = COALESCE(?1, workflow_status),
+             workflow_conclusion = CASE WHEN ?1 IS NULL THEN workflow_conclusion ELSE ?2 END, workflow_checked_at = ?3
+           WHERE id = ?4`,
+        )
+        .run(status, conclusion, now, attemptId);
+      return before && before.status !== "completed" && status === "completed" ? before : null;
+    });
+    if (completed && !QUIET_CONCLUSIONS.has(conclusion ?? "")) {
+      this.emit(attemptId, (subject) => ({ ...subject, type: "run_failed", attemptId, conclusion, htmlUrl: completed.htmlUrl }));
+    }
   }
 }
