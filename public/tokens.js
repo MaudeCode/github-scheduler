@@ -7,7 +7,7 @@ import { listFilters } from "./ui/filters.js";
 import { api, refresh, start } from "./lib/api.js";
 import { plural, sameName, when } from "./lib/format.js";
 import { dialogChrome, formDialog } from "./ui/dialog.js";
-import { $, button, checkbox, el, relativeEl, showCount } from "./ui/elements.js";
+import { $, button, checkbox, copyValue, el, relativeEl, showCount } from "./ui/elements.js";
 import { notify } from "./ui/notify.js";
 import { repositoryChoices, repositoryLink, repositoryPicker } from "./ui/repositories.js";
 
@@ -234,16 +234,7 @@ function showSecret(name, secret) {
 }
 
 async function copySecret() {
-  secretValue.select();
-  let copied = false;
-  try {
-    // The async clipboard exists only on HTTPS and localhost; plain HTTP has the selection command.
-    if (navigator.clipboard) {
-      await navigator.clipboard.writeText(secretValue.value);
-      copied = true;
-    } else copied = document.execCommand("copy");
-  } catch {}
-  $("copy-status").textContent = copied ? "Copied" : "Could not copy. Select the token and copy it by hand.";
+  $("copy-status").textContent = (await copyValue(secretValue)) ? "Copied" : "Could not copy. Select the token and copy it by hand.";
 }
 
 tokens = start(load).tokens;

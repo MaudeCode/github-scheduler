@@ -44,10 +44,15 @@ try {
       await page.goto(origin);
       await page.locator("#token").fill(OPERATOR_TOKEN);
       await Promise.all([page.waitForURL(origin + "/"), page.getByRole("button", { name: "Sign in", exact: true }).click()]);
-      // Every page in the navigation is checked, so a new page is covered the day it is added.
+      // Every page in the navigation is checked, and every page under a section's tabs, so a new page is covered the day it is added.
       await page.locator(".side nav a").first().waitFor();
       const paths = await page.locator(".side nav a").evaluateAll(links => links.map(a => a.getAttribute("href")));
-      assert(paths.length >= 5, "The navigation lists the pages");
+      const tabs = paths.length;
+      assert(tabs >= 5, "The navigation lists the pages");
+      for (const path of paths.slice()) {
+        await page.goto(origin + path);
+        for (const sub of await page.locator(".subnav a").evaluateAll(links => links.map(a => a.getAttribute("href")))) if (!paths.includes(sub)) paths.push(sub);
+      }
       for (const [width, height] of sizes) {
         await page.setViewportSize({ width, height });
         for (const path of paths) {
@@ -69,18 +74,19 @@ try {
           assert(geometry.width <= geometry.viewport, `${engine} ${width} ${path}: horizontal overflow`);
           // Too narrow or too short for a sidebar, the pages are a tab bar at the bottom edge, every label showing and
           // its icons a size a thumb finds. Everything else, a foldable's inner display included, has the sidebar.
-          const tabs = width <= 640 || height <= 480;
+          const tabBar = width <= 640 || height <= 480;
           const bar = await page.locator(".side").boundingBox();
-          if (tabs) {
+          if (tabBar) {
             assert(geometry.bar <= geometry.control + 20, `${engine} ${width} ${path}: enlarged navigation bar`);
             assert(Math.abs(bar.y + bar.height - height) <= 1, `${engine} ${width} ${path}: the tab bar sits at the bottom edge (${bar.y + bar.height} of ${height})`);
-            assert.equal(await page.locator(".side nav a span:visible").count(), paths.length, `${engine} ${width} ${path}: every tab is labelled`);
+            assert.equal(await page.locator(".side nav a span:visible").count(), tabs, `${engine} ${width} ${path}: every tab is labelled`);
+            assert(await page.locator(".side nav a > span").evaluateAll(labels => labels.every(l => l.scrollWidth <= l.clientWidth)), `${engine} ${width} ${path}: a tab's label is cut short`);
             assert.equal(await page.locator(".side nav a svg").first().evaluate(el => el.getBoundingClientRect().width), 24, `${engine} ${width} ${path}: tab icons are 24 px`);
           } else {
             assert.deepEqual([bar.x, bar.y, bar.height], [0, 0, height], `${engine} ${width} ${path}: the sidebar fills the left edge`);
             assert(await page.locator(".side .brand").isVisible() && await page.locator(".session .who").isVisible(), `${engine} ${width} ${path}: the sidebar shows the brand and who is signed in`);
           }
-          if (cdp && tabs) {
+          if (cdp && tabBar) {
             // The browser owns the safe content viewport. Raw insets must not pad it a second time.
             await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 80, right: 84, bottom: 34, left: 0 } });
             const insetBar = await page.locator(".side").boundingBox();
@@ -117,6 +123,16 @@ try {
             await page.locator("#run-repository").selectOption("example-org/api");
             await page.locator("#run-list a", { hasText: "CI on main" }).first().waitFor();
             await page.keyboard.press("Escape");
+            if (width === 1440) {
+              // A running time counts up each second, not only when GitHub is read again.
+              const ticks = await page.evaluate(() => new Promise(resolve => {
+                const probe = Object.assign(document.createElement("span"), { textContent: "" });
+                probe.dataset.since = new Date(Date.now() - 5_000).toISOString();
+                document.body.append(probe);
+                setTimeout(() => (resolve(probe.textContent), probe.remove()), 1_500);
+              }));
+              assert.match(ticks, /^[67]s$/, `${engine}: a running time counts up between reads of GitHub`);
+            }
           }
           if (path === "/releases") await page.locator("#release-list strong", { hasText: "v1.4" }).waitFor();
           await page.screenshot({ path: `${out}/${engine}-${width}-${path.slice(1) || "schedules"}.png`, fullPage: true });
@@ -198,6 +214,12 @@ try {
             assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${engine} ${width} /runs: run detail overflows`);
             await page.evaluate(() => scrollTo(0, 0)); // A full-page capture draws the sticky bar where the page was scrolled to.
             await page.screenshot({ path: `${out}/${engine}-${width}-run-detail.png`, fullPage: true });
+            continue;
+          }
+          if (path === "/webhook") {
+            // The URL and secret to give GitHub, each with its copy button, whole on the narrowest screen.
+            assert.equal(await page.locator("#w-facts .copy-field button").count(), 2, `${engine} ${width}: the URL and the secret can be copied`);
+            assert(await page.locator("#w-facts .copy-field").evaluateAll(fields => fields.every(f => f.getBoundingClientRect().right <= innerWidth)), `${engine} ${width}: a copy field runs off the screen`);
             continue;
           }
           if (path === "/") {

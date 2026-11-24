@@ -1,7 +1,7 @@
 // @ts-check
 // Pick lists: the rows of a list pane, and their placeholders.
 import { runHref } from "../lib/format.js";
-import { agoEl, bone, el, toneDot } from "./elements.js";
+import { agoEl, bone, durationEl, el, toneDot } from "./elements.js";
 
 /** Placeholder items for a `.pick-list` or `.rows` list still loading, shaped like the real ones. @param {number} n */
 export function skeletonItems(n) {
@@ -44,7 +44,8 @@ export function pickItem({ status, name, sub, lead, trail = "", off = false, hre
 
 /**
  * A run as a row of a `.pick-list`, laid out for runs: the first line is its dot, its workflow with all the room
- * there is, and how long ago it started in a few characters; the second, across the whole row, is where it ran
+ * there is, and how long ago it started in a few characters, or while it runs, how long it has been running, counting
+ * up; the second, across the whole row, is where it ran
  * (its repository in a list across several, else its title, then its branch or tag), cut short at the end.
  * @param {any} r a run view @param {boolean} [withRepository]
  */
@@ -54,7 +55,7 @@ export function runItem(r, withRepository = false) {
   a.title = [r.badge.label, r.title, r.branch, r.event].filter(Boolean).join(" · ");
   // Some workflows have no name of their own; the run's title, or its number, stands in.
   const where = [withRepository ? r.repository : r.title, r.branch].filter(Boolean).join(" · ") || r.event;
-  a.append(...toneDot(r.badge), el("span", r.workflow || r.title || `Run ${r.id}`, "name"), agoEl(r.createdAt, "ago"), el("span", where, "sub"));
+  a.append(...toneDot(r.badge), el("span", r.workflow || r.title || `Run ${r.id}`, "name"), r.active ? durationEl(r.createdAt, null, "ago") : agoEl(r.createdAt, "ago"), el("span", where, "sub"));
   const li = el("li");
   li.append(a);
   return { li, a };

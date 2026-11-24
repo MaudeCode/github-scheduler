@@ -1,3 +1,4 @@
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { readdirSync } from "node:fs";
 import { extname, join } from "node:path";
 import { Auth, SESSION_COOKIE, mintTokenSecret, type Identity, type Principal } from "./auth";
@@ -6,7 +7,7 @@ import { GitHubClient, GitHubError, LOG_LIMIT_BYTES, type WorkflowRun } from "./
 import { Logger } from "./log";
 import { createMcp } from "./mcp";
 import { CALLBACK_PATH, Oidc } from "./oidc";
-import { OUTCOMES, jobView, occurrenceViews, releaseAttempt, releaseRunTag, runView, scheduleView, tokenView, type Outcome } from "./projection";
+import { OUTCOMES, jobView, occurrenceViews, releaseAttempt, releaseRunTag, runView, scheduleView, tokenView, webhookView, type Outcome } from "./projection";
 import { TIME_ZONES, occurrences, parseCron, runsCloserThan } from "./cron";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
 import { Store, type Permissions, type ScheduleFields, type ScheduleRow, type TokenRow } from "./store";
@@ -48,6 +49,10 @@ function signedInDocument(returnTo: string): string {
   const href = escapeHtml(returnTo);
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=${href}"><title>GitHub Scheduler</title></head><body><a href="${href}">Continue</a></body></html>`;
 }
+/** Where the GitHub App sends its webhook deliveries. */
+export const WEBHOOK_PATH = "/webhooks/github";
+/** Run and job deliveries are a few kilobytes; GitHub's own cap is 25 MB. */
+const WEBHOOK_LIMIT_BYTES = 1024 * 1024;
 /** Comment lines on the event stream, so neither Bun's idle timeout nor a proxy closes a quiet stream. */
 const HEARTBEAT_MS = 5_000;
 const HISTORY_LIMIT = 100;
@@ -172,6 +177,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   log.addSecret(config.operatorToken);
   log.addSecret(config.github.privateKey);
   const store = new Store(config.dbPath);
+  const webhookSecret = store.getWebhook()?.secret;
+  if (webhookSecret) log.addSecret(webhookSecret);
   const github = new GitHubClient({ ...config.github, timeoutMs: config.dispatchTimeoutMs, now, log });
   const scheduler = new Scheduler(store, github, now, log);
   const oidc = config.oidc && new Oidc(config.oidc, config.cookieSecure, now, log);
@@ -536,7 +543,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   }
 
   /** The signed-in pages in navigation order. `data` is what the page shows, so its first paint needs no request. */
-  const PAGES: Record<string, { name: string; label: string; icon: string; data(url: URL): object }> = {
+  const PAGES: Record<string, { name: string; label: string; icon: string; /** Listed under Settings, not in the sidebar. */ settings?: true; data(url: URL): object }> = {
     "/": { name: "schedules", label: "Schedules", icon: "calendar-sync", data: () => ({ schedules: schedulesView() }) },
     "/history": {
       name: "history",
@@ -554,8 +561,15 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         return { repositories, known: Object.fromEntries(repositories.flatMap((r) => (known("release", r) ? [[r, known("release", r)]] : []))) };
       },
     },
-    "/tokens": { name: "tokens", label: "Tokens", icon: "key-round", data: () => ({ tokens: store.listTokens().map(tokenView) }) },
+    "/tokens": { name: "tokens", label: "Tokens", icon: "key-round", settings: true, data: () => ({ tokens: store.listTokens().map(tokenView) }) },
+    "/webhook": { name: "webhook", label: "Webhook", icon: "webhook", settings: true, data: () => ({ webhook: webhookView(store.getWebhook()), path: WEBHOOK_PATH }) },
   };
+
+  const SETTINGS_PAGES = () => Object.entries(PAGES).filter(([, p]) => p.settings);
+
+  /** The settings pages as tabs, at the top of each of them. */
+  const subnav = (current: string) =>
+    `<nav class="subnav" aria-label="Settings">${SETTINGS_PAGES().map(([path, { label }]) => `<a href="${path}"${path === current ? ' aria-current="page"' : ""}>${label}</a>`).join("")}</nav>`;
 
   /** The sidebar of every signed-in page. */
   function header(current: string, session: ReturnType<typeof sessionView>): string {
@@ -567,9 +581,14 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         : `<svg aria-hidden="true"><use href="#i-user"></use></svg>`;
     // What is waiting for a person is counted on the page that deals with it.
     const waiting: Record<string, number> = { "/history": store.countAttemptsNeedingReview() };
-    const links = Object.entries(PAGES).map(
+    // The settings pages are one entry, Settings, which opens the first of them and is current on each.
+    const settings = SETTINGS_PAGES()[0]![0];
+    const entries = Object.entries(PAGES).flatMap(([path, p]): [string, string, string, boolean][] =>
+      !p.settings ? [[path, p.label, p.icon, path === current]] : path === settings ? [[path, "Settings", "settings", Boolean(PAGES[current]?.settings)]] : [],
+    );
+    const links = entries.map(
       // The name is on the link itself, so it survives the narrow widths where the stylesheet hides the label.
-      ([path, { label, icon }]) => `<a href="${path}" aria-label="${label}" title="${label}"${path === current ? ' aria-current="page"' : ""}><svg aria-hidden="true"><use href="#i-${icon}"></use></svg><span>${label}</span>${waiting[path] ? `<b class="nav-count" title="${waiting[path]} waiting for review">${waiting[path]}</b>` : ""}</a>`,
+      ([path, label, icon, isCurrent]) => `<a href="${path}" aria-label="${label}" title="${label}"${isCurrent ? ' aria-current="page"' : ""}><svg aria-hidden="true"><use href="#i-${icon}"></use></svg><span>${label}</span>${waiting[path] ? `<b class="nav-count" title="${waiting[path]} waiting for review">${waiting[path]}</b>` : ""}</a>`,
     );
     return `<aside class="side"><a class="brand" href="/">${BRAND_ICON}<h1>${TITLE}</h1></a><nav aria-label="Pages">${links.join("")}</nav><div class="session" title="${escapeHtml(session.label)}"><span class="avatar">${avatar}</span><span class="who"><b>${escapeHtml(session.name)}</b><span>${escapeHtml(session.detail)}</span></span><form method="post" action="/logout"><button type="submit" class="icon quiet" aria-label="Sign out" title="Sign out"><svg aria-hidden="true"><use href="#i-log-out"></use></svg></button></form><span id="version">${RELEASE.test(config.version) ? `<a href="https://github.com/MaudeCode/github-scheduler/releases/tag/v${config.version}">v${config.version}</a>` : `v${escapeHtml(config.version)}`}</span></div></aside>`;
   }
@@ -622,6 +641,35 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       cancel: () => stream.end(),
     });
     return new Response(body, { headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store" } });
+  }
+
+  /**
+   * A webhook delivery from the GitHub App. A signed one is recorded, drops the cached runs of its repository, and
+   * tells open pages to read GitHub again, so a job starting or a run finishing shows at once instead of at the next poll.
+   */
+  async function delivery(req: Request): Promise<Response> {
+    const hook = store.getWebhook();
+    if (!hook) return json({ error: "The webhook is not set up" }, 404);
+    if (Number(req.headers.get("content-length")) > WEBHOOK_LIMIT_BYTES) return json({ error: "Payload too large" }, 413);
+    const body = await req.text();
+    const expected = Buffer.from(`sha256=${createHmac("sha256", hook.secret).update(body).digest("hex")}`);
+    const given = Buffer.from(req.headers.get("x-hub-signature-256") ?? "");
+    if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
+      log.warn("Webhook delivery rejected", { reason: "signature", delivery: req.headers.get("x-github-delivery") });
+      return json({ error: "Invalid signature" }, 401);
+    }
+    let payload: { repository?: { full_name?: unknown } };
+    try {
+      payload = JSON.parse(body);
+    } catch {
+      return json({ error: "Payload is not JSON; set the webhook's content type to application/json" }, 400);
+    }
+    const name = payload?.repository?.full_name;
+    const repository = typeof name === "string" ? name : null;
+    if (repository) for (const r of recent.keys()) if (r.toLowerCase() === repository.toLowerCase()) recent.delete(r);
+    store.recordDelivery(req.headers.get("x-github-event") ?? "unknown", repository, now());
+    publish();
+    return new Response(null, { status: 204 });
   }
 
   function occurrenceResponse(occurrenceId: number, status = 200): Response {
@@ -863,6 +911,18 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       }
     }
 
+    if (resource === "webhook" && parts.length === 1 && (method === "GET" || method === "POST")) {
+      operatorOnly(principal);
+      // Making a secret replaces the one before; deliveries signed with the old one are refused from then on.
+      if (method === "POST") {
+        const secret = randomBytes(32).toString("base64url");
+        log.addSecret(secret);
+        store.setWebhookSecret(secret, now());
+        log.info("Webhook secret made", { by: who(principal) });
+      }
+      return json(webhookView(store.getWebhook()), method === "POST" ? 201 : 200);
+    }
+
     if (resource === "tokens") operatorOnly(principal);
 
     if (resource === "tokens" && parts.length === 1) {
@@ -976,6 +1036,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       headers.set("Location", "/");
       return new Response(null, { status: 303, headers });
     }
+    if (method === "POST" && path === WEBHOOK_PATH) return delivery(req);
     const signedInPage = method === "GET" ? PAGES[path] : undefined;
     if (signedInPage) {
       // An API token can't load a page, only the operator can.
@@ -1015,7 +1076,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
    */
   async function page(name: string, status = 200, error?: string, data?: unknown, top = ""): Promise<Response> {
     const [layout, fragment, icons] = await Promise.all([template("layout.html"), template(`pages/${name}.html`), template("icons.svg")]);
-    const signedIn = Object.values(PAGES).find((p) => p.name === name);
+    const [path, signedIn] = Object.entries(PAGES).find(([, p]) => p.name === name) ?? [];
     // Linked under the version, so a release's script, what it imports and the stylesheet are downloaded once.
     const versioned = `/v/${encodeURIComponent(config.version)}`;
     const parts: Record<string, string> = {
@@ -1025,6 +1086,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       // Icons are part of the page, so they are there at its first paint. The prefix keeps their names apart from element IDs.
       sprite: icons.replace("<svg ", '<svg class="sprite" aria-hidden="true" ').replaceAll('<symbol id="', '<symbol id="i-'),
       header: top,
+      subnav: signedIn?.settings && path ? subnav(path) : "",
       brand: BRAND_ICON,
       page: fragment.replaceAll('href="/icons.svg#', 'href="#i-'),
       // "<" is escaped so no stored text (a schedule name) can close the script element.

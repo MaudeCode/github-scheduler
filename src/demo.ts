@@ -15,6 +15,7 @@ const DAY = 24 * HOUR;
  *   outcome is unknown and waits for review, and a skipped occurrence.
  * - Releases: five of the six demo repositories, one of them releasing tag last.
  * - Tokens: three, with narrow, release and read-only reach; one of them created a schedule.
+ * - Webhook: set up, its last delivery a job starting moments ago.
  */
 export function seedDemo(store: Store, fake: FakeGitHub, now: number): void {
   if (store.listSchedules().length) {
@@ -55,6 +56,9 @@ export function seedDemo(store: Store, fake: FakeGitHub, now: number): void {
     store.finishAttempt(claim.attemptId, { state: "accepted", httpStatus: 200, runId: run.id, runUrl: `${fake.url}/repos/${path}`, htmlUrl: `${fake.htmlBase ?? fake.url}/${path}` }, at);
     store.recordWorkflowStatus(claim.attemptId, outcome ? "completed" : "in_progress", outcome, at);
   };
+
+  store.setWebhookSecret(randomBytes(32).toString("base64url"), now - 9 * DAY);
+  store.recordDelivery("workflow_job", web, now - 20_000);
 
   const nightly = schedule("API nightly", api, "nightly.yml", "0 3 * * *", { suite: "full" });
   for (const [days, outcome] of [[1, "success"], [2, "failure"], [3, "success"], [4, "skipped"], [5, "success"]] as const) dispatch(nightly, days * DAY - 9 * HOUR, outcome);

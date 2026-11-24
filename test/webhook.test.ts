@@ -1,0 +1,58 @@
+import { afterEach, expect, test } from "bun:test";
+import { createHmac } from "node:crypto";
+import { OPERATOR_TOKEN, REPOS, harness, type Harness } from "./harness";
+
+let h: Harness;
+let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+afterEach(async () => {
+  await reader?.cancel();
+  reader = undefined;
+  h?.cleanup();
+});
+
+/** A delivery as GitHub sends one: the JSON body, signed with `secret`. */
+function deliver(secret: string, event: string, payload: unknown) {
+  const body = JSON.stringify(payload);
+  const signature = `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
+  return h.app.fetch(
+    new Request("http://scheduler.test/webhooks/github", { method: "POST", body, headers: { "content-type": "application/json", "x-github-event": event, "x-hub-signature-256": signature } }),
+  );
+}
+
+const job = { action: "in_progress", repository: { full_name: REPOS[0] }, workflow_job: { id: 1, status: "in_progress" } };
+
+test("a signed delivery is recorded, refreshes the all-repositories run list at once, and tells open pages", async () => {
+  h = harness();
+  const { secret } = (await h.call("POST", "/api/webhook")).body;
+  const stream = await h.app.fetch(new Request("http://scheduler.test/api/events", { headers: { authorization: `Bearer ${OPERATOR_TOKEN}` } }));
+  reader = stream.body!.getReader();
+  await reader.read(); // the retry line
+
+  // The list across repositories reuses each one's runs for a minute; a delivery about one makes it read that one again.
+  expect((await h.call("GET", "/api/runs")).body.runs).toHaveLength(0);
+  h.fake.addRun({ repository: REPOS[0], workflow: "ci.yml", event: "push", ref: "main", status: "in_progress", conclusion: null, createdAt: h.clock.now() });
+  expect((await h.call("GET", "/api/runs")).body.runs).toHaveLength(0);
+
+  expect((await deliver(secret, "workflow_job", job)).status).toBe(204);
+  expect((await h.call("GET", "/api/runs")).body.runs).toHaveLength(1);
+  expect(new TextDecoder().decode((await reader.read()).value)).toStartWith("event: change\n");
+  expect((await h.call("GET", "/api/webhook")).body).toMatchObject({ badge: { label: "Receiving" }, delivery: { at: new Date(h.clock.now()).toISOString(), event: "workflow_job", repository: REPOS[0] } });
+});
+
+test("a delivery is refused with no secret, a wrong signature, or the secret a new one replaced", async () => {
+  h = harness();
+  expect((await deliver("anything", "workflow_job", job)).status).toBe(404);
+
+  const first = (await h.call("POST", "/api/webhook")).body.secret;
+  expect((await deliver("not-the-secret", "workflow_job", job)).status).toBe(401);
+  const second = (await h.call("POST", "/api/webhook")).body.secret;
+  expect(second).not.toBe(first);
+  expect((await deliver(first, "workflow_job", job)).status).toBe(401);
+  expect((await h.call("GET", "/api/webhook")).body).toMatchObject({ badge: { label: "No delivery yet" }, delivery: null });
+});
+
+test("the webhook's secret is the operator's alone", async () => {
+  h = harness();
+  const token = (await h.call("POST", "/api/tokens", { name: "agent", repositories: null, permissions: { read: "all", runs: true, release: true } })).body.secret;
+  for (const method of ["GET", "POST"]) expect((await h.call(method, "/api/webhook", undefined, { authorization: `Bearer ${token}` })).status).toBe(403);
+});

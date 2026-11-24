@@ -1,0 +1,18 @@
+<main>
+  <div class="page">
+    <!--subnav-->
+    <div class="page-head">
+      <h2 id="webhook-heading">Webhook</h2>
+      <button type="button" id="new-secret" class="icon" aria-label="New secret" title="New secret" hidden><svg aria-hidden="true"><use href="/icons.svg#rotate-ccw"></use></svg></button>
+    </div>
+    <p id="status" role="status" aria-live="polite"></p>
+    <div id="webhook-off" class="empty" hidden>
+      <p>No webhook yet</p>
+      <button type="button" class="primary icon" data-new-secret aria-label="Make a secret" title="Make a secret"><svg aria-hidden="true"><use href="/icons.svg#plus"></use></svg></button>
+    </div>
+    <section id="webhook" aria-labelledby="webhook-heading" hidden>
+      <div class="hero" id="w-hero"></div>
+      <div id="w-facts"></div>
+    </section>
+  </div>
+</main>

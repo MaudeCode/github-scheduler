@@ -3,9 +3,9 @@
 import { installedRepositories, repositoryChoices, repositoryLink } from "./ui/repositories.js";
 import { listFilters } from "./ui/filters.js";
 import { api, following, keepAnswer, paintKept, recallAnswer, refresh, start } from "./lib/api.js";
-import { duration, plural, when } from "./lib/format.js";
+import { plural, when } from "./lib/format.js";
 import { block, detailHead, factList } from "./ui/detail.js";
-import { $, badge, button, el, githubLink, relativeEl, show, toneDot } from "./ui/elements.js";
+import { $, badge, button, durationEl, el, githubLink, relativeEl, show, toneDot } from "./ui/elements.js";
 import { runItem, skeletonItems, skeletonList } from "./ui/list.js";
 import { notify } from "./ui/notify.js";
 import { splitPage } from "./ui/split.js";
@@ -112,7 +112,7 @@ function jobSection(job) {
   const current = job.status === "completed" ? null : job.steps.find((/** @type {any} */ s) => s.status === "in_progress");
   const name = el("strong", job.name);
   if (current) name.append(el("span", current.name, "sub"));
-  head.append(...toneDot(job.badge), name, badge(job.badge), el("span", duration(job.startedAt, job.completedAt), "muted small"));
+  head.append(...toneDot(job.badge), name, badge(job.badge), durationEl(job.startedAt, job.completedAt, "muted small"));
   if (job.status === "completed") {
     head.append(
       logs.has(job.id)
@@ -132,7 +132,7 @@ function jobSection(job) {
   steps.append(
     ...job.steps.map((/** @type {any} */ s) => {
       const li = el("li");
-      li.append(...toneDot(s.badge), el("span", s.name, "label"), el("span", duration(s.startedAt, s.completedAt)));
+      li.append(...toneDot(s.badge), el("span", s.name, "label"), durationEl(s.startedAt, s.completedAt));
       return li;
     }),
   );
@@ -173,7 +173,7 @@ function renderDetail() {
     const started = el("strong");
     started.append(relativeEl(run.createdAt));
     fact("Started", [started, el("span", when(run.createdAt), "sub")]);
-    fact(run.active ? "Running for" : "Took", [duration(run.createdAt, run.active ? null : run.updatedAt)]);
+    fact(run.active ? "Running for" : "Took", [durationEl(run.createdAt, run.active ? null : run.updatedAt)]);
     if (run.attempt > 1) fact("Attempt", [String(run.attempt)]);
 
     const content = !jobs ? [skeletonList("rows", 3)] : jobs.length ? jobs.map(jobSection) : [el("p", "No jobs yet", "muted small")];

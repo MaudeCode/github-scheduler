@@ -623,7 +623,7 @@ describe("retrying a create", () => {
     const second = (await t.send("POST", "/api/schedules", { ...FIELDS, name: "Other" })).body.schedule;
     const occupying = (await t.send("POST", "/api/schedules", { ...FIELDS, name: `Mine (${second.id})` })).body.schedule;
     const db = h.app.store.db;
-    db.exec("DROP INDEX schedules_token_name; ALTER TABLE api_tokens DROP COLUMN limits; DROP TABLE release_repositories;");
+    db.exec("DROP INDEX schedules_token_name; ALTER TABLE api_tokens DROP COLUMN limits; DROP TABLE release_repositories; DROP TABLE webhook;");
     db.query("UPDATE schedules SET name = 'Mine' WHERE id = ?").run(second.id);
     db.exec("PRAGMA user_version = 3;");
 
@@ -654,6 +654,7 @@ describe("the operator", () => {
       ALTER TABLE schedules_v2 RENAME TO schedules;
       DROP TABLE IF EXISTS api_tokens;
       DROP TABLE release_repositories;
+      DROP TABLE webhook;
       PRAGMA user_version = 2;
     `);
 

@@ -188,7 +188,18 @@ const MIGRATIONS: (string | ((db: Database) => void))[] = [
   `CREATE UNIQUE INDEX schedules_token_name ON schedules (created_by_token_id, name) WHERE created_by_token_id IS NOT NULL;`,
   // The repositories the operator put on the Releases page. Names differing only in case are one repository.
   `CREATE TABLE release_repositories (repository TEXT PRIMARY KEY COLLATE NOCASE, added_at INTEGER NOT NULL);`,
+  // The GitHub App webhook's secret, which signs its deliveries, and the last delivery it signed. One row, or none while off.
+  `CREATE TABLE webhook (
+     id INTEGER PRIMARY KEY CHECK (id = 1),
+     secret TEXT NOT NULL,
+     created_at INTEGER NOT NULL,
+     delivered_at INTEGER,
+     event TEXT,
+     repository TEXT
+   );`,
 ];
+
+export type WebhookRow = { secret: string; createdAt: number; deliveredAt: number | null; event: string | null; repository: string | null };
 
 const SCHEDULE_SELECT = `SELECT s.id, s.name, s.repository, s.workflow, s.ref, s.inputs, s.cron, s.timezone, s.enabled,
   s.cursor_at AS cursorAt, s.next_run_at AS nextRunAt, s.created_at AS createdAt, s.updated_at AS updatedAt,
@@ -329,6 +340,20 @@ export class Store {
 
   removeReleaseRepository(repository: string): boolean {
     return this.db.query("DELETE FROM release_repositories WHERE repository = ?").run(repository).changes === 1;
+  }
+
+  /** The webhook's secret and its last delivery; null until a secret is made. */
+  getWebhook(): WebhookRow | null {
+    return (this.db.query("SELECT secret, created_at AS createdAt, delivered_at AS deliveredAt, event, repository FROM webhook").get() as WebhookRow | null) ?? null;
+  }
+
+  /** A new secret replaces the old one, and with it the record of deliveries signed by the old one. */
+  setWebhookSecret(secret: string, now: number): void {
+    this.db.query("INSERT OR REPLACE INTO webhook (id, secret, created_at) VALUES (1, ?, ?)").run(secret, now);
+  }
+
+  recordDelivery(event: string, repository: string | null, now: number): void {
+    this.db.query("UPDATE webhook SET delivered_at = ?, event = ?, repository = ?").run(now, event, repository);
   }
 
   revokeToken(id: number, now: number): boolean {
