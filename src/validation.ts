@@ -185,7 +185,52 @@ export function nextReleases(latest: string | null) {
   return { patch: `v${major}.${minor}.${v.pre.length ? patch : patch + 1}`, minor: `v${major}.${minor + 1}.0`, major: `v${major + 1}.0.0` };
 }
 
+export type Bump = "patch" | "minor" | "major";
+
+/** What a commit message says it is, by Conventional Commits: breaking (`type!:` or a BREAKING CHANGE footer), a feature (`feat:`), or neither. */
+function commitChange(message: string): "breaking" | "feature" | null {
+  const m = message.match(/^(\w+)(?:\([^)\n]*\))?(!)?:\s/);
+  if (m?.[2] || /^BREAKING[ -]CHANGE:\s/m.test(message)) return "breaking";
+  return m && /^feat(ure)?$/i.test(m[1]!) ? "feature" : null;
+}
+
+/**
+ * The bump the commits since `latest` call for, and why: major for a breaking change, minor for a feature, patch
+ * otherwise. Before 1.0.0 a breaking change is a minor: going to 1.0.0 is a decision, not a guess. A prerelease's
+ * patch is its own release. `total` is how many commits there are when `messages` could not list them all; then no
+ * bump is suggested.
+ */
+export function suggestRelease(latest: string | null, messages: string[], total = messages.length): { bump: Bump | null; reason: string } {
+  const v = latest ? parseVersion(latest) : null;
+  if (!v) return { bump: "minor", reason: "First release" };
+  if (v.pre.length) return { bump: "patch", reason: `Finishes ${latest}` };
+  // More commits than were listed: what they hold is not known, so nothing is suggested, and the reason says why.
+  if (total > messages.length) return { bump: null, reason: `${total} commits since ${latest}, too many to read` };
+  if (!messages.length) return { bump: "patch", reason: `Nothing new since ${latest}` };
+  const changes = messages.map(commitChange);
+  const counted = (kind: "breaking" | "feature", noun: string) => {
+    const n = changes.filter((c) => c === kind).length;
+    return n ? `${n} ${noun}${n === 1 ? "" : "s"} since ${latest}` : null;
+  };
+  const breaking = counted("breaking", "breaking change");
+  if (breaking) return { bump: v.core[0] === 0 ? "minor" : "major", reason: breaking };
+  const features = counted("feature", "feature");
+  if (features) return { bump: "minor", reason: features };
+  return { bump: "patch", reason: `No features since ${latest}` };
+}
+
 export type ReleaseFields = { repository: string; tag: string; sha: string };
+
+/** The longest an automatic patch release may wait, in days. */
+export const PATCH_AFTER_MAX_DAYS = 3650;
+
+/** How many days a repository may go without a release before a patch is cut: a whole number, or null for never. */
+export function validatePatchAfterDays(body: unknown): Validation<{ patchAfterDays: number | null }> {
+  const days = (body && typeof body === "object" ? (body as Record<string, unknown>) : {}).patchAfterDays;
+  if (days === null) return { ok: true, value: { patchAfterDays: null } };
+  if (typeof days === "number" && Number.isInteger(days) && days >= 1 && days <= PATCH_AFTER_MAX_DAYS) return { ok: true, value: { patchAfterDays: days } };
+  return { ok: false, errors: { patchAfterDays: `Enter a whole number of days from 1 to ${PATCH_AFTER_MAX_DAYS}, or turn it off` } };
+}
 
 /** The shape of a release request; whether it is the head and a later version is checked against GitHub. */
 export function validateRelease(body: unknown, canonicalRepository: (r: string) => string | null): Validation<ReleaseFields> {

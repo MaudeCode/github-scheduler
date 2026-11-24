@@ -57,9 +57,8 @@ export type ReleaseState = {
 };
 /** What a workflow file declares: a workflow_dispatch trigger, one taking `tag` and `sha` (a tag-last release), and its name. */
 type WorkflowFile = { dispatch: boolean; release: boolean; name: string | null };
-export type UnreleasedCommit = { sha: string; message: string; author: string | null; committedAt: string | null; url: string | null };
-/** How many unreleased commits are listed; the count covers them all. */
-const UNRELEASED_SHOWN = 20;
+/** `message` is the first line; `body` is all of it. */
+export type UnreleasedCommit = { sha: string; message: string; body: string; author: string | null; committedAt: string | null; url: string | null };
 export type RunFilter = { workflow?: string; branch?: string; event?: string; /** Only runs created at or after this instant. */ since?: number; limit: number };
 /** The most of a job log that is returned: its end, where a failure is. */
 export const LOG_LIMIT_BYTES = 512 * 1024;
@@ -496,30 +495,51 @@ export class GitHubClient {
     };
   }
 
-  /** How many commits `head` is ahead of `base`, and the newest of them, newest first. */
+  /** How many commits `head` is ahead of `base`, and those commits, newest first. */
   async unreleased(repository: string, base: string, head: string): Promise<{ count: number; commits: UnreleasedCommit[] }> {
     const path = `/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}`;
     type Raw = { sha: string; html_url?: string; commit: { message: string; author?: { name?: string; date?: string } } };
     const body = await this.get<{ ahead_by: number; commits?: Raw[] }>(repository, path, "Comparing commits failed", CONTENTS);
     // ponytail: GitHub lists a comparison oldest first, 250 a page; past that the newest are on a later page and only the count is exact.
-    const commits = (body.ahead_by <= 250 ? (body.commits ?? []) : []).slice(-UNRELEASED_SHOWN).reverse();
+    const commits = (body.ahead_by <= 250 ? (body.commits ?? []) : []).reverse();
     return {
       count: body.ahead_by,
-      commits: commits.map((c) => ({ sha: c.sha, message: c.commit.message.split("\n")[0]!, author: c.commit.author?.name ?? null, committedAt: c.commit.author?.date ?? null, url: c.html_url ?? null })),
+      commits: commits.map((c) => ({ sha: c.sha, message: c.commit.message.split("\n")[0]!, body: c.commit.message, author: c.commit.author?.name ?? null, committedAt: c.commit.author?.date ?? null, url: c.html_url ?? null })),
     };
   }
 
-  /** The commit a tag points at, through an annotated tag object; null when there is no such tag. */
-  async taggedCommit(repository: string, tag: string): Promise<string | null> {
-    let ref: { object: { sha: string; type: string } };
+  /** What a tag's ref points at: a commit, or an annotated tag object. Null when there is no such tag. */
+  private async tagRef(repository: string, tag: string): Promise<{ sha: string; type: string } | null> {
     try {
-      ref = await this.get(repository, `/git/ref/tags/${encodeURIComponent(tag)}`, "Reading tag failed", CONTENTS);
+      return (await this.get<{ object: { sha: string; type: string } }>(repository, `/git/ref/tags/${encodeURIComponent(tag)}`, "Reading tag failed", CONTENTS)).object;
     } catch (err) {
       if (err instanceof GitHubError && err.status === 404) return null;
       throw err;
     }
-    if (ref.object.type !== "tag") return ref.object.sha;
-    return (await this.get<{ object: { sha: string } }>(repository, `/git/tags/${ref.object.sha}`, "Reading tag failed", CONTENTS)).object.sha;
+  }
+
+  private tagObject(repository: string, sha: string) {
+    return this.get<{ object: { sha: string }; tagger?: { date?: string } }>(repository, `/git/tags/${sha}`, "Reading tag failed", CONTENTS);
+  }
+
+  /** The commit a tag points at, through an annotated tag object; null when there is no such tag. */
+  async taggedCommit(repository: string, tag: string): Promise<string | null> {
+    const ref = await this.tagRef(repository, tag);
+    if (!ref || ref.type !== "tag") return ref?.sha ?? null;
+    return (await this.tagObject(repository, ref.sha)).object.sha;
+  }
+
+  /**
+   * When a tag was made, in epoch ms: an annotated tag's own date, else its commit's. Null when there is no such tag.
+   * A lightweight tag on an older commit reads as older than it is, which only brings an automatic patch forward.
+   */
+  async taggedAt(repository: string, tag: string): Promise<number | null> {
+    const ref = await this.tagRef(repository, tag);
+    if (!ref) return null;
+    const date = async (sha: string) => (await this.get<{ commit: { committer?: { date?: string } } }>(repository, `/commits/${sha}`, "Reading the tagged commit failed", CONTENTS)).commit.committer?.date;
+    const tagged = ref.type === "tag" ? await this.tagObject(repository, ref.sha) : null;
+    const at = tagged?.tagger?.date ?? (await date(tagged?.object.sha ?? ref.sha));
+    return at ? Date.parse(at) : null;
   }
 
   /**

@@ -13,7 +13,7 @@ const DAY = 24 * HOUR;
  * - Schedules: one daily, one hourly, one weekly, and one paused.
  * - History: dispatches that succeeded, one whose workflow failed, one running now, one GitHub rejected, one whose
  *   outcome is unknown and waits for review, and a skipped occurrence.
- * - Releases: five of the six demo repositories, one of them releasing tag last.
+ * - Releases: five of the six demo repositories, one of them releasing tag last and one with an automatic patch release.
  * - Tokens: three, with narrow, release and read-only reach; one of them created a schedule.
  * - Webhook: set up, its last delivery a job starting moments ago.
  */
@@ -29,6 +29,7 @@ export function seedDemo(store: Store, fake: FakeGitHub, now: number): void {
   }
   const [api, web, mobile, site, , cli] = DEMO_REPOSITORIES as [string, string, string, string, string, string];
   for (const r of [api, web, mobile, site, cli]) store.addReleaseRepository(r, now);
+  store.setPatchAfterDays(mobile, 80); // an app whose TestFlight builds expire after 90 days
 
   // Tokens with different reach. Their secrets are random and kept nowhere, so they show on the Tokens page but sign nothing in.
   const token = (name: string, permissions: Partial<Permissions>, repositories: string[] | null, limits: TokenLimits, usedAgo: number | null) => {

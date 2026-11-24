@@ -26,7 +26,8 @@ export function mintTokenSecret(): { secret: string; hash: string } {
 export type Identity = { method: "token" } | { method: "oidc"; subject: string; name: string; email?: string; picture?: string };
 
 /** Who is calling: the operator, by bearer token or UI session, or an API token. */
-export type Principal = { kind: "operator"; via: "bearer" | "session" } | { kind: "token"; token: TokenRow };
+/** `scheduler` is the scheduler loop acting on the operator's settings, such as an automatic patch release. */
+export type Principal = { kind: "operator"; via: "bearer" | "session" | "scheduler" } | { kind: "token"; token: TokenRow };
 
 export function readCookie(req: Request, name: string): string | null {
   const cookie = req.headers.get("cookie") ?? "";

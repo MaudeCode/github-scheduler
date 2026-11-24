@@ -94,7 +94,7 @@ export class FakeGitHub {
   /** Tag refs per repository: tag name to the object it points at, a commit or an annotated tag. */
   private tagRefs = new Map<string, Map<string, { sha: string; type: "commit" | "tag" }>>();
   /** Annotated tag objects by SHA. */
-  private tagObjects = new Map<string, { tag: string; commit: string; message: string; tagger?: { name: string; email: string; date: string } }>();
+  private tagObjects = new Map<string, { tag: string; commit: string; message: string; at: number; tagger?: { name: string; email: string; date: string } }>();
   /** A job's log text by job ID, in place of the generated one. */
   readonly jobLogs = new Map<number, string>();
   /** Every request received, as "METHOD /path", in order. */
@@ -138,11 +138,12 @@ export class FakeGitHub {
   /**
    * The demo world. Every repository has the three workflows and a `main` branch, and between them they show
    * each state the UI has to draw:
-   * - `example-org/api`: released (v1.3.0, v1.4.0, whose release run passed), two commits unreleased, a failed CI
-   *   run with a long log, and a passed nightly.
+   * - `example-org/api`: released (v1.3.0, v1.4.0, whose release run passed), two commits unreleased, one of them a
+   *   feature, so a minor is suggested; a failed CI run with a long log, and a passed nightly.
    * - `example-org/web`: v2.0.0 is being released right now (its run is in progress for the next 40 seconds).
    * - `example-org/mobile`: its last release run failed, and one commit is unreleased.
    * - `acme-labs/site`: commits but no release yet, and a run on a branch with a very long name.
+   * Commits follow Conventional Commits, and each release is dated when its run was, by its tagged commit.
    * - `acme-labs/docs`: nothing but the first commit and no runs.
    * - `acme-labs/cli`: releases tag last, by dispatching its release workflow; v0.4.0 shipped, and the run for v0.5.0
    *   failed, so v0.5.0 is offered again. A commit has landed since, so two are unreleased and the failed one's is not the head.
@@ -157,10 +158,13 @@ export class FakeGitHub {
       this.setRefs(r, { defaultBranch: "main", branches: ["main", "develop"], tags: [] });
     }
 
+    /** The head so far was committed `minutes` ago, so a release tagged there is that old. */
+    const headAt = (repository: string, minutes: number) => (this.head(repository).date = ago(minutes));
+    headAt(api, 2 * 24 * 60);
     this.setRefs(api, { defaultBranch: "main", branches: ["main", "develop"], tags: ["v1.3.0", "v1.4.0"] });
     done(api, "release.yml", "push", "v1.4.0", "success", 2 * 24 * 60);
-    this.commit(api, "Show the next run in the schedule list");
-    this.commit(api, "Fix the history filter on narrow screens");
+    this.commit(api, "feat: show the next run in the schedule list", ago(20 * 60));
+    this.commit(api, "fix: keep the history filter on narrow screens", ago(3 * 60));
     done(api, "nightly.yml", "schedule", "main", "success", 20 * 60);
     const failed = done(api, "ci.yml", "push", "main", "failure", 60);
     const line = (i: number) => `2026-01-01T12:00:${String(i % 60).padStart(2, "0")}.0000000Z line ${i} of a build log that is wider than any phone screen`;
@@ -170,25 +174,27 @@ export class FakeGitHub {
     this.addRun({ repository: web, workflow: "release.yml", event: "push", ref: "v2.0.0", status: "in_progress", conclusion: null, createdAt: this.now() - 20_000 });
     done(web, "ci.yml", "push", "main", "success", 30);
 
+    headAt(mobile, 5 * 24 * 60);
     this.setRefs(mobile, { defaultBranch: "main", branches: ["main"], tags: ["v0.8.0"] });
     done(mobile, "release.yml", "push", "v0.8.0", "failure", 5 * 24 * 60);
-    this.commit(mobile, "Bump the base image");
+    this.commit(mobile, "chore: bump the base image", ago(26 * 60));
 
-    this.commit(site, "Add the pricing page");
-    this.commit(site, "Tighten the hero copy");
+    this.commit(site, "feat: add the pricing page", ago(4 * 60));
+    this.commit(site, "fix: tighten the hero copy", ago(3 * 60));
     done(site, "ci.yml", "push", "main", "success", 3 * 60);
     // A branch name longer than a list row, as dependency bots make them.
     done(site, "ci.yml", "pull_request", "fast-update/ghcr.io-example-org-github-scheduler-1.x", "success", 25);
 
     this.setWorkflows(cli, [DEMO_WORKFLOWS[0]!, TAG_LAST_RELEASE, DEMO_WORKFLOWS[2]!]);
+    headAt(cli, 3 * 24 * 60);
     this.setRefs(cli, { defaultBranch: "main", branches: ["main"], tags: ["v0.4.0"] });
     const release = (tag: string, conclusion: string, minutes: number) =>
       this.addRun({ repository: cli, workflow: "release.yml", ref: "main", inputs: { tag, sha: this.head(cli).sha }, status: "completed", conclusion, createdAt: ago(minutes) });
     release("v0.4.0", "success", 3 * 24 * 60);
-    this.commit(cli, "Add the --json flag");
+    this.commit(cli, "feat: add the --json flag", ago(2 * 60));
     release("v0.5.0", "failure", 90);
     // The branch has moved since that attempt, so its commit is no longer the head.
-    this.commit(cli, "Print the version with --version");
+    this.commit(cli, "fix: print the version with --version", ago(45));
     done(cli, "ci.yml", "push", "main", "success", 100);
   }
 
@@ -206,11 +212,11 @@ export class FakeGitHub {
     this.tagRefs.set(repository, new Map(refs.tags.map((t) => [t, { sha: head, type: "commit" as const }])));
   }
 
-  /** Add a commit to the default branch and return its SHA. */
-  commit(repository: string, message: string): string {
+  /** Add a commit to the default branch, made now or at `date`, and return its SHA. */
+  commit(repository: string, message: string, date = this.now()): string {
     const commits = this.history.get(repository) ?? [];
     const sha = createHash("sha1").update(`${repository}\n${commits.length}\n${message}`).digest("hex");
-    commits.push({ sha, message, date: this.now() });
+    commits.push({ sha, message, date });
     this.history.set(repository, commits);
     return sha;
   }
@@ -540,13 +546,15 @@ export class FakeGitHub {
       }
       if ((m = rest.match(/^git\/tags\/([0-9a-f]+)$/)) && req.method === "GET") {
         const o = this.tagObjects.get(m[1]!);
-        return o ? Response.json({ sha: m[1], tag: o.tag, message: o.message, object: { sha: o.commit, type: "commit" } }) : notFound();
+        // Like GitHub, a tag created without a tagger names the creator, dated when it was made.
+        const tagger = o?.tagger ?? { name: "github-scheduler[bot]", email: "bot@example.com", date: new Date(o?.at ?? 0).toISOString() };
+        return o ? Response.json({ sha: m[1], tag: o.tag, message: o.message, tagger, object: { sha: o.commit, type: "commit" } }) : notFound();
       }
       if (rest === "git/tags" && req.method === "POST") {
         const body = (await req.json()) as { tag: string; message: string; object: string; type: string; tagger?: { name: string; email: string; date: string } };
         if (body.type !== "commit" || !this.history.get(repository)!.some((c) => c.sha === body.object)) return Response.json({ message: "Object does not exist" }, { status: 422 });
         const sha = createHash("sha1").update(`tag ${body.tag} ${body.object} ${this.tagObjects.size}`).digest("hex");
-        this.tagObjects.set(sha, { tag: body.tag, commit: body.object, message: body.message, tagger: body.tagger });
+        this.tagObjects.set(sha, { tag: body.tag, commit: body.object, message: body.message, at: this.now(), tagger: body.tagger });
         return Response.json({ sha, tag: body.tag, message: body.message, object: { sha: body.object, type: "commit" } }, { status: 201 });
       }
       if (rest === "git/refs" && req.method === "POST") {

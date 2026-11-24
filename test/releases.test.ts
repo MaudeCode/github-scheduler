@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { loadConfig } from "../src/config";
 import { TAG_LAST_RELEASE } from "../src/fake-github";
 import { tagPayload } from "../src/signing";
-import { compareVersions, latestRelease, nextReleases, parseVersion } from "../src/validation";
+import { compareVersions, latestRelease, nextReleases, parseVersion, suggestRelease } from "../src/validation";
 import { REPOS, harness, type Harness } from "./harness";
 
 let h: Harness;
@@ -296,6 +296,112 @@ test("the Releases page lists only the repositories the operator added, and show
   h.clock.advance(61_000);
   expect((await h.call("DELETE", `/api/release-repositories?repository=${repository}`)).body.repositories).toEqual([]);
   expect((await h.call("DELETE", `/api/release-repositories?repository=${repository}`)).status).toBe(404);
+});
+
+const DAY = 24 * 60 * 60_000;
+const setPatchDays = (patchAfterDays: unknown, headers?: Record<string, string>) => h.call("PUT", `/api/release-repositories?repository=${repository}`, { patchAfterDays }, headers);
+
+/** v1.0.0 at the head, with nothing since, on the Releases page. */
+async function listedRelease() {
+  h = harness();
+  h.fake.setRefs(repository, { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0"] });
+  await h.call("POST", "/api/release-repositories", { repository });
+  return h.fake.head(repository).sha;
+}
+
+test("the automatic patch days are the operator's to set, in whole days, for a repository on the Releases page", async () => {
+  await listedRelease();
+  expect((await setPatchDays(0)).body.fields.patchAfterDays).toContain("whole number");
+  expect((await setPatchDays(1.5)).status).toBe(400);
+  const token = { authorization: `Bearer ${(await h.call("POST", "/api/tokens", { name: "releaser", permissions: { release: true }, repositories: null })).body.secret}` };
+  expect((await setPatchDays(90, token)).status).toBe(403);
+  expect((await h.call("PUT", `/api/release-repositories?repository=${REPOS[1]}`, { patchAfterDays: 90 })).status).toBe(404); // not on the page
+
+  expect((await setPatchDays(90)).body).toEqual({ repository, patchAfterDays: 90 });
+  expect((await state()).body.patch).toEqual({ afterDays: 90, dueAt: new Date(h.clock.now() + 90 * DAY).toISOString() });
+  expect((await setPatchDays(null)).body.patchAfterDays).toBeNull();
+  expect((await state()).body.patch).toBeNull();
+});
+
+test("a repository with no release in its automatic patch days gets the next patch of its head, with nothing new in it", async () => {
+  const head = await listedRelease();
+  await setPatchDays(90);
+  await h.tick();
+  h.clock.advance(89 * DAY);
+  await h.tick();
+  expect(h.fake.taggedCommit(repository, "v1.0.1")).toBeNull();
+
+  h.clock.advance(1 * DAY);
+  await h.tick();
+  expect(h.fake.taggedCommit(repository, "v1.0.1")).toBe(head);
+  // The new tag is dated now, so the next patch is 90 days off.
+  h.clock.advance(1 * DAY);
+  await h.tick();
+  expect(h.fake.taggedCommit(repository, "v1.0.2")).toBeNull();
+  expect((await state()).body.patch.dueAt).toBe(new Date(h.clock.now() + 89 * DAY).toISOString());
+
+  // Turned off, nothing more is cut however old the release gets.
+  await setPatchDays(null);
+  h.clock.advance(200 * DAY);
+  await h.tick();
+  expect(h.fake.taggedCommit(repository, "v1.0.2")).toBeNull();
+});
+
+/** A tag-last repository 90 days past its release, whose automatic patch of the unchanged head has just been started. */
+async function patchStarted() {
+  const head = await listedRelease();
+  h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
+  await setPatchDays(90);
+  h.clock.advance(90 * DAY);
+  await h.tick();
+  expect(h.fake.dispatchRequests).toEqual([{ repository, workflow: "release.yml", ref: "main", inputs: { tag: "v1.0.1", sha: head } }]);
+  return (await state()).body.attempt.run.id as number;
+}
+const patchesStarted = () => h.fake.dispatchRequests.map((d) => d.inputs.tag);
+
+test("an automatic patch whose tag carries no date of its own is not cut again the next day", async () => {
+  // The release workflow tags the unchanged head with a lightweight tag, which is dated by its 90-day-old commit.
+  const run = await patchStarted();
+  h.fake.completeRun(run);
+  expect((await state()).body.latest.tag).toBe("v1.0.1");
+  h.clock.advance(1 * DAY);
+  await h.tick();
+  expect(patchesStarted()).toEqual(["v1.0.1"]);
+  // The view dates the release by the cut, so the next patch is 90 days from it.
+  expect((await state()).body.patch.dueAt).toBe(new Date(h.clock.now() + 89 * DAY).toISOString());
+});
+
+test("an automatic patch that failed left no release, and is started again at the next check", async () => {
+  const run = await patchStarted();
+  h.fake.completeRun(run, "failure");
+  h.clock.advance(1 * DAY);
+  await h.tick();
+  expect(patchesStarted()).toEqual(["v1.0.1", "v1.0.1"]);
+});
+
+test("the release view suggests the bump the unreleased commits call for, and says when the latest release was tagged", async () => {
+  h = harness();
+  h.fake.setRefs(repository, { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0"] });
+  const suggested = async () => (await state()).body.suggested;
+  expect((await state()).body.latest.releasedAt).toBe(new Date(h.clock.now()).toISOString());
+  expect(await suggested()).toEqual({ bump: "patch", reason: "Nothing new since v1.0.0" });
+  h.fake.commit(repository, "fix: a typo");
+  h.fake.commit(repository, "Tidy up");
+  expect(await suggested()).toEqual({ bump: "patch", reason: "No features since v1.0.0" });
+  h.fake.commit(repository, "feat(ui): a new page");
+  expect(await suggested()).toEqual({ bump: "minor", reason: "1 feature since v1.0.0" });
+  // A breaking change is named by a `!` or by a footer in the body, under any type.
+  h.fake.commit(repository, "refactor: move the config\n\nBREAKING CHANGE: the old path is gone");
+  h.fake.commit(repository, "feat!: drop the v1 API");
+  expect(await suggested()).toEqual({ bump: "major", reason: "2 breaking changes since v1.0.0" });
+});
+
+test("a suggested bump never guesses a first major, starts at v0.1.0, and finishes a prerelease", () => {
+  expect(suggestRelease("v0.4.0", ["feat!: drop the old flags"])).toEqual({ bump: "minor", reason: "1 breaking change since v0.4.0" });
+  expect(suggestRelease(null, ["feat: everything"])).toEqual({ bump: "minor", reason: "First release" });
+  expect(suggestRelease("v1.1.0-rc.1", ["feat!: more"])).toEqual({ bump: "patch", reason: "Finishes v1.1.0-rc.1" });
+  // Past what one comparison lists, the commits are not all read: no bump is suggested, and the reason says why.
+  expect(suggestRelease("v1.0.0", [], 300)).toEqual({ bump: null, reason: "300 commits since v1.0.0, too many to read" });
 });
 
 test("versions order by Semantic Versioning precedence, ignoring tags that are not versions", () => {

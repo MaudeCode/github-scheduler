@@ -134,7 +134,7 @@ try {
               assert.match(ticks, /^[67]s$/, `${engine}: a running time counts up between reads of GitHub`);
             }
           }
-          if (path === "/releases") await page.locator("#release-list strong", { hasText: "v1.4" }).waitFor();
+          if (path === "/releases") await page.locator("#release-list strong", { hasText: /v1\.[45]/ }).waitFor();
           await page.screenshot({ path: `${out}/${engine}-${width}-${path.slice(1) || "schedules"}.png`, fullPage: true });
           if (path === "/history") {
             // A run number is eleven digits now; it keeps clear of the result beside it.
@@ -166,15 +166,22 @@ try {
           }
           if (path === "/releases") {
             await page.locator("#release-list a", { hasText: "api" }).click();
-            await page.locator("#d-runs h3", { hasText: "Runs for v1.4" }).waitFor();
+            await page.locator("#d-runs h3", { hasText: /Runs for v1\.[45]/ }).waitFor();
             await page.locator("#d-runs a").first().waitFor();
-            assert.equal(await page.locator("#cut-button").textContent(), `Cut ${await page.locator('code[data-tag="patch"]').textContent()}`, `${engine} ${width}: patch is the default`);
+            // The bump the commits call for is the choice. In the demo world one of api's two unreleased commits is a
+            // feature; by the time WebKit looks, Chromium has released them.
+            const suggested = (await page.locator("#h-suggested", { hasText: "suggested" }).textContent()) ?? "";
+            if (engine === "chromium") assert.equal(suggested, "Minor suggested · 1 feature since v1.4.0", `${engine} ${width}: a feature suggests a minor`);
+            const bump = suggested.split(" ")[0]?.toLowerCase();
+            assert.equal(await page.locator("#cut-button").textContent(), `Cut ${await page.locator(`code[data-tag="${bump}"]`).textContent()}`, `${engine} ${width}: the suggested bump is the default`);
             await page.locator("#f-tag").fill("v1.5.0-rc.1");
             assert.equal(await page.locator("#cut-button").textContent(), "Cut v1.5.0-rc.1", `${engine} ${width}: typing a version chooses Custom`);
             const cutButton = await page.locator("#cut-button").boundingBox();
             assert(cutButton && cutButton.x + cutButton.width <= width, `${engine} ${width}: cut button off screen`);
             assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${engine} ${width} /releases: release detail overflows`);
             await page.evaluate(() => scrollTo(0, 0));
+            // Choosing from the list fades the panes; the picture is of the page once that has ended.
+            await page.waitForFunction(() => !document.getAnimations().length);
             await page.screenshot({ path: `${out}/${engine}-${width}-release-detail.png`, fullPage: true });
             // A tag-last repository whose last version failed: the version shows as failed with its run, and comes first to cut again.
             await page.goto(origin + "/releases?repository=acme-labs/cli");
@@ -185,6 +192,22 @@ try {
             assert.equal(await page.locator("#cut-form code[data-tag]:visible, form code[data-tag]:visible").filter({ hasText: /^v0\.5\.0$/ }).count(), 1, `${engine} ${width}: the failed version is offered once`);
             assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${engine} ${width} /releases: retry overflows`);
             await page.screenshot({ path: `${out}/${engine}-${width}-release-retry.png`, fullPage: true });
+            // A repository with an automatic patch release: the hero says when it is due, and its dialog holds the days.
+            await page.goto(origin + "/releases?repository=example-org/mobile");
+            await page.locator("#d-facts dd", { hasText: "v0.8.1 in" }).waitFor();
+            await page.locator('#release-list a .mark[title="Automatic patch after 80 days"]').waitFor({ state: "attached" });
+            assert.equal(await page.locator('#d-head button.active[aria-label="Automatic patch after 80 days"]').count(), 1, `${engine} ${width}: the calendar button shows the setting is on`);
+            await page.screenshot({ path: `${out}/${engine}-${width}-release-patch-on.png`, fullPage: true });
+            await page.locator('#d-head button[aria-label="Automatic patch after 80 days"]').click();
+            assert.equal(await page.locator("#f-patch-days").inputValue(), "80", `${engine} ${width}: the dialog holds the days set`);
+            const patcher = await page.locator("#patcher").boundingBox();
+            assert(patcher && patcher.x >= 0 && patcher.x + patcher.width <= width, `${engine} ${width}: automatic patch dialog off screen`);
+            await page.screenshot({ path: `${out}/${engine}-${width}-release-patch.png` });
+            await page.keyboard.press("Escape");
+            // The filter narrows the list to the repositories with an automatic patch release.
+            await page.goto(origin + "/releases?patch=on");
+            await page.locator("#release-list a", { hasText: "mobile" }).waitFor();
+            assert.equal(await page.locator("#release-list a").count(), 1, `${engine} ${width}: the automatic patch filter lists only mobile`);
             continue;
           }
           if (path === "/runs") {
@@ -299,7 +322,7 @@ try {
         h.restart();
         await page.goto(origin + "/releases?repository=example-org/api");
         await page.locator("#d-runs a").first().waitFor();
-        assert.match(await page.locator("#d-hero .big").textContent(), /^v1\.4\.\d$/, `${engine}: a kept answer that no longer fits is replaced, not shown`);
+        assert.match(await page.locator("#d-hero .big").textContent(), /^v1\.[45]\.\d$/, `${engine}: a kept answer that no longer fits is replaced, not shown`);
         await page.goto(origin + "/runs");
         await page.locator("#run-list a").first().waitFor();
         await page.waitForFunction(() => [...document.querySelectorAll("#run-repository option")].some((o) => o.value === "example-org/api"));
@@ -308,6 +331,15 @@ try {
         console.log(`${engine}: slow GitHub shows placeholders, then content; return visits paint at once`);
       }
       if (engine === "chromium") {
+        // A version the person chose stays chosen when a refresh brings a new suggestion: only the line under the choices changes.
+        await page.goto(origin + "/releases?repository=example-org/mobile");
+        await page.locator("#h-suggested", { hasText: "Patch suggested" }).waitFor();
+        await page.locator("#cut-button:not([disabled])", { hasText: "Cut v0.8.1" }).waitFor();
+        await page.locator(".versions label", { hasText: "Major" }).click();
+        h.fake.commit("example-org/mobile", "feat: a new screen");
+        await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+        await page.locator("#h-suggested", { hasText: "Minor suggested · 1 feature since v0.8.0" }).waitFor();
+        assert.equal(await page.locator("#cut-button").textContent(), "Cut v1.0.0", `${engine}: a refresh with a new suggestion keeps the version the person chose`);
         // Add a repository, cut a release and follow the run its tag starts.
         await page.evaluate(() => localStorage.clear());
         await h.call("DELETE", "/api/release-repositories?repository=example-org/web");
@@ -321,9 +353,9 @@ try {
         await page.locator("#d-runs a").first().waitFor();
         // The site's own dialog asks first; Cancel changes nothing.
         await page.locator("#cut-button:not([disabled])").click();
-        await page.locator("#ask .dialog-head h2", { hasText: "Cut v1.4.1?" }).waitFor();
+        await page.locator("#ask .dialog-head h2", { hasText: "Cut v1.5.0?" }).waitFor();
         await page.locator("#ask .actions button", { hasText: "Cancel" }).click();
-        assert.equal(h.fake.taggedCommit("example-org/api", "v1.4.1"), null, "Cancelling the question cuts nothing");
+        assert.equal(h.fake.taggedCommit("example-org/api", "v1.5.0"), null, "Cancelling the question cuts nothing");
         await page.locator("#cut-button:not([disabled])").click();
         // What is about to be tagged is laid out to check: the repository, then the commit.
         assert.deepEqual(await page.locator("#ask .facts dt").allTextContents(), ["Repository", "Commit"], `${engine}: the question names what it tags`);
@@ -331,10 +363,10 @@ try {
         await page.screenshot({ path: `${out}/${engine}-1440-confirm.png` });
         // The demo world's tag list trails a new tag, as GitHub's can. Until it catches up the view is still the
         // release before, whose finished runs must not end the wait: the new tag's run shows without a reload.
-        await page.locator("#ask-submit", { hasText: "Cut v1.4.1" }).click();
-        await page.locator("#d-runs h3", { hasText: "Runs for v1.4.1" }).waitFor();
-        await page.locator("#d-runs a", { hasText: "v1.4.1" }).waitFor({ timeout: 25_000 });
-        assert.equal(h.fake.taggedCommit("example-org/api", "v1.4.1"), (await h.call("GET", "/api/releases?repository=example-org/api")).body.head.sha);
+        await page.locator("#ask-submit", { hasText: "Cut v1.5.0" }).click();
+        await page.locator("#d-runs h3", { hasText: "Runs for v1.5.0" }).waitFor();
+        await page.locator("#d-runs a", { hasText: "v1.5.0" }).waitFor({ timeout: 25_000 });
+        assert.equal(h.fake.taggedCommit("example-org/api", "v1.5.0"), (await h.call("GET", "/api/releases?repository=example-org/api")).body.head.sha);
         await page.screenshot({ path: `${out}/${engine}-1440-release-cut.png`, fullPage: true });
         // A tag-last repository: the page starts its release workflow and creates no tag; the workflow tags when it succeeds.
         await page.goto(origin + "/releases?repository=acme-labs/cli");

@@ -19,17 +19,19 @@
       <div id="d-back"></div>
       <div class="detail-head" id="d-head"></div>
       <div class="hero" id="d-hero"></div>
+      <div id="d-facts"></div>
       <section class="block" aria-labelledby="cut-heading">
-        <div class="block-head"><h3 id="cut-heading">Cut a release</h3></div>
+        <div class="block-head"><h3 id="cut-heading">Next release</h3></div>
         <form id="cut-form" novalidate>
           <fieldset class="versions">
             <legend class="sr-only">Version</legend>
-            <label class="check" hidden><input type="radio" name="bump" value="retry" checked data-1p-ignore /> <span>Retry</span> <code data-tag="retry"></code></label>
-            <label class="check"><input type="radio" name="bump" value="patch" data-1p-ignore /> <span>Patch</span> <code data-tag="patch"></code></label>
-            <label class="check"><input type="radio" name="bump" value="minor" data-1p-ignore /> <span>Minor</span> <code data-tag="minor"></code></label>
-            <label class="check"><input type="radio" name="bump" value="major" data-1p-ignore /> <span>Major</span> <code data-tag="major"></code></label>
-            <label class="check"><input type="radio" name="bump" value="custom" data-1p-ignore /> <span>Custom</span> <input id="f-tag" class="mono" placeholder="v1.2.3-rc.1" aria-label="Version tag" autocomplete="off" spellcheck="false" autocapitalize="off" data-1p-ignore /></label>
+            <label hidden><input type="radio" name="bump" value="retry" checked data-1p-ignore /><span>Retry</span><code data-tag="retry"></code></label>
+            <label><input type="radio" name="bump" value="patch" data-1p-ignore /><span>Patch</span><code data-tag="patch"></code></label>
+            <label><input type="radio" name="bump" value="minor" data-1p-ignore /><span>Minor</span><code data-tag="minor"></code></label>
+            <label><input type="radio" name="bump" value="major" data-1p-ignore /><span>Major</span><code data-tag="major"></code></label>
+            <label><input type="radio" name="bump" value="custom" data-1p-ignore /><span>Custom</span><input id="f-tag" class="mono" placeholder="v1.2.3-rc.1" aria-label="Version tag" autocomplete="off" spellcheck="false" autocapitalize="off" data-1p-ignore /></label>
           </fieldset>
+          <p class="muted small" id="h-suggested"></p>
           <p class="field-error" id="e-tag"></p>
           <div class="cut-actions">
             <button type="submit" class="primary" id="cut-button" disabled><svg aria-hidden="true"><use href="/icons.svg#tag"></use></svg><span>Cut release</span></button>
@@ -50,4 +52,14 @@
       <p class="field-error" id="e-repository"></p>
   </form>
 </dialog>
-  
+
+<dialog id="patcher" data-title="Automatic patch release" data-submit="Save">
+  <form novalidate>
+    <p class="muted small">When the latest release is this many days old, the next patch is cut from the head of the default branch, even with no new commits. Leave it empty to turn it off.</p>
+    <div class="limit-field">
+      <label for="f-patch-days">Days without a release</label>
+      <input id="f-patch-days" name="patchAfterDays" type="number" min="1" max="3650" step="1" inputmode="numeric" placeholder="Off" autocomplete="off" data-1p-ignore />
+    </div>
+    <p class="field-error" id="e-patchAfterDays"></p>
+  </form>
+</dialog>
