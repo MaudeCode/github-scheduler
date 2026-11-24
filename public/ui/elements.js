@@ -1,6 +1,6 @@
 // @ts-check
 // The smallest pieces every component is made of: elements, icons buttons, badges, placeholders, and updating without churn.
-import { ago, relative, runHref, when } from "../lib/format.js";
+import { ago, duration, relative, runHref, when } from "../lib/format.js";
 import { notify } from "./notify.js";
 
 /** @param {string} id */
@@ -60,12 +60,47 @@ export function agoEl(iso, className) {
   return node;
 }
 
-/** Re-render every relative time on the page once a minute, so "in 10 minutes" does not go stale between changes. */
+/**
+ * How long something took, or while `to` is null, how long it has been going: "3m 05s", counting up every second by
+ * `tick()`, so a running job's time moves between reads of GitHub.
+ * @param {string | null} from @param {string | null} [to] @param {string} [className]
+ */
+export function durationEl(from, to = null, className) {
+  const node = el("span", duration(from, to), className);
+  if (from && !to) node.dataset.since = from;
+  return node;
+}
+
+/**
+ * Keep every time on the page current: running durations each second, relative times each minute, so neither
+ * waits for the next change to move.
+ */
 export function tick() {
+  setInterval(() => {
+    for (const node of document.querySelectorAll("[data-since]")) node.textContent = duration(/** @type {HTMLElement} */ (node).dataset.since ?? null);
+  }, 1000);
   setInterval(() => {
     for (const node of document.querySelectorAll("[data-rel]")) node.textContent = relative(/** @type {HTMLElement} */ (node).dataset.rel ?? null, "upcoming" in /** @type {HTMLElement} */ (node).dataset);
     for (const node of document.querySelectorAll("[data-ago]")) node.textContent = ago(/** @type {HTMLElement} */ (node).dataset.ago ?? "");
   }, 60_000);
+}
+
+/**
+ * Copy what a field holds to the clipboard, selecting it first so it can be copied by hand if that fails. True when copied.
+ * @param {HTMLInputElement} input
+ */
+export async function copyValue(input) {
+  input.select();
+  try {
+    // The async clipboard exists only on HTTPS and localhost; plain HTTP has the selection command.
+    if (navigator.clipboard) {
+      await navigator.clipboard.writeText(input.value);
+      return true;
+    }
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  }
 }
 
 /** An icon-only button. @param {string} label its accessible name and tooltip @param {string} icon a symbol in icons.svg @param {() => Promise<void>} action @param {string} [className] */

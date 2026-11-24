@@ -1,6 +1,6 @@
 import { formatLocal } from "./cron";
 import type { WorkflowJob, WorkflowRun } from "./github";
-import type { AttemptRow, AttemptState, OccurrenceRow, ScheduleRow, Store, TokenRow } from "./store";
+import type { AttemptRow, AttemptState, OccurrenceRow, ScheduleRow, Store, TokenRow, WebhookRow } from "./store";
 import { compareVersions, parseVersion } from "./validation";
 
 /** Server-owned presentation state. The UI renders these fields and makes no status decisions. */
@@ -167,4 +167,19 @@ export function scheduleView(store: Store, s: ScheduleRow) {
 
 export function tokenView(t: TokenRow) {
   return { id: t.id, name: t.name, permissions: t.permissions, repositories: t.repositories, limits: t.limits, createdAt: iso(t.createdAt), lastUsedAt: iso(t.lastUsedAt) };
+}
+
+/** The App's events whose deliveries refresh open pages: a run's and each job's start and end. Their names as GitHub's App settings list them. */
+export const WEBHOOK_EVENTS = ["Workflow runs", "Workflow jobs"];
+
+/** The webhook as its page shows it: off, waiting for its first delivery, or receiving. */
+export function webhookView(w: WebhookRow | null) {
+  const badge = !w ? { label: "Off", tone: "neutral" as Tone } : w.deliveredAt === null ? { label: "No delivery yet", tone: "pending" as Tone } : { label: "Receiving", tone: "ok" as Tone };
+  return {
+    badge,
+    events: WEBHOOK_EVENTS,
+    secret: w?.secret ?? null,
+    createdAt: iso(w?.createdAt ?? null),
+    delivery: w?.deliveredAt ? { at: iso(w.deliveredAt), event: w.event, repository: w.repository } : null,
+  };
 }

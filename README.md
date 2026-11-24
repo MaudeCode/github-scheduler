@@ -169,7 +169,7 @@ On the History page (`/history`), an unknown attempt offers:
 
 ## API
 
-All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's session cookie with `Content-Type: application/json`), or an [API token](#api-tokens) where its permissions allow. Responses are JSON, except `/api/events`. The UI pages embed their data, so they show it without waiting for a request: `/` its schedules, `/history?schedule=<id>` the runs of that schedule, or of all of them without a valid ID, and `/tokens` the API tokens, never their secrets. Validation errors return `400` with `{"error", "fields": {"<field>": "<message>"}}`.
+All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's session cookie with `Content-Type: application/json`), or an [API token](#api-tokens) where its permissions allow. Responses are JSON, except `/api/events`. The UI pages embed their data, so they show it without waiting for a request: `/` its schedules, `/history?schedule=<id>` the runs of that schedule, or of all of them without a valid ID, `/tokens` the API tokens, never their secrets, and `/webhook` the [webhook](#webhook) with its secret. Validation errors return `400` with `{"error", "fields": {"<field>": "<message>"}}`.
 
 | Method and path | Purpose |
 |---|---|
@@ -185,7 +185,7 @@ All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's ses
 | `POST /api/schedules/:id/trigger` | Dispatch now; returns the occurrence with its attempt. An API token can get `429` from its [trigger limit](#api-tokens). |
 | `DELETE /api/schedules/:id` | Delete the schedule and its history. |
 | `GET /api/occurrences?scheduleId=&repository=&outcome=&limit=` | History, newest first (default 100, max 500), optionally of one schedule, of the schedules in one repository, and with one `outcome`: `attention` (rejected, missed, unknown, or the workflow failed), `pending` (still going) or `ok`. Each occurrence carries its `repository` and `outcome`. An outcome filter looks through the newest 500 dispatches. |
-| `GET /api/events` | Server-sent events: a `change` event after anything is written (an API write or a scheduler tick that changed state). The UI reloads its lists on each one. |
+| `GET /api/events` | Server-sent events: a `change` event after anything is written (an API write, a scheduler tick that changed state, or a [webhook delivery](#webhook)). The UI reloads its lists on each one. |
 | `POST /api/attempts/:id/reconcile` | Look for the run of an unknown or unlinked accepted attempt. |
 | `POST /api/attempts/:id/resolve` | Body `{"outcome":"not_dispatched"}` or `{"outcome":"dispatched","runId":123}`. |
 | `GET /api/runs?repository=&workflow=&branch=&event=&limit=` | Recent [workflow runs](#following-runs) of every workflow in the repository, newest first (default 30, max 100). `workflow` is a file name or ID. With no `repository`: the newest runs across every repository the caller can reach (default 50, max 100; the other filters do not apply), with `unavailable` naming any repository GitHub did not answer for. Each repository's list is then reused for a minute, or 8 seconds while a run there is in progress. Every run carries its `repository`. |
@@ -201,6 +201,9 @@ All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's ses
 | `PUT /api/tokens/:id` | Replace `name`, `permissions`, `repositories` and `limits`. Leaving `limits` out keeps the current ones. |
 | `POST /api/tokens/:id/regenerate` | Replace the secret. Returns `{token, secret}`. |
 | `DELETE /api/tokens/:id` | Revoke. |
+| `GET /api/webhook` | The [webhook](#webhook): `badge` (`Off`, `No delivery yet` or `Receiving`), the `events` to subscribe the App to, its `secret` (`null` while off), and the last `delivery` (`at`, `event`, `repository`). Operator only, like the next one. |
+| `POST /api/webhook` | Make a new secret, which turns the webhook on or replaces the old secret at once. `201` with the same shape. |
+| `POST /webhooks/github` | Where the GitHub App delivers. No auth: a delivery must carry `X-Hub-Signature-256` made with the secret. `204` when accepted, `401` for a bad signature, `404` while the webhook is off, `400` for a body that isn't JSON, `413` over 1 MB. |
 | `GET /healthz` | Liveness, no auth. |
 | `GET /readyz` | Database reachable, last tick time; no auth. |
 
@@ -214,7 +217,7 @@ curl -H "Authorization: Bearer $OPERATOR_TOKEN" -H "Content-Type: application/js
 
 ## API tokens
 
-The operator can issue any number of API tokens, so an agent gets its own credential with only the access it needs. The Tokens page (`/tokens`) creates, edits, regenerates and revokes them; the API below does the same. Use one as `Authorization: Bearer gsch_...`. A token works on `/api` and [`/mcp`](#mcp) only: it can't open a UI session or load a page, and it can't manage tokens. `/api/tokens` always returns `403` to an API token, since one that could manage tokens could grant itself anything.
+The operator can issue any number of API tokens, so an agent gets its own credential with only the access it needs. The Tokens page (**Settings → Tokens**, `/tokens`) creates, edits, regenerates and revokes them; the API below does the same. Use one as `Authorization: Bearer gsch_...`. A token works on `/api` and [`/mcp`](#mcp) only: it can't open a UI session or load a page, and it can't manage tokens. `/api/tokens` always returns `403` to an API token, since one that could manage tokens could grant itself anything.
 
 ```sh
 curl -H "Authorization: Bearer $OPERATOR_TOKEN" -H "Content-Type: application/json" \
@@ -309,9 +312,22 @@ Every list (Schedules, History, Runs, Releases) has a filter button beside its h
 
 ## Following runs
 
-The Runs page (`/runs`) follows workflow runs without leaving Scheduler: every workflow and event in every repository the GitHub App is installed on, newest first, not only the runs Scheduler dispatched. Its filter button narrows the list to one repository, to a status, or by search. Choose a run to see its status, event, branch or tag, commit and duration, and each job of its latest attempt with its steps. "Show log" loads a finished job's log, scrolled to its end. While anything shown is queued or in progress, the page reads it again every 10 seconds, and stops once everything has finished or the page is hidden. Run links on History and the schedule detail open here; "Open on GitHub" is one click away. `?repository=&run=` keeps the choice in the URL.
+The Runs page (`/runs`) follows workflow runs without leaving Scheduler: every workflow and event in every repository the GitHub App is installed on, newest first, not only the runs Scheduler dispatched. Its filter button narrows the list to one repository, to a status, or by search. Choose a run to see its status, event, branch or tag, commit and duration, and each job of its latest attempt with its steps. "Show log" loads a finished job's log, scrolled to its end. While anything shown is queued or in progress, the page reads it again every 10 seconds, and stops once everything has finished or the page is hidden. Running times (a run's, each job's and step's, and a running run's in the list) count up every second between reads. With the [webhook](#webhook) set up, a run or job starting or finishing shows at once instead of at the next read; GitHub sends no event per step, so steps still move on the 10-second read. Run links on History and the schedule detail open here; "Open on GitHub" is one click away. `?repository=&run=` keeps the choice in the URL.
 
 Runs, jobs and logs are read from GitHub on every request with the same Actions token that dispatches, so the App needs no extra permission. GitHub hands a log out as a redirect to short-lived storage; Scheduler fetches it without its token and streams it through a 512 KB tail buffer, so a long log costs no more memory than a short one. At most four logs download at once. GitHub's REST API has no log for a job still running.
+
+## Webhook
+
+Without it, open pages learn of GitHub's changes by reading again every 10 seconds. With it, the GitHub App tells Scheduler the moment a workflow run or job is queued, starts, waits for approval or finishes, and every open page reads GitHub again at once: the Runs page, and the Releases page following a release. A delivery also drops the cached runs of its repository, so the list across all repositories is current too.
+
+Set it up from **Settings → Webhook** (`/webhook`):
+
+1. Press the **+** button (Make a secret). The page shows the payload URL (this site's address plus `/webhooks/github`) and the secret, each with a copy button.
+2. In the GitHub App's settings, under **Webhook**: tick **Active**, paste the URL and the secret, and keep the content type `application/json`.
+3. Under **Permissions & events → Subscribe to events**, tick **Workflow runs** and **Workflow jobs**. The App's existing **Actions** permission covers both.
+4. Back on the Webhook page, the last delivery and its event show as soon as one arrives; GitHub's **Recent Deliveries** can send one again.
+
+GitHub must be able to reach `/webhooks/github` over the internet; the rest of the site can stay private. A new secret replaces the old one at once, so deliveries are refused (`401`) until the App has it. A delivery carries no instruction Scheduler acts on beyond reading GitHub again, so a forged one could only cost reads; the signature still keeps that from happening.
 
 ## Cutting releases
 
@@ -358,7 +374,7 @@ Copying the files directly is only safe while the service is stopped, and must i
 
 ## Live provisioning (not done by this repository)
 
-1. Create a GitHub App with repository permission **Actions: Read and write** (Metadata read is implied). Optionally add **Contents**: with **Read-only**, the schedule form lists only workflows with a `workflow_dispatch` trigger and offers branches and tags for the ref; without it, the form lists every active workflow and the ref is typed. **Read and write** also lets Scheduler [cut releases](#cutting-releases) by tag; only that uses write, with a token limited to the one repository. A [tag-last](#tag-last-releases) repository needs only Read-only, to find its release workflow; it is started like any dispatch. Dispatch never uses Contents. No webhooks or events are needed.
+1. Create a GitHub App with repository permission **Actions: Read and write** (Metadata read is implied). Optionally add **Contents**: with **Read-only**, the schedule form lists only workflows with a `workflow_dispatch` trigger and offers branches and tags for the ref; without it, the form lists every active workflow and the ref is typed. **Read and write** also lets Scheduler [cut releases](#cutting-releases) by tag; only that uses write, with a token limited to the one repository. A [tag-last](#tag-last-releases) repository needs only Read-only, to find its release workflow; it is started like any dispatch. Dispatch never uses Contents. Webhooks are optional; to have pages update the moment a run or job changes, set up the [webhook](#webhook) once the App exists.
    If a repository restricts who may create `v*` tags with a ruleset, add the App as a bypass actor on that ruleset, or cutting a release there is refused.
 2. Install it with **Only select repositories** and pick the repositories you want to schedule, then download a private key.
 3. Ensure each target workflow has an `on: workflow_dispatch` trigger with the inputs your schedules send.

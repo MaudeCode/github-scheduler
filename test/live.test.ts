@@ -144,7 +144,7 @@ test("every entry page advertises the same installable app, whose launch URL and
   }
 });
 
-test("every page has the same sidebar, marking itself as the current page", async () => {
+test("every page has the same sidebar, marking itself or its section as the current page", async () => {
   h = harness();
   const sidebar = async (path: string) => (await h.call("GET", path)).text.match(/<aside.*?<\/aside>/s)?.[0] ?? "";
   // Every link names itself, since narrow widths hide the visible label.
@@ -152,16 +152,21 @@ test("every page has the same sidebar, marking itself as the current page", asyn
   const schedules = await sidebar("/");
   expect(schedules).toContain(link("/", "Schedules", true));
   expect(schedules).toContain(link("/history", "History"));
-  expect(schedules).toContain(link("/tokens", "Tokens"));
+  // Tokens and the webhook are one entry, Settings, current on both.
+  expect(schedules).toContain(link("/tokens", "Settings"));
+  expect(schedules).not.toContain('href="/webhook"');
   expect(schedules).toContain('action="/logout"');
-  for (const path of ["/history", "/tokens"]) {
-    const page = await sidebar(path);
-    expect(page).toContain(link(path, path === "/history" ? "History" : "Tokens", true));
+  for (const [path, current, label] of [["/history", "/history", "History"], ["/tokens", "/tokens", "Settings"], ["/webhook", "/tokens", "Settings"]]) {
+    const page = await sidebar(path!);
+    expect(page).toContain(link(current!, label!, true));
     expect(page.replace(' aria-current="page"', "")).toBe(schedules.replace(' aria-current="page"', ""));
   }
+  // Each settings page has tabs for all of them, marking itself.
+  expect((await h.call("GET", "/webhook")).text).toContain('<nav class="subnav" aria-label="Settings"><a href="/tokens">Tokens</a><a href="/webhook" aria-current="page">Webhook</a></nav>');
+  expect((await h.call("GET", "/")).text).not.toContain('class="subnav"');
 });
 
-test.each(["/", "/history", "/runs", "/releases", "/tokens"])("the icons %s uses are in the page itself, so they need no request", async (path) => {
+test.each(["/", "/history", "/runs", "/releases", "/tokens", "/webhook"])("the icons %s uses are in the page itself, so they need no request", async (path) => {
   h = harness();
   const { text } = await h.call("GET", path);
   const icons = [...text.matchAll(/<use href="([^"]+)"/g)].map((m) => m[1]!);
