@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { loadConfig } from "../src/config";
 import { TAG_LAST_RELEASE } from "../src/fake-github";
 import { tagPayload } from "../src/signing";
-import { compareVersions, latestRelease, nextReleases, parseVersion } from "../src/validation";
+import { compareVersions, latestRelease, nextReleases, parseVersion, suggestRelease } from "../src/validation";
 import { REPOS, harness, type Harness } from "./harness";
 
 let h: Harness;
@@ -345,6 +345,29 @@ test("a repository with no release in its automatic patch days gets the next pat
   h.clock.advance(200 * DAY);
   await h.tick();
   expect(h.fake.taggedCommit(repository, "v1.0.2")).toBeNull();
+});
+
+test("the release view suggests the bump the unreleased commits call for, and says when the latest release was tagged", async () => {
+  h = harness();
+  h.fake.setRefs(repository, { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0"] });
+  const suggested = async () => (await state()).body.suggested;
+  expect((await state()).body.latest.releasedAt).toBe(new Date(h.clock.now()).toISOString());
+  expect(await suggested()).toEqual({ bump: "patch", reason: "Nothing new since v1.0.0" });
+  h.fake.commit(repository, "fix: a typo");
+  h.fake.commit(repository, "Tidy up");
+  expect(await suggested()).toEqual({ bump: "patch", reason: "No features since v1.0.0" });
+  h.fake.commit(repository, "feat(ui): a new page");
+  expect(await suggested()).toEqual({ bump: "minor", reason: "1 feature since v1.0.0" });
+  // A breaking change is named by a `!` or by a footer in the body, under any type.
+  h.fake.commit(repository, "refactor: move the config\n\nBREAKING CHANGE: the old path is gone");
+  h.fake.commit(repository, "feat!: drop the v1 API");
+  expect(await suggested()).toEqual({ bump: "major", reason: "2 breaking changes since v1.0.0" });
+});
+
+test("a suggested bump never guesses a first major, starts at v0.1.0, and finishes a prerelease", () => {
+  expect(suggestRelease("v0.4.0", ["feat!: drop the old flags"])).toEqual({ bump: "minor", reason: "1 breaking change since v0.4.0" });
+  expect(suggestRelease(null, ["feat: everything"])).toEqual({ bump: "minor", reason: "First release" });
+  expect(suggestRelease("v1.1.0-rc.1", ["feat!: more"])).toEqual({ bump: "patch", reason: "Finishes v1.1.0-rc.1" });
 });
 
 test("versions order by Semantic Versioning precedence, ignoring tags that are not versions", () => {

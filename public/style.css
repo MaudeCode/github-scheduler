@@ -279,15 +279,24 @@ button.icon.active { color: var(--accent); background: var(--accent-soft); }
 
 .more { display: flex; justify-content: center; padding: var(--space-5) 0; }
 
-/* Releases: the hero's tag is a link in the text colour; versions are one row each with the tag they'd cut. */
+/* Releases: the hero's tag is a link in the text colour; versions are one control of choices, each a name over the tag it would cut. */
 .hero .big a { color: inherit; text-decoration: none; }
 .hero .big a:hover { text-decoration: underline; }
-.versions { margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: var(--space-2); }
-.versions label.check { margin: 0; padding: var(--space-2) var(--space-3); border: 1px solid var(--line); border-radius: var(--radius); cursor: pointer; }
-.versions label.check:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
-.versions label.check span { font-weight: 500; }
-.versions code { margin-left: auto; color: var(--fg-muted); }
-.versions input.mono { min-width: 0; flex: 1; min-height: 28px; padding: 0 var(--space-2); font-size: var(--text-sm); }
+/* Two across in a narrow pane and one row in a wide one, never three and one left over. */
+#cut-form { container-type: inline-size; }
+.versions { margin: 0; max-width: 600px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); }
+@container (min-width: 520px) { .versions { grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); } }
+.versions label { position: relative; display: grid; gap: 2px; margin: 0; padding: var(--space-2) var(--space-3); border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--bg-raised); font-size: var(--text-sm); font-weight: 500; color: var(--fg-muted); cursor: pointer; }
+.versions label[hidden] { display: none; }
+.versions label:hover { border-color: var(--fg-muted); }
+.versions label:has(input:checked) { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); background: var(--accent-soft); color: var(--fg); }
+.versions label:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* The radio is the label itself: it stays in the tab order and is not drawn. */
+.versions input[type="radio"] { position: absolute; opacity: 0; pointer-events: none; }
+.versions code, .versions input.mono { min-height: 22px; font-size: var(--text-md); font-weight: 400; color: inherit; }
+.versions input.mono { width: 100%; min-width: 0; padding: 0; border: 0; border-radius: 0; background: transparent; outline: 0; box-shadow: none; }
+.versions label:has(input:checked) code, .versions label:has(input:checked) input.mono { color: var(--fg); font-weight: 500; }
+#h-suggested { min-height: 1lh; margin: var(--space-2) 0 0; }
 .cut-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2) var(--space-3); margin-top: var(--space-3); }
 .pick-list.flush { padding: 0; }
 /* The text lines up with the pane's edge; the row's highlight still reaches past it on both sides. */

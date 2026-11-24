@@ -6,11 +6,11 @@
 import { confirmAction } from "./ui/confirm.js";
 import { listFilters } from "./ui/filters.js";
 import { splitPage } from "./ui/split.js";
-import { block, detailHead, hero } from "./ui/detail.js";
+import { block, detailHead, factList, hero } from "./ui/detail.js";
 import { api, following, keepAnswer, paintKept, recallAnswer, refresh, start } from "./lib/api.js";
-import { plural, repositoryName, repositoryOwner, sameName } from "./lib/format.js";
+import { plural, repositoryName, repositoryOwner, runHref, sameName } from "./lib/format.js";
 import { formDialog } from "./ui/dialog.js";
-import { $, bone, button, el, externalLink, githubLink, relativeEl, show, showCount } from "./ui/elements.js";
+import { $, badge, bone, button, el, externalLink, githubLink, relativeEl, show, showCount } from "./ui/elements.js";
 import { pickItem, runItem, skeletonList } from "./ui/list.js";
 import { notify } from "./ui/notify.js";
 import { repositoryPicker } from "./ui/repositories.js";
@@ -21,6 +21,9 @@ const cutButton = /** @type {HTMLButtonElement} */ ($("cut-button"));
 const retry = /** @type {HTMLInputElement} */ (form.querySelector('input[value="retry"]'));
 /** The failed version Retry was last made the choice for. */
 let offeredRetry = "";
+/** The suggested bump last made the choice, with the repository and release it was for. */
+let offeredSuggestion = "";
+const BUMPS = /** @type {Record<string, string>} */ ({ patch: "Patch", minor: "Minor", major: "Major" });
 /** Each repository's last answer, so the next visit paints at once. */
 const KEPT = "releases.views";
 /** After a cut, how long to keep reading until GitHub has started the tag's runs. */
@@ -108,7 +111,7 @@ const split = splitPage({
   render,
   changed() {
     awaited = { tag: "", until: 0, after: null };
-    form.reset();
+    resetForm();
     $("e-tag").textContent = "";
     void refresh();
   },
@@ -127,6 +130,12 @@ function chosenTag() {
   return bump === "custom" ? customTag.value.trim() : (choices(view())[String(bump)] ?? "");
 }
 
+/** Back to no choice of the person's, so the suggestion is made the choice again. */
+function resetForm() {
+  form.reset();
+  offeredSuggestion = "";
+}
+
 function syncForm() {
   const v = view();
   // Retry comes first and is the default while there is a failed version; otherwise Patch is.
@@ -141,6 +150,11 @@ function syncForm() {
   // the person's, and a refresh leaves it alone.
   if (failedTag(v) && failedTag(v) !== offeredRetry) retry.checked = true;
   if (v) offeredRetry = failedTag(v);
+  // Likewise the bump the commits call for: the choice once per release, unless a failed version is waiting.
+  const suggestion = v?.suggested && !failedTag(v) ? `${split.selected} ${v.latest?.tag} ${v.suggested.bump}` : "";
+  if (suggestion && suggestion !== offeredSuggestion) /** @type {HTMLInputElement} */ (form.querySelector(`input[value="${v.suggested.bump}"]`)).checked = true;
+  if (v) offeredSuggestion = suggestion;
+  $("h-suggested").textContent = suggestion ? `${BUMPS[v.suggested.bump]} suggested · ${v.suggested.reason}` : failedTag(v) ? `Retry suggested · ${v.attempt.badge.label}` : "";
   for (const code of form.querySelectorAll("code[data-tag]")) code.textContent = choices(v)[/** @type {HTMLElement} */ (code).dataset.tag ?? ""] ?? "";
   const tag = chosenTag();
   /** @type {HTMLElement} */ (cutButton.querySelector("span")).textContent = cutting ? `Cutting ${cutting}…` : tag ? `Cut ${tag}` : "Cut release";
@@ -202,13 +216,34 @@ function renderDetail() {
     return [...detailHead(repositoryName(repository), `${repositoryOwner(repository)}${v ? ` · ${v.defaultBranch}` : ""}`, ...(v ? [githubLink(v.htmlUrl)] : []), patch, remove).children];
   });
 
-  show($("d-hero"), [repository, v?.latest, v?.unreleased, v?.defaultBranch, v?.patch, error], () => {
+  show($("d-hero"), [repository, v?.latest, v?.unreleased, v?.defaultBranch, error], () => {
     if (!v && error) return [el("p", error, "error")];
-    if (!v) return hero("Latest release", bone("w1"), "");
-    const sub = !v.latest ? `Nothing has been released from ${v.defaultBranch}.` : v.unreleased ? `${plural(v.unreleased, "commit")} on ${v.defaultBranch} since` : `${v.defaultBranch} is released`;
-    const patch = v.patch && el("p", undefined, "muted small");
-    if (patch) patch.append(...(v.patch.dueAt ? [`Automatic patch ${v.next.patch} `, relativeEl(v.patch.dueAt, true)] : [`Automatic patch after ${plural(v.patch.afterDays, "day")}, from the first release`]));
-    return [...hero("Latest release", v.latest ? externalLink(v.latest.url, v.latest.tag) : "None yet", sub, { off: !v.latest }), ...(patch ? [patch] : []), ...(error ? [el("p", error, "error small")] : [])];
+    if (!v) return hero("Latest release", bone("w1"), [bone("w3")]);
+    const since = v.unreleased ? `${plural(v.unreleased, "commit")} on ${v.defaultBranch} since` : `${v.defaultBranch} is released`;
+    const sub = !v.latest ? `Nothing has been released from ${v.defaultBranch}` : v.latest.releasedAt ? [relativeEl(v.latest.releasedAt), ` · ${since}`] : since;
+    return [...hero("Latest release", v.latest ? externalLink(v.latest.url, v.latest.tag) : "None yet", sub, { off: !v.latest }), ...(error ? [el("p", error, "error small")] : [])];
+  });
+
+  show($("d-facts"), [repository, Boolean(v), error, releaseStatus(v), v?.attempt?.run.id ?? v?.runs[0]?.id, v?.patch, v?.next?.patch, v?.head, v?.defaultBranch], () => {
+    if (!v && error) return [];
+    const { facts, fact } = factList();
+    if (!v) {
+      facts.ariaBusy = "true";
+      for (const term of ["Release run", "Automatic patch", "Head"]) fact(term, [bone("w2")]);
+      return [facts];
+    }
+    // How the latest release went, or a tag-last version on its way or failed; the badge opens that run.
+    const run = v.attempt?.run ?? v.runs[0];
+    const went = el("a");
+    if (run) {
+      went.href = runHref(repository, run.id);
+      went.append(badge(releaseStatus(v)));
+    }
+    fact("Release run", [run ? went : "—"]);
+    const patch = !v.patch ? "Off" : v.patch.dueAt ? [el("code", v.next.patch), " ", relativeEl(v.patch.dueAt, true)] : `After ${plural(v.patch.afterDays, "day")}, from the first release`;
+    fact("Automatic patch", [patch].flat(), v.patch ? "" : "muted");
+    fact(`Head of ${v.defaultBranch}`, [v.head.url ? externalLink(v.head.url, v.head.sha.slice(0, 7)) : el("code", v.head.sha.slice(0, 7)), ...(v.head.committedAt ? [" · ", relativeEl(v.head.committedAt)] : [])]);
+    return [facts];
   });
 
   show($("d-commits"), [repository, v?.commits, v?.unreleased, v?.compareUrl, v?.latest, v?.head, v?.mode, cutting, fresh()], () => {
@@ -315,7 +350,7 @@ async function cut(at) {
     const { release } = await api("POST", "/api/releases", { repository, tag, sha: at.sha });
     notify(dispatch ? `Started the release of ${release.tag} in ${repository}` : `Tagged ${release.tag} in ${repository}`);
     awaited = { tag: release.tag, until: Date.now() + AWAIT_RUNS_MS, after: v.attempt?.tag === release.tag ? v.attempt.run.id : null };
-    form.reset();
+    resetForm();
   } catch (err) {
     const fields = /** @type {any} */ (err).data?.fields;
     if (fields?.tag || fields?.sha) $("e-tag").textContent = fields.tag ?? fields.sha;
@@ -390,7 +425,11 @@ paintKept(split.render, () => {
 });
 // Not left to the event stream's first connection, which a proxy can hold up.
 void refresh();
-form.addEventListener("change", syncForm);
+form.addEventListener("change", (e) => {
+  // Choosing Custom is choosing to type one.
+  if (/** @type {HTMLInputElement} */ (e.target).value === "custom" && e.target !== customTag) customTag.focus();
+  syncForm();
+});
 customTag.addEventListener("input", syncForm);
 customTag.addEventListener("focus", () => {
   /** @type {HTMLInputElement} */ (form.querySelector('input[value="custom"]')).checked = true;

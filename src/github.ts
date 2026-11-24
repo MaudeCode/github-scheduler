@@ -57,9 +57,8 @@ export type ReleaseState = {
 };
 /** What a workflow file declares: a workflow_dispatch trigger, one taking `tag` and `sha` (a tag-last release), and its name. */
 type WorkflowFile = { dispatch: boolean; release: boolean; name: string | null };
-export type UnreleasedCommit = { sha: string; message: string; author: string | null; committedAt: string | null; url: string | null };
-/** How many unreleased commits are listed; the count covers them all. */
-const UNRELEASED_SHOWN = 20;
+/** `message` is the first line; `body` is all of it. */
+export type UnreleasedCommit = { sha: string; message: string; body: string; author: string | null; committedAt: string | null; url: string | null };
 export type RunFilter = { workflow?: string; branch?: string; event?: string; /** Only runs created at or after this instant. */ since?: number; limit: number };
 /** The most of a job log that is returned: its end, where a failure is. */
 export const LOG_LIMIT_BYTES = 512 * 1024;
@@ -496,16 +495,16 @@ export class GitHubClient {
     };
   }
 
-  /** How many commits `head` is ahead of `base`, and the newest of them, newest first. */
+  /** How many commits `head` is ahead of `base`, and those commits, newest first. */
   async unreleased(repository: string, base: string, head: string): Promise<{ count: number; commits: UnreleasedCommit[] }> {
     const path = `/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}`;
     type Raw = { sha: string; html_url?: string; commit: { message: string; author?: { name?: string; date?: string } } };
     const body = await this.get<{ ahead_by: number; commits?: Raw[] }>(repository, path, "Comparing commits failed", CONTENTS);
     // ponytail: GitHub lists a comparison oldest first, 250 a page; past that the newest are on a later page and only the count is exact.
-    const commits = (body.ahead_by <= 250 ? (body.commits ?? []) : []).slice(-UNRELEASED_SHOWN).reverse();
+    const commits = (body.ahead_by <= 250 ? (body.commits ?? []) : []).reverse();
     return {
       count: body.ahead_by,
-      commits: commits.map((c) => ({ sha: c.sha, message: c.commit.message.split("\n")[0]!, author: c.commit.author?.name ?? null, committedAt: c.commit.author?.date ?? null, url: c.html_url ?? null })),
+      commits: commits.map((c) => ({ sha: c.sha, message: c.commit.message.split("\n")[0]!, body: c.commit.message, author: c.commit.author?.name ?? null, committedAt: c.commit.author?.date ?? null, url: c.html_url ?? null })),
     };
   }
 

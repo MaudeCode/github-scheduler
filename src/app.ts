@@ -11,7 +11,7 @@ import { OUTCOMES, jobView, occurrenceViews, releaseAttempt, releaseRunTag, runV
 import { TIME_ZONES, occurrences, parseCron, runsCloserThan } from "./cron";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
 import { Store, type Permissions, type ScheduleFields, type ScheduleRow, type TokenRow } from "./store";
-import { compareVersions, latestRelease, nextReleases, parseVersion, validatePatchAfterDays, validateRelease, validateSchedule, validateTiming, validateToken, workflowReference, type ReleaseFields, type Validation } from "./validation";
+import { compareVersions, latestRelease, nextReleases, parseVersion, suggestRelease, validatePatchAfterDays, validateRelease, validateSchedule, validateTiming, validateToken, workflowReference, type ReleaseFields, type Validation } from "./validation";
 
 const PUBLIC_DIR = join(import.meta.dir, "..", "public");
 /**
@@ -96,6 +96,8 @@ const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
 /** How often a repository with an automatic patch release is checked, and so how soon a failed one is tried again. */
 const PATCH_CHECK_MS = DAY;
+/** How many unreleased commits a release view lists; its count and its suggested version cover them all. */
+const UNRELEASED_SHOWN = 20;
 const SCHEDULER: Principal = { kind: "operator", via: "scheduler" };
 const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 /** A schedule's fields, for comparing with a validated body. */
@@ -275,6 +277,15 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return { repository: null, runs: runs.slice(0, limit), unavailable };
   }
 
+  /** When each release was tagged, by repository and tag. A tag does not move, so its date is read once. */
+  const releaseDates = new Map<string, number>();
+  async function releasedAt(repository: string, tag: string): Promise<number | null> {
+    const key = `${repository.toLowerCase()} ${tag}`;
+    const at = releaseDates.get(key) ?? (await fromGitHub("the release's date", () => github.taggedAt(repository, tag)));
+    if (at !== null) releaseDates.set(key, at);
+    return at;
+  }
+
   /** A dispatch repository's release runs, newest first. Each names its version in its title. */
   // A release is a dispatch of its workflow. Asking for those alone, a full page of them, keeps a release that is
   // still running in view when the workflow also runs for pushes or pull requests.
@@ -289,12 +300,12 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     const state = await fromGitHub("the repository's releases", () => github.releaseState(repository));
     const latest = latestRelease(state.tags);
     const patchAfterDays = store.patchAfterDays(repository);
-    const [unreleased, runs, releasedAt] = await Promise.all([
+    const [unreleased, runs, released] = await Promise.all([
       latest ? fromGitHub("unreleased commits", () => github.unreleased(repository, latest, state.head.sha)) : null,
       state.workflow
         ? releaseRuns(repository, state.workflow)
         : latest ? fromGitHub("the release's runs", () => github.listRuns(repository, { branch: latest, event: "push", limit: 10 })) : [],
-      latest && patchAfterDays ? fromGitHub("the release's date", () => github.taggedAt(repository, latest)) : null,
+      latest ? releasedAt(repository, latest) : null,
     ]);
     return remember("release", repository, {
       repository,
@@ -303,14 +314,16 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       htmlUrl: state.htmlUrl,
       defaultBranch: state.defaultBranch,
       head: state.head,
-      latest: latest && { tag: latest, url: `${state.htmlUrl}/releases/tag/${encodeURIComponent(latest)}` },
+      latest: latest && { tag: latest, url: `${state.htmlUrl}/releases/tag/${encodeURIComponent(latest)}`, releasedAt: released === null ? null : new Date(released).toISOString() },
       unreleased: unreleased && unreleased.count,
-      commits: unreleased?.commits ?? [],
+      commits: (unreleased?.commits ?? []).slice(0, UNRELEASED_SHOWN).map(({ body: _, ...c }) => c),
       compareUrl: latest && `${state.htmlUrl}/compare/${encodeURIComponent(latest)}...${state.head.sha}`,
       next: nextReleases(latest),
+      // Which of them the commits since the latest release call for, by their Conventional Commits types.
+      suggested: suggestRelease(latest, (unreleased?.commits ?? []).map((c) => c.body)),
       // The operator's automatic patch release: the days allowed without one, and when the next is due. A repository
       // with no release yet has nothing to patch, so none is due.
-      patch: patchAfterDays && { afterDays: patchAfterDays, dueAt: releasedAt === null ? null : new Date(releasedAt + patchAfterDays * DAY).toISOString() },
+      patch: patchAfterDays && { afterDays: patchAfterDays, dueAt: released === null ? null : new Date(released + patchAfterDays * DAY).toISOString() },
       runs: (state.workflow ? runs.filter((r) => latest !== null && releaseRunTag(r) === latest) : runs).map((r) => runView(r, repository)),
     });
   }
@@ -372,8 +385,9 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         const state = await github.releaseState(repository);
         const latest = latestRelease(state.tags);
         if (!latest) continue;
-        const releasedAt = await github.taggedAt(repository, latest);
-        if (releasedAt !== null && now() - releasedAt < days * DAY) continue;
+        // Read fresh, not from the kept dates: this is what decides a release.
+        const tagged = await github.taggedAt(repository, latest);
+        if (tagged !== null && now() - tagged < days * DAY) continue;
         // ponytail: a tag-last release of another version still running is not waited for; its tag makes this patch's preflight refuse it, and the next check cuts after it.
         await cutRelease(SCHEDULER, { repository, tag: nextReleases(latest).patch, sha: state.head.sha });
       } catch (err) {
