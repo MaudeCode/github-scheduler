@@ -9,6 +9,7 @@ import { createMcp } from "./mcp";
 import { CALLBACK_PATH, Oidc } from "./oidc";
 import { OUTCOMES, jobView, occurrenceViews, releaseAttempt, releaseRunTag, runView, scheduleView, tokenView, webhookView, type Outcome } from "./projection";
 import { TIME_ZONES, occurrences, parseCron, runsCloserThan } from "./cron";
+import { CowtailNotifier } from "./notify";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
 import { Store, type Permissions, type ScheduleFields, type ScheduleRow, type TokenRow } from "./store";
 import { compareVersions, latestRelease, nextReleases, parseVersion, suggestRelease, validatePatchAfterDays, validateRelease, validateSchedule, validateTiming, validateToken, workflowReference, type ReleaseFields, type Validation } from "./validation";
@@ -79,7 +80,7 @@ function sessionView(identity: Identity) {
 /** The first letters of up to two words of a name, for someone with no picture. */
 const initials = (name: string) => (name.match(/\p{L}+/gu) ?? []).slice(0, 2).map((w) => w[0]!.toUpperCase()).join("");
 
-export type AppOptions = { config: Config; now?: () => number; log?: Logger };
+export type AppOptions = { config: Config; now?: () => number; log?: Logger; /** How Cowtail is reached; tests record requests here. */ fetch?: typeof fetch };
 export type App = ReturnType<typeof createApp>;
 
 class HttpError extends Error {
@@ -179,10 +180,14 @@ function authorize(principal: Principal, actions: Action | Action[], schedule?: 
   if (!scopes.some((s) => covers(s, token, schedule))) throw denied;
 }
 
-export function createApp({ config, now = Date.now, log = new Logger(undefined, now) }: AppOptions) {
+export function createApp({ config, now = Date.now, log = new Logger(undefined, now), fetch: cowtailFetch }: AppOptions) {
   log.addSecret(config.operatorToken);
   log.addSecret(config.github.privateKey);
   const store = new Store(config.dbPath);
+  if (config.cowtail) {
+    log.addSecret(config.cowtail.token);
+    store.onOutcome = new CowtailNotifier(config.cowtail, log, cowtailFetch).notify;
+  }
   const webhookSecret = store.getWebhook()?.secret;
   if (webhookSecret) log.addSecret(webhookSecret);
   const github = new GitHubClient({ ...config.github, timeoutMs: config.dispatchTimeoutMs, now, log });

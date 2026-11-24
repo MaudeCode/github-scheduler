@@ -99,9 +99,24 @@ Every secret can be given directly or as `<NAME>_FILE` pointing at a file.
 | `OIDC_CLIENT_ID` | — | Client ID registered with the provider. |
 | `OIDC_CLIENT_SECRET` / `_FILE` | — | Client secret (confidential client). |
 | `OIDC_ALLOWED_GROUPS` | — | Comma-separated groups. Only users whose `groups` claim contains one of them can sign in. |
-| `PUBLIC_URL` | — | External base URL, e.g. `https://scheduler.example.com`. The redirect URI is `PUBLIC_URL/auth/oidc/callback`. |
+| `PUBLIC_URL` | — | External base URL, e.g. `https://scheduler.example.com`. The redirect URI is `PUBLIC_URL/auth/oidc/callback`, and Cowtail notifications link back to it. |
+| `COWTAIL_URL` | unset | Cowtail's base URL, e.g. `https://cowtail.example.com`. With `COWTAIL_TOKEN`, it turns on [notifications](#notifications). Set both or neither. |
+| `COWTAIL_TOKEN` / `_FILE` | — | The Cowtail source token Scheduler posts with (`cowtail sources add github-scheduler`). Required with `COWTAIL_URL`. |
 
-Logs are JSON lines on stdout. Registered secrets (operator token, private key, App JWTs, installation tokens, OIDC client secret), anything shaped like an API token secret, and credential-named fields are redacted before writing.
+Logs are JSON lines on stdout. Registered secrets (operator token, private key, App JWTs, installation tokens, OIDC client secret, Cowtail token), anything shaped like an API token secret, and credential-named fields are redacted before writing.
+
+### Notifications
+
+With `COWTAIL_URL` and `COWTAIL_TOKEN` set, Scheduler posts an item to Cowtail (`POST /api/items`) when a scheduled workflow goes wrong:
+
+| When | Kind | Urgency | Title |
+| --- | --- | --- | --- |
+| GitHub rejects a dispatch, or it is never sent | `failure` | `today` | `<schedule> did not start`, with the error |
+| A dispatch's outcome is unknown and waits for review on History | `question` | `today` | `<schedule> needs review` |
+| An occurrence passes its 30-minute catch-up window without a dispatch, including runs due while the service was down | `fyi` | `whenever` | `<schedule> missed a run`, or `missed N runs` for several at once |
+| A dispatched run completes with a conclusion other than `success`, `skipped` or `neutral` | `failure` | `today` | `<schedule> <conclusion>` |
+
+Each item links to the GitHub run when there is one, and to the schedule (or, for a review, its History) when `PUBLIC_URL` is set. Its context names the repository, workflow and schedule, and its `dedupeKey` (`github-scheduler:<type>:<id>`) folds the retries of one occurrence into one item. Successful runs, rate-limited dispatches and the runs a paused schedule skips post nothing. Posting never holds up or fails the scheduler: a request that Cowtail refuses or that takes over 10 seconds is logged, without the token, and dropped.
 
 ## Signing in
 

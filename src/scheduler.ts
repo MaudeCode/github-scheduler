@@ -156,7 +156,7 @@ export class Scheduler {
         const occurrence = this.store.insertOccurrence(id, "scheduled", latest, "claimed", now);
         if (occurrence !== null) claim = this.store.beginAttempt(occurrence, now);
       }
-      for (const t of due) this.store.insertOccurrence(id, "scheduled", t, "skipped", now);
+      this.store.skipOccurrences(id, due, total, now);
       if (total > 0) {
         this.log.warn("Skipped missed occurrences", {
           scheduleId: id,

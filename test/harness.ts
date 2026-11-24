@@ -29,7 +29,7 @@ export class Clock {
 export type Harness = Awaited<ReturnType<typeof harness>>;
 
 /** A disposable database, a fake GitHub API, and a running app wired to both. */
-export function harness(opts: { start?: string; realTime?: boolean; repositories?: string[]; env?: Record<string, string>; /** Use the demo world (`FakeGitHub.demo`) and its Releases list. */ demo?: boolean } = {}) {
+export function harness(opts: { start?: string; realTime?: boolean; repositories?: string[]; env?: Record<string, string>; /** Use the demo world (`FakeGitHub.demo`) and its Releases list. */ demo?: boolean; /** Reaches Cowtail. */ fetch?: typeof fetch } = {}) {
   const clock = new Clock(opts.start ?? "2026-11-02T12:00:00Z");
   const now = opts.realTime ? Date.now : clock.now;
   const repositories = opts.repositories ?? REPOS;
@@ -48,7 +48,7 @@ export function harness(opts: { start?: string; realTime?: boolean; repositories
   };
   const apps: App[] = [];
   const start = (overrides: Record<string, string> = {}) => {
-    const app = createApp({ config: loadConfig({ ...env, ...overrides }), now, log: new Logger((l) => logs.push(l), now) });
+    const app = createApp({ config: loadConfig({ ...env, ...overrides }), now, log: new Logger((l) => logs.push(l), now), fetch: opts.fetch });
     apps.push(app);
     return app;
   };
