@@ -218,6 +218,7 @@ try {
           }
           if (path === "/webhook") {
             // The URL and secret to give GitHub, each with its copy button, whole on the narrowest screen.
+            assert.equal(await page.locator("#w-hero .sub a").getAttribute("href"), "/runs?repository=example-org%2Fweb", `${engine} ${width}: the last delivery links its repository`);
             assert.equal(await page.locator("#w-facts .copy-field button").count(), 2, `${engine} ${width}: the URL and the secret can be copied`);
             assert(await page.locator("#w-facts .copy-field").evaluateAll(fields => fields.every(f => f.getBoundingClientRect().right <= innerWidth)), `${engine} ${width}: a copy field runs off the screen`);
             continue;

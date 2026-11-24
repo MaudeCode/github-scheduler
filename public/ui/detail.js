@@ -37,9 +37,14 @@ export function detailHead(title, sub, ...actions) {
   return head;
 }
 
-/** The one big thing a detail pane is about: a label, the value at hero size, and a line under it. @param {string} label @param {Node | string} big @param {string} sub @param {{ off?: boolean }} [options] off: the value is absent (paused, none yet) */
+/**
+ * The one big thing a detail pane is about: a label, the value at hero size, and a line under it, which may hold links.
+ * @param {string} label @param {Node | string} big @param {string | (Node | string)[]} sub @param {{ off?: boolean }} [options] off: the value is absent (paused, none yet)
+ */
 export function hero(label, big, sub, { off = false } = {}) {
   const value = el("div", undefined, off ? "big off" : "big");
   value.append(big);
-  return [el("h3", label), value, el("span", sub, "sub")];
+  const line = el("span", undefined, "sub");
+  line.append(...[sub].flat());
+  return [el("h3", label), value, line];
 }

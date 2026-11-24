@@ -6,6 +6,7 @@ import { factList, hero } from "./ui/detail.js";
 import { api, start } from "./lib/api.js";
 import { $, badge, button, copyValue, el, relativeEl, show } from "./ui/elements.js";
 import { notify } from "./ui/notify.js";
+import { repositoryLink } from "./ui/repositories.js";
 
 /** @type {{ badge: { label: string, tone: string }, events: string[], secret: string | null, delivery: { at: string, event: string, repository: string | null } | null }} */
 let webhook;
@@ -37,7 +38,7 @@ function render() {
     hero(
       "Last delivery",
       delivery ? relativeEl(delivery.at) : "None yet",
-      delivery ? `${delivery.event}${delivery.repository ? ` from ${delivery.repository}` : ""}` : "Give the GitHub App this URL and secret",
+      delivery ? [delivery.event, ...(delivery.repository ? [" from ", repositoryLink(delivery.repository)] : [])] : "Give the GitHub App this URL and secret",
       { off: !delivery },
     ),
   );

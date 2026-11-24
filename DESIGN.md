@@ -104,7 +104,7 @@ A split page. The list is a `.pick-list` of tokens: a dot (green once used), the
 
 ## Webhook page
 
-A plain page under Settings. Off, it is the empty state: "No webhook yet" and the accent "+" that makes a secret. On: the `hero` (Last delivery, its relative time at hero size, the event and repository under it; "None yet" in faint until one arrives), then `.facts`: Status (badge from the server), Content type, and across the row the Payload URL and the Secret as `.copy-field`s (a read-only mono input and a copy icon button), and the Events to subscribe to as chips. The heading's icon button makes a new secret, after a danger confirmation. The payload URL is this page's origin plus the path the server gives.
+A plain page under Settings. Off, it is the empty state: "No webhook yet" and the accent "+" that makes a secret. On: the `hero` (Last delivery, its relative time at hero size, the event and its repository as a `repositoryLink` under it; "None yet" in faint until one arrives), then `.facts`: Status (badge from the server), Content type, and across the row the Payload URL and the Secret as `.copy-field`s (a read-only mono input and a copy icon button), and the Events to subscribe to as chips. The heading's icon button makes a new secret, after a danger confirmation. The payload URL is this page's origin plus the path the server gives.
 
 ## Timeline
 
