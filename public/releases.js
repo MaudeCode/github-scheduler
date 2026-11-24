@@ -73,6 +73,16 @@ const filters = listFilters({
         { value: "none", label: "No release yet" },
       ],
     },
+    {
+      key: "patch",
+      label: "Automatic patch",
+      kind: "select",
+      any: "On or off",
+      options: [
+        { value: "on", label: "On" },
+        { value: "off", label: "Off" },
+      ],
+    },
     { key: "q", label: "Search", kind: "search", placeholder: "Repository or organization" },
   ],
   sync: () => split.syncUrl(),
@@ -82,11 +92,14 @@ const filters = listFilters({
   },
 });
 
-/** Keep the choice among what is shown. A status can only be judged once a repository has been read, so until then a choice is kept. */
-const settle = () => split.settle(shown(), !filters.values.status || repositories.every((r) => views[r]));
+/** Keep the choice among what is shown. A status or automatic patch can only be judged once a repository has been read, so until then a choice is kept. */
+const settle = () => split.settle(shown(), (!filters.values.status && !filters.values.patch) || repositories.every((r) => views[r]));
 
-/** The listed repositories with the chosen status whose name contains the search text. */
-const shown = () => repositories.filter((r) => (!filters.values.status || STATUSES[filters.values.status]?.(views[r])) && filters.matches(r));
+/** Whether a repository's automatic patch release is as the filter asks. @param {any} v */
+const patchMatches = (v) => !filters.values.patch || Boolean(v && (filters.values.patch === "on") === Boolean(v.patch));
+
+/** The listed repositories with the chosen status and automatic patch whose name contains the search text. */
+const shown = () => repositories.filter((r) => (!filters.values.status || STATUSES[filters.values.status]?.(views[r])) && patchMatches(views[r]) && filters.matches(r));
 
 const split = splitPage({
   param: "repository",
@@ -152,6 +165,7 @@ function renderList() {
         lead: v ? (v.latest?.tag ?? "No release") : error ? "Unavailable" : bone("w2"),
         trail: v?.attempt?.badge.label ?? (v?.latest ? (v.unreleased ? `${v.unreleased} unreleased` : "Up to date") : ""),
         off: Boolean(v && !v.latest),
+        mark: v?.patch ? { icon: "calendar-sync", label: `Automatic patch after ${plural(v.patch.afterDays, "day")}` } : undefined,
       });
       split.link(a, r);
       return li;
@@ -171,7 +185,10 @@ function renderDetail() {
   const error = read.get(repository)?.error;
 
   show($("d-back"), [repository], () => [split.backButton()]);
-  show($("d-head"), [repository, v?.htmlUrl, v?.defaultBranch], () => {
+  show($("d-head"), [repository, v?.htmlUrl, v?.defaultBranch, Boolean(v), v?.patch?.afterDays], () => {
+    // Its days are only known once the repository is read, so until then there is nothing to edit.
+    const patch = button(v?.patch ? `Automatic patch after ${plural(v.patch.afterDays, "day")}` : "Automatic patch release", "calendar-sync", async () => openPatcher(repository), v?.patch ? "active" : "");
+    patch.disabled = !v;
     const remove = button(
       "Remove from Releases",
       "trash-2",
@@ -182,14 +199,16 @@ function renderDetail() {
       },
       "danger",
     );
-    return [...detailHead(repositoryName(repository), `${repositoryOwner(repository)}${v ? ` · ${v.defaultBranch}` : ""}`, ...(v ? [githubLink(v.htmlUrl)] : []), remove).children];
+    return [...detailHead(repositoryName(repository), `${repositoryOwner(repository)}${v ? ` · ${v.defaultBranch}` : ""}`, ...(v ? [githubLink(v.htmlUrl)] : []), patch, remove).children];
   });
 
-  show($("d-hero"), [repository, v?.latest, v?.unreleased, v?.defaultBranch, error], () => {
+  show($("d-hero"), [repository, v?.latest, v?.unreleased, v?.defaultBranch, v?.patch, error], () => {
     if (!v && error) return [el("p", error, "error")];
     if (!v) return hero("Latest release", bone("w1"), "");
     const sub = !v.latest ? `Nothing has been released from ${v.defaultBranch}.` : v.unreleased ? `${plural(v.unreleased, "commit")} on ${v.defaultBranch} since` : `${v.defaultBranch} is released`;
-    return [...hero("Latest release", v.latest ? externalLink(v.latest.url, v.latest.tag) : "None yet", sub, { off: !v.latest }), ...(error ? [el("p", error, "error small")] : [])];
+    const patch = v.patch && el("p", undefined, "muted small");
+    if (patch) patch.append(...(v.patch.dueAt ? [`Automatic patch ${v.next.patch} `, relativeEl(v.patch.dueAt, true)] : [`Automatic patch after ${plural(v.patch.afterDays, "day")}, from the first release`]));
+    return [...hero("Latest release", v.latest ? externalLink(v.latest.url, v.latest.tag) : "None yet", sub, { off: !v.latest }), ...(patch ? [patch] : []), ...(error ? [el("p", error, "error small")] : [])];
   });
 
   show($("d-commits"), [repository, v?.commits, v?.unreleased, v?.compareUrl, v?.latest, v?.head, v?.mode, cutting, fresh()], () => {
@@ -314,6 +333,25 @@ const adder = formDialog("adder", ["repository"], async (dialogForm) => {
   if (chosen.length) notify(chosen.length === 1 ? `Added ${chosen[0]}` : `Added ${plural(chosen.length, "repository", "repositories")}`);
   if (chosen[0]) split.choose(repositories.find((r) => sameName(r, chosen[0] ?? "")) ?? null, true);
 });
+
+const patchDays = /** @type {HTMLInputElement} */ ($("f-patch-days"));
+/** The repository the automatic patch dialog is for. */
+let patching = "";
+const patcher = formDialog("patcher", ["patchAfterDays"], async () => {
+  const days = patchDays.value.trim();
+  await api("PUT", `/api/release-repositories?${new URLSearchParams({ repository: patching })}`, { patchAfterDays: days ? Number(days) : null });
+  patcher.close();
+  notify(days ? `${patching} gets a patch release after ${plural(Number(days), "day")} without one` : `Turned off automatic patch releases for ${patching}`);
+  await load(patching);
+});
+
+/** Edit the days a repository may go without a release. @param {string} repository */
+function openPatcher(repository) {
+  patching = repository;
+  patcher.open(() => {
+    patchDays.value = views[repository]?.patch?.afterDays ?? "";
+  });
+}
 
 /** Offer every installed repository not on the page yet. */
 function openAdder() {

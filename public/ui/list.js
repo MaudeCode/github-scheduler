@@ -1,7 +1,7 @@
 // @ts-check
 // Pick lists: the rows of a list pane, and their placeholders.
 import { runHref } from "../lib/format.js";
-import { agoEl, bone, durationEl, el, toneDot } from "./elements.js";
+import { agoEl, bone, durationEl, el, svgIcon, toneDot } from "./elements.js";
 
 /** Placeholder items for a `.pick-list` or `.rows` list still loading, shaped like the real ones. @param {number} n */
 export function skeletonItems(n) {
@@ -23,13 +23,23 @@ export function skeletonItems(n) {
  * @param {Node | string} [row.lead] the right side's first line, such as a relative time or a version
  * @param {string} [row.trail] the right side's second line
  * @param {boolean} [row.off] the right side is not a live value (paused, no release)
+ * @param {{ icon: string, label: string }} [row.mark] a setting in effect, as an accent icon after the name, such as an automatic patch release
  * @param {string} [row.href]
  */
-export function pickItem({ status, name, sub, lead, trail = "", off = false, href }) {
+export function pickItem({ status, name, sub, lead, trail = "", off = false, mark, href }) {
   const a = el("a");
   if (href) a.href = href;
   a.title = status.label;
-  a.append(...toneDot(status), el("span", name, "name"), el("span", sub, "sub"));
+  const nameEl = el("span", name, "name");
+  if (mark) {
+    const icon = el("span", undefined, "mark");
+    icon.title = mark.label;
+    const svg = svgIcon(mark.icon);
+    svg.classList.add("i");
+    icon.append(svg, el("span", mark.label, "sr-only"));
+    nameEl.append(icon);
+  }
+  a.append(...toneDot(status), nameEl, el("span", sub, "sub"));
   if (lead !== undefined) {
     const next = el("span", undefined, off ? "next off" : "next");
     const strong = el("strong");

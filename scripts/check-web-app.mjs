@@ -185,6 +185,22 @@ try {
             assert.equal(await page.locator("#cut-form code[data-tag]:visible, form code[data-tag]:visible").filter({ hasText: /^v0\.5\.0$/ }).count(), 1, `${engine} ${width}: the failed version is offered once`);
             assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${engine} ${width} /releases: retry overflows`);
             await page.screenshot({ path: `${out}/${engine}-${width}-release-retry.png`, fullPage: true });
+            // A repository with an automatic patch release: the hero says when it is due, and its dialog holds the days.
+            await page.goto(origin + "/releases?repository=example-org/mobile");
+            await page.locator("#d-hero p", { hasText: "Automatic patch v0.8.1 in" }).waitFor();
+            await page.locator('#release-list a .mark[title="Automatic patch after 80 days"]').waitFor({ state: "attached" });
+            assert.equal(await page.locator('#d-head button.active[aria-label="Automatic patch after 80 days"]').count(), 1, `${engine} ${width}: the calendar button shows the setting is on`);
+            await page.screenshot({ path: `${out}/${engine}-${width}-release-patch-on.png`, fullPage: true });
+            await page.locator('#d-head button[aria-label="Automatic patch after 80 days"]').click();
+            assert.equal(await page.locator("#f-patch-days").inputValue(), "80", `${engine} ${width}: the dialog holds the days set`);
+            const patcher = await page.locator("#patcher").boundingBox();
+            assert(patcher && patcher.x >= 0 && patcher.x + patcher.width <= width, `${engine} ${width}: automatic patch dialog off screen`);
+            await page.screenshot({ path: `${out}/${engine}-${width}-release-patch.png` });
+            await page.keyboard.press("Escape");
+            // The filter narrows the list to the repositories with an automatic patch release.
+            await page.goto(origin + "/releases?patch=on");
+            await page.locator("#release-list a", { hasText: "mobile" }).waitFor();
+            assert.equal(await page.locator("#release-list a").count(), 1, `${engine} ${width}: the automatic patch filter lists only mobile`);
             continue;
           }
           if (path === "/runs") {

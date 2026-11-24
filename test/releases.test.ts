@@ -298,6 +298,55 @@ test("the Releases page lists only the repositories the operator added, and show
   expect((await h.call("DELETE", `/api/release-repositories?repository=${repository}`)).status).toBe(404);
 });
 
+const DAY = 24 * 60 * 60_000;
+const setPatchDays = (patchAfterDays: unknown, headers?: Record<string, string>) => h.call("PUT", `/api/release-repositories?repository=${repository}`, { patchAfterDays }, headers);
+
+/** v1.0.0 at the head, with nothing since, on the Releases page. */
+async function listedRelease() {
+  h = harness();
+  h.fake.setRefs(repository, { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0"] });
+  await h.call("POST", "/api/release-repositories", { repository });
+  return h.fake.head(repository).sha;
+}
+
+test("the automatic patch days are the operator's to set, in whole days, for a repository on the Releases page", async () => {
+  await listedRelease();
+  expect((await setPatchDays(0)).body.fields.patchAfterDays).toContain("whole number");
+  expect((await setPatchDays(1.5)).status).toBe(400);
+  const token = { authorization: `Bearer ${(await h.call("POST", "/api/tokens", { name: "releaser", permissions: { release: true }, repositories: null })).body.secret}` };
+  expect((await setPatchDays(90, token)).status).toBe(403);
+  expect((await h.call("PUT", `/api/release-repositories?repository=${REPOS[1]}`, { patchAfterDays: 90 })).status).toBe(404); // not on the page
+
+  expect((await setPatchDays(90)).body).toEqual({ repository, patchAfterDays: 90 });
+  expect((await state()).body.patch).toEqual({ afterDays: 90, dueAt: new Date(h.clock.now() + 90 * DAY).toISOString() });
+  expect((await setPatchDays(null)).body.patchAfterDays).toBeNull();
+  expect((await state()).body.patch).toBeNull();
+});
+
+test("a repository with no release in its automatic patch days gets the next patch of its head, with nothing new in it", async () => {
+  const head = await listedRelease();
+  await setPatchDays(90);
+  await h.tick();
+  h.clock.advance(89 * DAY);
+  await h.tick();
+  expect(h.fake.taggedCommit(repository, "v1.0.1")).toBeNull();
+
+  h.clock.advance(1 * DAY);
+  await h.tick();
+  expect(h.fake.taggedCommit(repository, "v1.0.1")).toBe(head);
+  // The new tag is dated now, so the next patch is 90 days off.
+  h.clock.advance(1 * DAY);
+  await h.tick();
+  expect(h.fake.taggedCommit(repository, "v1.0.2")).toBeNull();
+  expect((await state()).body.patch.dueAt).toBe(new Date(h.clock.now() + 89 * DAY).toISOString());
+
+  // Turned off, nothing more is cut however old the release gets.
+  await setPatchDays(null);
+  h.clock.advance(200 * DAY);
+  await h.tick();
+  expect(h.fake.taggedCommit(repository, "v1.0.2")).toBeNull();
+});
+
 test("versions order by Semantic Versioning precedence, ignoring tags that are not versions", () => {
   const ordered = ["v1.0.0-alpha", "v1.0.0-alpha.1", "v1.0.0-alpha.beta", "v1.0.0-beta", "v1.0.0-beta.2", "v1.0.0-beta.11", "v1.0.0-rc.1", "v1.0.0", "v1.0.1", "v1.10.0", "v2.0.0"];
   for (let i = 1; i < ordered.length; i++) expect([ordered[i - 1], compareVersions(parseVersion(ordered[i - 1]!)!, parseVersion(ordered[i]!)!) < 0]).toEqual([ordered[i - 1], true]);

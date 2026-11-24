@@ -178,6 +178,8 @@ main { min-width: 0; display: flex; flex-direction: column; }
 .pick-list a[aria-current="true"] { background: var(--accent-soft); }
 .pick-list .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--tone, var(--neutral)); }
 .pick-list .name { font-weight: 500; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pick-list .mark { margin-left: var(--space-2); color: var(--accent); }
+.pick-list .mark svg.i { width: 14px; height: 14px; vertical-align: -2px; }
 .pick-list .sub { grid-column: 2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* The right side never takes more than two fifths of the row, so the name keeps its room whatever is put there. */
 .pick-list .next { grid-column: 3; grid-row: 1 / span 2; max-width: 40cqw; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: var(--text-sm); color: var(--fg-muted); white-space: nowrap; text-align: right; }

@@ -94,7 +94,7 @@ export class FakeGitHub {
   /** Tag refs per repository: tag name to the object it points at, a commit or an annotated tag. */
   private tagRefs = new Map<string, Map<string, { sha: string; type: "commit" | "tag" }>>();
   /** Annotated tag objects by SHA. */
-  private tagObjects = new Map<string, { tag: string; commit: string; message: string; tagger?: { name: string; email: string; date: string } }>();
+  private tagObjects = new Map<string, { tag: string; commit: string; message: string; at: number; tagger?: { name: string; email: string; date: string } }>();
   /** A job's log text by job ID, in place of the generated one. */
   readonly jobLogs = new Map<number, string>();
   /** Every request received, as "METHOD /path", in order. */
@@ -540,13 +540,15 @@ export class FakeGitHub {
       }
       if ((m = rest.match(/^git\/tags\/([0-9a-f]+)$/)) && req.method === "GET") {
         const o = this.tagObjects.get(m[1]!);
-        return o ? Response.json({ sha: m[1], tag: o.tag, message: o.message, object: { sha: o.commit, type: "commit" } }) : notFound();
+        // Like GitHub, a tag created without a tagger names the creator, dated when it was made.
+        const tagger = o?.tagger ?? { name: "github-scheduler[bot]", email: "bot@example.com", date: new Date(o?.at ?? 0).toISOString() };
+        return o ? Response.json({ sha: m[1], tag: o.tag, message: o.message, tagger, object: { sha: o.commit, type: "commit" } }) : notFound();
       }
       if (rest === "git/tags" && req.method === "POST") {
         const body = (await req.json()) as { tag: string; message: string; object: string; type: string; tagger?: { name: string; email: string; date: string } };
         if (body.type !== "commit" || !this.history.get(repository)!.some((c) => c.sha === body.object)) return Response.json({ message: "Object does not exist" }, { status: 422 });
         const sha = createHash("sha1").update(`tag ${body.tag} ${body.object} ${this.tagObjects.size}`).digest("hex");
-        this.tagObjects.set(sha, { tag: body.tag, commit: body.object, message: body.message, tagger: body.tagger });
+        this.tagObjects.set(sha, { tag: body.tag, commit: body.object, message: body.message, at: this.now(), tagger: body.tagger });
         return Response.json({ sha, tag: body.tag, message: body.message, object: { sha: body.object, type: "commit" } }, { status: 201 });
       }
       if (rest === "git/refs" && req.method === "POST") {

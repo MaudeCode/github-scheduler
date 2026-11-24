@@ -187,6 +187,17 @@ export function nextReleases(latest: string | null) {
 
 export type ReleaseFields = { repository: string; tag: string; sha: string };
 
+/** The longest an automatic patch release may wait, in days. */
+export const PATCH_AFTER_MAX_DAYS = 3650;
+
+/** How many days a repository may go without a release before a patch is cut: a whole number, or null for never. */
+export function validatePatchAfterDays(body: unknown): Validation<{ patchAfterDays: number | null }> {
+  const days = (body && typeof body === "object" ? (body as Record<string, unknown>) : {}).patchAfterDays;
+  if (days === null) return { ok: true, value: { patchAfterDays: null } };
+  if (typeof days === "number" && Number.isInteger(days) && days >= 1 && days <= PATCH_AFTER_MAX_DAYS) return { ok: true, value: { patchAfterDays: days } };
+  return { ok: false, errors: { patchAfterDays: `Enter a whole number of days from 1 to ${PATCH_AFTER_MAX_DAYS}, or turn it off` } };
+}
+
 /** The shape of a release request; whether it is the head and a later version is checked against GitHub. */
 export function validateRelease(body: unknown, canonicalRepository: (r: string) => string | null): Validation<ReleaseFields> {
   const input = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;

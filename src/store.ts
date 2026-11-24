@@ -197,6 +197,9 @@ const MIGRATIONS: (string | ((db: Database) => void))[] = [
      event TEXT,
      repository TEXT
    );`,
+  // A repository's automatic patch release: the days it may go without a release, and when that was last checked.
+  `ALTER TABLE release_repositories ADD COLUMN patch_after_days INTEGER;
+   ALTER TABLE release_repositories ADD COLUMN patch_checked_at INTEGER;`,
 ];
 
 export type WebhookRow = { secret: string; createdAt: number; deliveredAt: number | null; event: string | null; repository: string | null };
@@ -340,6 +343,27 @@ export class Store {
 
   removeReleaseRepository(repository: string): boolean {
     return this.db.query("DELETE FROM release_repositories WHERE repository = ?").run(repository).changes === 1;
+  }
+
+  /** The days a repository on the Releases page may go without a release before a patch is cut; null when off. */
+  patchAfterDays(repository: string): number | null {
+    return (this.db.query("SELECT patch_after_days AS days FROM release_repositories WHERE repository = ?").get(repository) as { days: number | null } | null)?.days ?? null;
+  }
+
+  /** Changing the days has the next tick check again. False when the repository is not on the page. */
+  setPatchAfterDays(repository: string, days: number | null): boolean {
+    return this.db.query("UPDATE release_repositories SET patch_after_days = ?, patch_checked_at = NULL WHERE repository = ?").run(days, repository).changes === 1;
+  }
+
+  /** Repositories with an automatic patch release last checked at or before `before`, now marked checked at `now`. */
+  claimPatchChecks(before: number, now: number): { repository: string; days: number }[] {
+    return this.locked(() => {
+      const due = this.db
+        .query("SELECT repository, patch_after_days AS days FROM release_repositories WHERE patch_after_days IS NOT NULL AND (patch_checked_at IS NULL OR patch_checked_at <= ?)")
+        .all(before) as { repository: string; days: number }[];
+      for (const r of due) this.db.query("UPDATE release_repositories SET patch_checked_at = ? WHERE repository = ?").run(now, r.repository);
+      return due;
+    });
   }
 
   /** The webhook's secret and its last delivery; null until a secret is made. */
