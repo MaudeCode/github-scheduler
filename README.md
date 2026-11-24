@@ -349,7 +349,7 @@ Each cut is logged with the repository, tag, commit and who cut it. Tags are uns
 
 ### Suggested version
 
-The page chooses a bump from the commits since the latest release, read as [Conventional Commits](https://www.conventionalcommits.org): a breaking change (`type!:` or a `BREAKING CHANGE:` footer) suggests a major, a `feat:` a minor, and anything else a patch. Before `v1.0.0` a breaking change suggests a minor, since going to 1.0.0 is a decision. A repository with no release yet is offered `v0.1.0`, and a prerelease its final version. It is only the default: any version can be chosen, and an [automatic patch release](#automatic-patch-releases) is always a patch. The guess reads up to the 250 commits GitHub lists in one comparison.
+The page chooses a bump from the commits since the latest release, read as [Conventional Commits](https://www.conventionalcommits.org): a breaking change (`type!:` or a `BREAKING CHANGE:` footer) suggests a major, a `feat:` a minor, and anything else a patch. Before `v1.0.0` a breaking change suggests a minor, since going to 1.0.0 is a decision. A repository with no release yet is offered `v0.1.0`, and a prerelease its final version. It is only the default: any version can be chosen, and an [automatic patch release](#automatic-patch-releases) is always a patch. Past the 250 commits GitHub lists in one comparison it suggests a patch and says the commits were too many to read.
 
 ### Tag-last releases
 
@@ -361,7 +361,7 @@ For such a repository the version checks apply (a version tag, after the latest)
 
 A repository on the page can be given a number of days it may go without a release: the calendar icon in its header, "Days without a release", empty for off. Once its latest release is that old, Scheduler cuts the next patch (`v1.4.0` → `v1.4.1`) from the head of the default branch, even when nothing has changed since. It is for builds that expire, such as TestFlight's, which last 90 days: set it below that, say 80. The page shows when the next one is due.
 
-A release's age is its annotated tag's date, which both Scheduler's tags and the tag-last `release-tag` action carry; a lightweight tag counts from its commit's date, so its patch only comes sooner. Each repository is checked once a day, which is also how soon a failed attempt is tried again. The cut follows the same rules and log line as one from the page, with `by: "automatic patch"`. A repository with no release yet is left alone: its first release is cut by hand. Taking a repository off the page ends its automatic patches.
+A release's age is its annotated tag's date, which both Scheduler's tags and the tag-last `release-tag` action carry; a lightweight tag counts from its commit's date, so its patch only comes sooner. A patch Scheduler cut itself counts from the cut once its tag is the latest release, so a release workflow that makes lightweight tags is not patched again the next day. Each repository is checked once a day, which is also how soon a failed attempt is tried again. The cut follows the same rules and log line as one from the page, with `by: "automatic patch"`. A repository with no release yet is left alone: its first release is cut by hand. Taking a repository off the page ends its automatic patches.
 
 ### Signed release tags
 

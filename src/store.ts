@@ -197,9 +197,12 @@ const MIGRATIONS: (string | ((db: Database) => void))[] = [
      event TEXT,
      repository TEXT
    );`,
-  // A repository's automatic patch release: the days it may go without a release, and when that was last checked.
+  // A repository's automatic patch release: the days it may go without a release, when that was last checked, and
+  // the last patch it cut and when.
   `ALTER TABLE release_repositories ADD COLUMN patch_after_days INTEGER;
-   ALTER TABLE release_repositories ADD COLUMN patch_checked_at INTEGER;`,
+   ALTER TABLE release_repositories ADD COLUMN patch_checked_at INTEGER;
+   ALTER TABLE release_repositories ADD COLUMN patch_cut_tag TEXT;
+   ALTER TABLE release_repositories ADD COLUMN patch_cut_at INTEGER;`,
 ];
 
 export type WebhookRow = { secret: string; createdAt: number; deliveredAt: number | null; event: string | null; repository: string | null };
@@ -353,6 +356,16 @@ export class Store {
   /** Changing the days has the next tick check again. False when the repository is not on the page. */
   setPatchAfterDays(repository: string, days: number | null): boolean {
     return this.db.query("UPDATE release_repositories SET patch_after_days = ?, patch_checked_at = NULL WHERE repository = ?").run(days, repository).changes === 1;
+  }
+
+  /** The automatic patch last cut for a repository and when, or null. */
+  patchCut(repository: string): { tag: string; at: number } | null {
+    const row = this.db.query("SELECT patch_cut_tag AS tag, patch_cut_at AS at FROM release_repositories WHERE repository = ?").get(repository) as { tag: string | null; at: number | null } | null;
+    return row?.tag && row.at !== null ? { tag: row.tag, at: row.at } : null;
+  }
+
+  recordPatchCut(repository: string, tag: string, at: number): void {
+    this.db.query("UPDATE release_repositories SET patch_cut_tag = ?, patch_cut_at = ? WHERE repository = ?").run(tag, at, repository);
   }
 
   /** Repositories with an automatic patch release last checked at or before `before`, now marked checked at `now`. */

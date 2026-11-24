@@ -277,13 +277,23 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return { repository: null, runs: runs.slice(0, limit), unavailable };
   }
 
+  /**
+   * When a release was made: its tag's date, or when the scheduler cut it as an automatic patch if that is later. A
+   * tag without a date of its own is dated by its commit, and a patch of an unchanged head would read as old as ever.
+   */
+  function madeAt(repository: string, tag: string, tagged: number | null): number | null {
+    const cut = store.patchCut(repository);
+    const cutAt = cut?.tag === tag ? cut.at : null;
+    return tagged === null ? cutAt : Math.max(tagged, cutAt ?? 0);
+  }
+
   /** When each release was tagged, by repository and tag. A tag does not move, so its date is read once. */
   const releaseDates = new Map<string, number>();
   async function releasedAt(repository: string, tag: string): Promise<number | null> {
     const key = `${repository.toLowerCase()} ${tag}`;
     const at = releaseDates.get(key) ?? (await fromGitHub("the release's date", () => github.taggedAt(repository, tag)));
     if (at !== null) releaseDates.set(key, at);
-    return at;
+    return madeAt(repository, tag, at);
   }
 
   /** A dispatch repository's release runs, newest first. Each names its version in its title. */
@@ -320,7 +330,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       compareUrl: latest && `${state.htmlUrl}/compare/${encodeURIComponent(latest)}...${state.head.sha}`,
       next: nextReleases(latest),
       // Which of them the commits since the latest release call for, by their Conventional Commits types.
-      suggested: suggestRelease(latest, (unreleased?.commits ?? []).map((c) => c.body)),
+      suggested: suggestRelease(latest, (unreleased?.commits ?? []).map((c) => c.body), unreleased?.count),
       // The operator's automatic patch release: the days allowed without one, and when the next is due. A repository
       // with no release yet has nothing to patch, so none is due.
       patch: patchAfterDays && { afterDays: patchAfterDays, dueAt: released === null ? null : new Date(released + patchAfterDays * DAY).toISOString() },
@@ -386,10 +396,14 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         const latest = latestRelease(state.tags);
         if (!latest) continue;
         // Read fresh, not from the kept dates: this is what decides a release.
-        const tagged = await github.taggedAt(repository, latest);
-        if (tagged !== null && now() - tagged < days * DAY) continue;
+        const made = madeAt(repository, latest, await github.taggedAt(repository, latest));
+        if (made !== null && now() - made < days * DAY) continue;
         // ponytail: a tag-last release of another version still running is not waited for; its tag makes this patch's preflight refuse it, and the next check cuts after it.
-        await cutRelease(SCHEDULER, { repository, tag: nextReleases(latest).patch, sha: state.head.sha });
+        const tag = nextReleases(latest).patch;
+        const cut = await cutRelease(SCHEDULER, { repository, tag, sha: state.head.sha });
+        if (!cut.ok) throw new HttpError(cut.status, (await cut.json()) as Record<string, unknown>);
+        // Counts only once that tag is the latest release, so a patch that fails is tried again.
+        store.recordPatchCut(repository, tag, now());
       } catch (err) {
         log.warn("Automatic patch release failed", { repository, error: err instanceof HttpError ? err.body.error : err });
       }

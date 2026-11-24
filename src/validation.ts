@@ -197,12 +197,14 @@ function commitChange(message: string): "breaking" | "feature" | null {
 /**
  * The bump the commits since `latest` call for, and why: major for a breaking change, minor for a feature, patch
  * otherwise. Before 1.0.0 a breaking change is a minor: going to 1.0.0 is a decision, not a guess. A prerelease's
- * patch is its own release.
+ * patch is its own release. `total` is how many commits there are when `messages` could not list them all.
  */
-export function suggestRelease(latest: string | null, messages: string[]): { bump: Bump; reason: string } {
+export function suggestRelease(latest: string | null, messages: string[], total = messages.length): { bump: Bump; reason: string } {
   const v = latest ? parseVersion(latest) : null;
   if (!v) return { bump: "minor", reason: "First release" };
   if (v.pre.length) return { bump: "patch", reason: `Finishes ${latest}` };
+  // More commits than were listed: what they hold is not known, and the reason says so.
+  if (total > messages.length) return { bump: "patch", reason: `${total} commits since ${latest}, too many to read` };
   if (!messages.length) return { bump: "patch", reason: `Nothing new since ${latest}` };
   const changes = messages.map(commitChange);
   const counted = (kind: "breaking" | "feature", noun: string) => {

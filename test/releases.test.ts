@@ -347,6 +347,38 @@ test("a repository with no release in its automatic patch days gets the next pat
   expect(h.fake.taggedCommit(repository, "v1.0.2")).toBeNull();
 });
 
+/** A tag-last repository 90 days past its release, whose automatic patch of the unchanged head has just been started. */
+async function patchStarted() {
+  const head = await listedRelease();
+  h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
+  await setPatchDays(90);
+  h.clock.advance(90 * DAY);
+  await h.tick();
+  expect(h.fake.dispatchRequests).toEqual([{ repository, workflow: "release.yml", ref: "main", inputs: { tag: "v1.0.1", sha: head } }]);
+  return (await state()).body.attempt.run.id as number;
+}
+const patchesStarted = () => h.fake.dispatchRequests.map((d) => d.inputs.tag);
+
+test("an automatic patch whose tag carries no date of its own is not cut again the next day", async () => {
+  // The release workflow tags the unchanged head with a lightweight tag, which is dated by its 90-day-old commit.
+  const run = await patchStarted();
+  h.fake.completeRun(run);
+  expect((await state()).body.latest.tag).toBe("v1.0.1");
+  h.clock.advance(1 * DAY);
+  await h.tick();
+  expect(patchesStarted()).toEqual(["v1.0.1"]);
+  // The view dates the release by the cut, so the next patch is 90 days from it.
+  expect((await state()).body.patch.dueAt).toBe(new Date(h.clock.now() + 89 * DAY).toISOString());
+});
+
+test("an automatic patch that failed left no release, and is started again at the next check", async () => {
+  const run = await patchStarted();
+  h.fake.completeRun(run, "failure");
+  h.clock.advance(1 * DAY);
+  await h.tick();
+  expect(patchesStarted()).toEqual(["v1.0.1", "v1.0.1"]);
+});
+
 test("the release view suggests the bump the unreleased commits call for, and says when the latest release was tagged", async () => {
   h = harness();
   h.fake.setRefs(repository, { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0"] });
@@ -368,6 +400,8 @@ test("a suggested bump never guesses a first major, starts at v0.1.0, and finish
   expect(suggestRelease("v0.4.0", ["feat!: drop the old flags"])).toEqual({ bump: "minor", reason: "1 breaking change since v0.4.0" });
   expect(suggestRelease(null, ["feat: everything"])).toEqual({ bump: "minor", reason: "First release" });
   expect(suggestRelease("v1.1.0-rc.1", ["feat!: more"])).toEqual({ bump: "patch", reason: "Finishes v1.1.0-rc.1" });
+  // Past what one comparison lists, the commits are not all read, and the reason says so.
+  expect(suggestRelease("v1.0.0", [], 300)).toEqual({ bump: "patch", reason: "300 commits since v1.0.0, too many to read" });
 });
 
 test("versions order by Semantic Versioning precedence, ignoring tags that are not versions", () => {
