@@ -349,6 +349,8 @@ try {
           await page.locator(path === "/" ? "#new-schedule" : "#new-token").click();
           // The dialog rises into place; it is measured where it comes to rest.
           await atRest();
+          // An editor opens ready to type its first field; only a dialog with no field to ask puts focus on its title.
+          assert.equal(await page.evaluate(() => document.activeElement?.id), "f-name", `${engine} ${width} ${path}: the editor opens with focus on its name`);
           const footer = await page.locator("#editor .actions").boundingBox();
           assert(footer && footer.y >= 0 && footer.y + footer.height <= height, `${engine} ${width} ${path}: editor footer outside viewport`);
           assert(await page.locator("#editor .dialog-body").evaluate(el => el.clientHeight > 0), "Editor body must remain scrollable");

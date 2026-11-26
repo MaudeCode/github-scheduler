@@ -20,7 +20,8 @@ export function dialogChrome(dialog) {
   heading.id = `${dialog.id}-heading`;
   // Opened, a dialog with no field asking for focus puts it on its title, which a screen reader then reads, not on
   // Close, where it would draw a ring around a button nobody chose.
-  if (!dialog.querySelector("[autofocus]")) {
+  // The content is in `body` by now, which is not yet back in the dialog.
+  if (!body.querySelector("[autofocus]")) {
     heading.tabIndex = -1;
     heading.autofocus = true;
   }
