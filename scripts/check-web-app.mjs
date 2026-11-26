@@ -35,6 +35,8 @@ try {
       page.on("requestfailed", request => request.isNavigationRequest() && went(`failed ${request.url()}: ${request.failure()?.errorText}`));
       const cdp = engine === "chromium" ? await context.newCDPSession(page) : null;
       const errors = [];
+      // Everything that moves into place has arrived: no animation is left but those that run for as long as something loads or runs.
+      const atRest = () => page.waitForFunction(() => document.getAnimations().every((a) => a.effect?.getComputedTiming().iterations === Infinity));
       // WebKit reports a request that navigation cut off as a page error ("… due to access control checks"). The
       // app ends its own requests on leaving, but the browser can get there first; that is not a fault in the page.
       const cutOff = /due to access control checks/;
@@ -65,11 +67,25 @@ try {
             bar: document.querySelector(".side").getBoundingClientRect().height,
             control: document.querySelector("nav a").getBoundingClientRect().height,
             navFits: document.querySelector(".side nav").scrollWidth <= document.querySelector(".side nav").clientWidth,
-            split: Boolean(document.querySelector("main.split")),
             pageScrolls: document.documentElement.scrollHeight > innerHeight,
+            sideScrolls: (({ scrollWidth, clientWidth, scrollHeight, clientHeight }) => scrollWidth > clientWidth || scrollHeight > clientHeight)(document.querySelector(".side")),
           }));
-          // Beside each other, the list and the detail scroll on their own, so the page itself has nothing to scroll.
-          if (width > 900 && geometry.split) assert(!geometry.pageScrolls, `${engine} ${width} ${path}: the page scrolls; its panes should`);
+          // The window is a fixed frame: its panes scroll, so the page itself has nothing to scroll and can't carry the navigation with it.
+          assert(!geometry.pageScrolls, `${engine} ${width} ${path}: the page scrolls; its panes should`);
+          assert(!geometry.sideScrolls, `${engine} ${width} ${path}: the navigation holds more than fits it`);
+          {
+            // Scrolled to the end, the navigation is where it was and the last thing on the page is clear of it.
+            const before = await page.locator(".side").boundingBox();
+            const last = await page.evaluate(() => {
+              const panes = [...document.querySelectorAll("main, .list-pane, .detail-pane")].filter((el) => el.checkVisibility());
+              for (const pane of panes) pane.scrollTo(0, pane.scrollHeight);
+              const bottom = Math.max(...panes.flatMap((pane) => [...pane.children]).filter((el) => el.checkVisibility()).map((el) => el.getBoundingClientRect().bottom));
+              for (const pane of panes) pane.scrollTo(0, 0);
+              return bottom;
+            });
+            assert.deepEqual(await page.locator(".side").boundingBox(), before, `${engine} ${width} ${path}: scrolling moved the navigation`);
+            if (width <= 640 || height <= 480) assert(last <= before.y + 1, `${engine} ${width} ${path}: the end of the page is under the tab bar (${last} past ${before.y})`);
+          }
           assert(geometry.navFits, `${engine} ${width} ${path}: navigation overflows its bar`);
           assert(geometry.width <= geometry.viewport, `${engine} ${width} ${path}: horizontal overflow`);
           // Too narrow or too short for a sidebar, the pages are a tab bar at the bottom edge, every label showing and
@@ -84,7 +100,10 @@ try {
             assert.equal(await page.locator(".side nav a svg").first().evaluate(el => el.getBoundingClientRect().width), 24, `${engine} ${width} ${path}: tab icons are 24 px`);
           } else {
             assert.deepEqual([bar.x, bar.y, bar.height], [0, 0, height], `${engine} ${width} ${path}: the sidebar fills the left edge`);
-            assert(await page.locator(".side .brand").isVisible() && await page.locator(".session .who").isVisible(), `${engine} ${width} ${path}: the sidebar shows the brand and who is signed in`);
+            // No wider than a foldable's inner display it starts as a rail: the brand, each page under its icon, and who is signed in as a picture.
+            const rail = width <= 1100;
+            assert.equal(bar.width, rail ? 64 : 224, `${engine} ${width} ${path}: the sidebar is ${rail ? "a rail" : "open"}`);
+            assert(await page.locator(".side .brand").isVisible() && await page.locator(rail ? ".session .avatar" : ".session .who").isVisible(), `${engine} ${width} ${path}: the sidebar shows the brand and who is signed in`);
           }
           if (cdp && tabBar) {
             // The browser owns the safe content viewport. Raw insets must not pad it a second time.
@@ -100,6 +119,9 @@ try {
             // A run on a long branch name keeps its own name readable: the row's right side never crowds it out.
             const squeezed = await page.locator("#run-list a").evaluateAll(rows => rows.filter(a => a.querySelector(".name").getBoundingClientRect().width < 60 || a.scrollWidth > a.clientWidth).length);
             assert.equal(squeezed, 0, `${engine} ${width}: every run's name has room`);
+            // A row is two lines whatever it holds, the long branch name included.
+            const heights = await page.locator("#run-list a").evaluateAll(rows => [...new Set(rows.map(a => Math.round(a.getBoundingClientRect().height)))]);
+            assert.equal(heights.length, 1, `${engine} ${width}: a run's row grew past its two lines (${heights})`);
             const listTop = (await page.locator("#run-list").boundingBox()).y;
             await page.locator("#run-filter-button").click();
             const panel = await page.locator("#run-filters").boundingBox();
@@ -137,12 +159,16 @@ try {
           if (path === "/releases") await page.locator("#release-list strong", { hasText: /v1\.[45]/ }).waitFor();
           await page.screenshot({ path: `${out}/${engine}-${width}-${path.slice(1) || "schedules"}.png`, fullPage: true });
           if (path === "/history") {
-            // A run number is eleven digits now; it keeps clear of the result beside it.
-            const crowded = await page.locator("#history .timeline li").evaluateAll(rows => rows.filter(li => {
-              const run = li.querySelector(".run a")?.getBoundingClientRect(), result = li.querySelector(".result .badge")?.getBoundingClientRect();
-              return run && result && run.bottom > result.top && run.top < result.bottom && run.right > result.left - 4;
-            }).length);
-            assert.equal(crowded, 0, `${engine} ${width}: a run number does not run into its result`);
+            // A dispatch is two lines, its reason cut short; only one waiting for review is taller, by its actions on a phone.
+            const tall = await page.locator("#history .timeline li").evaluateAll(rows => rows.filter(li => li.getBoundingClientRect().height > 64 && !li.querySelector(".row-action-group button")).length);
+            assert.equal(tall, 0, `${engine} ${width}: a dispatch's row is taller than two lines`);
+            // The count of dispatches waiting for review is the way to them.
+            const every = await page.locator("#history .timeline li").count();
+            await page.locator(".page-head .waiting").click();
+            await page.waitForFunction((all) => { const n = document.querySelectorAll("#history .timeline li").length; return n > 0 && n < all; }, every);
+            assert.equal(new URL(page.url()).searchParams.get("outcome"), "attention", `${engine} ${width}: the review count filters the history`);
+            await page.locator(".filter-chips .chip").click();
+            await page.waitForFunction((all) => document.querySelectorAll("#history .timeline li").length === all, every);
             // The same filter button as Runs: a schedule picker and a search box, in a popup.
             const rows = await page.locator("#history .timeline li").count();
             await page.locator("#history-filter-button").click();
@@ -161,7 +187,7 @@ try {
             await page.screenshot({ path: `${out}/${engine}-${width}-history-filtered.png`, fullPage: true });
             await page.locator(".filter-chips .chip").click();
             await page.waitForFunction((all) => document.querySelectorAll("#history .timeline li").length === all, rows);
-            assert.match(await page.locator("#history .run a").first().getAttribute("href"), /^\/runs\?repository=/, "History opens runs in the site");
+            assert.match(await page.locator("#history .state a").first().getAttribute("href"), /^\/runs\?repository=/, "History opens runs in the site");
             continue;
           }
           if (path === "/releases") {
@@ -254,17 +280,77 @@ try {
             assert.deepEqual(await page.locator("#schedule-list .name").allTextContents(), ["Web smoke test"], `${engine} ${width}: schedules narrow by repository`);
             await page.locator(".filter-chips .chip").click();
             assert((await page.locator("#schedule-list .name").count()) > 1, `${engine} ${width}: removing the chip shows every schedule again`);
+            if (width === 382) {
+              // One pane at a time: the chosen schedule's bar, with the way back and its actions, stays while it scrolls.
+              await page.locator("#schedule-list a").first().click();
+              await page.locator("#detail .timeline li:not(.skeleton)").first().waitFor();
+              assert(await page.locator(".detail-pane").evaluate(el => (el.scrollTo(0, el.scrollHeight), el.scrollTop > 0)), `${engine} ${width}: the schedule detail is long enough to scroll`);
+              assert.equal((await page.locator(".detail-bar").boundingBox()).y, 0, `${engine} ${width}: the detail's actions scrolled away`);
+              // A question closes on a tap outside it, as Cancel does; an editor someone has typed into stays.
+              await page.locator('.detail-bar button[aria-label="Delete"]').click();
+              await page.locator("#ask[open]").waitFor();
+              await page.mouse.click(2, 2);
+              await page.locator("#ask").waitFor({ state: "detached" });
+              await page.locator(".back").click();
+              await page.locator("#new-schedule").click();
+              await page.locator("#f-name").fill("Typed");
+              await page.mouse.click(2, 2);
+              assert(await page.locator("#editor").evaluate(el => el.open), `${engine} ${width}: a tap outside closed an editor someone had typed into`);
+              await page.locator("#editor .dialog-head button").first().click();
+              // A foldable opened on the list: the window is now wide with nothing chosen, and shows the first schedule as a wide one does from the start.
+              const first = await page.locator("#schedule-list .name").first().textContent();
+              await page.setViewportSize({ width: 951, height: 585 });
+              await page.locator("#detail h2", { hasText: first }).waitFor();
+              await page.setViewportSize({ width, height });
+              await page.locator(".back").click();
+            }
             if (width === 951) {
+              // The sidebar folds to a rail and opens again. Its button names and draws what pressing it does, the choice outlives a reload, and open it still holds only what fits.
+              const toggle = page.locator("#side-toggle");
+              const drawn = () => toggle.locator("svg:visible use").getAttribute("href");
+              assert.deepEqual([await toggle.getAttribute("aria-label"), await drawn()], ["Expand sidebar", "#i-panel-left-open"], `${engine} ${width}: the rail's button opens it`);
+              await toggle.click();
+              assert.deepEqual([await toggle.getAttribute("aria-label"), await drawn()], ["Collapse sidebar", "#i-panel-left-close"], `${engine} ${width}: the open sidebar's button folds it`);
+              await page.reload();
+              await page.locator("#schedule-list a").first().waitFor();
+              assert.equal((await page.locator(".side").boundingBox()).width, 224, `${engine} ${width}: the sidebar's state outlives a reload`);
+              assert(await page.locator(".side").evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight) && await page.locator(".session .who").isVisible(), `${engine} ${width}: the open sidebar holds more than fits it`);
+              assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${engine} ${width}: the open sidebar pushes the page off screen`);
+              await toggle.click();
+              // The sidebar eases to its width; the panes are measured once it is there.
+              await atRest();
+              // The choice was this step's own; the widths after it start from none.
+              await page.evaluate(() => localStorage.removeItem("side"));
+              // The edge between the panes resizes the list, this browser remembers the width, and a double tap resets it.
+              const listWidth = async () => (await page.locator(".list-pane").boundingBox()).width;
+              const [was, grip] = [await listWidth(), await page.locator(".grip").boundingBox()];
+              await page.mouse.move(grip.x + grip.width / 2, grip.y + 100);
+              await page.mouse.down();
+              await page.mouse.move(grip.x + grip.width / 2 + 80, grip.y + 100, { steps: 4 });
+              await page.mouse.up();
+              assert.equal(await listWidth(), was + 80, `${engine} ${width}: dragging the edge resizes the list`);
+              await page.reload();
+              await page.locator("#schedule-list a").first().waitFor();
+              assert.equal(await listWidth(), was + 80, `${engine} ${width}: the list's width outlives a reload`);
+              // A page takes no pointer until it has faded in.
+              await atRest();
+              await page.locator(".grip").dblclick();
+              assert.equal(await listWidth(), was, `${engine} ${width}: a double tap resets the list's width`);
               // The detail pane scrolls on its own and is reused, so another schedule must open at its top, not where this one was left.
               const detail = page.locator(".detail-pane");
               const title = await detail.locator("h2").first().textContent();
               assert(await detail.evaluate(el => (el.scrollTo(0, el.scrollHeight), el.scrollTop > 0)), `${engine} ${width}: the schedule detail is long enough to scroll`);
+              assert.equal((await page.locator(".detail-head").boundingBox()).y, 0, `${engine} ${width}: the detail's bar scrolled away`);
               await page.locator("#schedule-list a:not([aria-current])").first().click();
               await page.waitForFunction((was) => document.querySelector(".detail-pane h2")?.textContent !== was, title);
               assert.equal(await detail.evaluate(el => el.scrollTop), 0, `${engine} ${width}: a newly chosen schedule opens at its top`);
             }
           }
           await page.locator(path === "/" ? "#new-schedule" : "#new-token").click();
+          // The dialog rises into place; it is measured where it comes to rest.
+          await atRest();
+          // An editor opens ready to type its first field; only a dialog with no field to ask puts focus on its title.
+          assert.equal(await page.evaluate(() => document.activeElement?.id), "f-name", `${engine} ${width} ${path}: the editor opens with focus on its name`);
           const footer = await page.locator("#editor .actions").boundingBox();
           assert(footer && footer.y >= 0 && footer.y + footer.height <= height, `${engine} ${width} ${path}: editor footer outside viewport`);
           assert(await page.locator("#editor .dialog-body").evaluate(el => el.clientHeight > 0), "Editor body must remain scrollable");

@@ -198,7 +198,6 @@ function renderDetail() {
   const v = view();
   const error = read.get(repository)?.error;
 
-  show($("d-back"), [repository], () => [split.backButton()]);
   show($("d-head"), [repository, v?.htmlUrl, v?.defaultBranch, Boolean(v), v?.patch?.afterDays], () => {
     // Its days are only known once the repository is read, so until then there is nothing to edit.
     const patch = button(v?.patch ? `Automatic patch after ${plural(v.patch.afterDays, "day")}` : "Automatic patch release", "calendar-sync", async () => openPatcher(repository), v?.patch ? "active" : "");

@@ -1,10 +1,64 @@
 // @ts-check
 // The list-and-detail page: which item is chosen, the URL that holds the choice, history, and what a phone shows.
 // Schedules, Runs and Releases each make one of these; none of them keeps a selection of its own.
+import { keep, recall } from "../lib/api.js";
 import { $, button, transition } from "./elements.js";
 
 /** Whether the detail pane sits beside the list, so something should always be showing in it. */
 const wide = () => matchMedia("(min-width: 901px)").matches;
+
+/** The page's split, for the parts of a pane that need it without being handed it. @type {{ back: string, choose(id: null): void } | null} */
+let page = null;
+
+/** The button that returns to the list, in the bar of a detail pane. Only shown where one pane shows at a time. */
+export const backButton = () => button(page?.back ?? "Back", "arrow-left", async () => page?.choose(null), "quiet back");
+
+/** The narrowest list, and the least room its detail keeps beside it. */
+const LIST_MIN = 220;
+const DETAIL_MIN = 360;
+
+/**
+ * Let the edge between the panes be dragged to resize the list. The width is kept by this browser, so each device
+ * has its own; a double tap on the edge returns to the stylesheet's width.
+ * @param {HTMLElement} split
+ */
+function resizable(split) {
+  const list = /** @type {HTMLElement} */ (split.querySelector(".list-pane"));
+  const grip = document.createElement("div");
+  grip.className = "grip";
+  grip.setAttribute("role", "separator");
+  grip.setAttribute("aria-orientation", "vertical");
+  grip.setAttribute("aria-label", "Resize the list");
+  grip.title = "Drag to resize, double tap to reset";
+  list.after(grip);
+  /** @param {number | null} width */
+  const set = (width) => {
+    if (width === null) split.style.removeProperty("--list");
+    else split.style.setProperty("--list", `${Math.round(Math.min(Math.max(width, LIST_MIN), Math.max(LIST_MIN, split.clientWidth - DETAIL_MIN)))}px`);
+  };
+  set(recall("list.width"));
+  // A width chosen on a wide window still leaves the detail its room on a narrower one.
+  addEventListener("resize", () => split.style.getPropertyValue("--list") && set(recall("list.width")));
+  grip.addEventListener("pointerdown", (down) => {
+    down.preventDefault();
+    grip.setPointerCapture(down.pointerId);
+    grip.classList.add("dragging");
+    // The edge keeps its place under the finger: the list grows by as far as the pointer has moved.
+    const from = list.getBoundingClientRect().width - down.clientX;
+    let moved = false;
+    const move = (/** @type {PointerEvent} */ e) => ((moved = true), set(from + e.clientX));
+    const up = () => {
+      grip.classList.remove("dragging");
+      grip.removeEventListener("pointermove", move);
+      // A tap that dragged nothing chose no width, so the stylesheet's stays in charge.
+      if (moved) keep("list.width", list.getBoundingClientRect().width);
+    };
+    grip.addEventListener("pointermove", move);
+    grip.addEventListener("pointerup", up, { once: true });
+    grip.addEventListener("pointercancel", up, { once: true });
+  });
+  grip.addEventListener("dblclick", () => (keep("list.width", null), set(null)));
+}
 
 /**
  * @param {object} options
@@ -40,9 +94,20 @@ export function splitPage({ param, back, render, changed, params }) {
     if (selected !== before) toTop();
     changed?.(selected, false);
     syncUrl(push);
-    if (animate) transition(draw);
+    // Into an item from the list, or back out to it, is a slide where one pane shows at a time; between items, a fade.
+    if (animate) transition(draw, selected === null ? "back" : before === null ? "forward" : undefined);
     else draw();
   }
+
+  page = { back, choose };
+  resizable($("split"));
+
+  /** The items the page last settled against, in list order. @type {(string | number)[]} */
+  let listed = [];
+  // A window that becomes wide with nothing chosen (a foldable opened on the list) shows the first item, as a wide one does from the start.
+  matchMedia("(min-width: 901px)").addEventListener("change", (wider) => {
+    if (wider.matches && selected === null && listed.length) choose(listed[0] ?? null, false, false);
+  });
 
   window.addEventListener("popstate", () => {
     const before = selected;
@@ -68,6 +133,7 @@ export function splitPage({ param, back, render, changed, params }) {
      */
     settle(ids, complete = true) {
       const before = selected;
+      listed = ids;
       if (complete && selected !== null && !ids.some((id) => String(id) === selected)) selected = null;
       if (selected === null && ids.length && wide()) selected = String(ids[0]);
       if (selected !== before) syncUrl();
@@ -86,7 +152,5 @@ export function splitPage({ param, back, render, changed, params }) {
       });
       return a;
     },
-    /** The button that returns to the list. Only a phone shows it. */
-    backButton: () => button(back, "arrow-left", async () => choose(null), "quiet back"),
   };
 }

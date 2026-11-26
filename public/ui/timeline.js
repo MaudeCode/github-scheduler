@@ -2,30 +2,51 @@
 // One dispatch on a timeline.
 import { askFor, confirmAction } from "./confirm.js";
 import { api, refresh } from "../lib/api.js";
-import { DATE_TIME, TIME, when } from "../lib/format.js";
-import { badge, button, el, relativeEl, runLink } from "./elements.js";
+import { runHref, TIME, when } from "../lib/format.js";
+import { agoEl, badge, button, el } from "./elements.js";
 import { notify } from "./notify.js";
 
 /**
- * One dispatch on a timeline: a dot in its tone, when, which schedule, the dispatch state, the run and its result,
- * and the review actions an unresolved attempt needs. `compact` leaves out the schedule name (the pane already says it).
+ * One dispatch on a timeline, two lines at most: a dot in its tone; which schedule, over where it ran, how it was
+ * started and anything that went wrong; how it went, as one badge that opens the run when there is one; the review
+ * actions an unresolved attempt needs; and when. `compact` leaves out the schedule name (the pane already says it)
+ * and leads with how it went.
  * @param {any} o an occurrence view @param {{ compact?: boolean }} [options]
  */
 export function dispatchItem(o, { compact = false } = {}) {
   const a = o.latestAttempt;
   const li = el("li");
-  const t = el("span", undefined, "t");
-  t.append(el("strong", TIME.format(new Date(o.scheduledAt))), o.trigger === "manual" ? "Manual" : "Scheduled");
-  t.title = when(o.scheduledAt);
-  const what = el("span", undefined, "what");
-  what.append(badge(o.summary));
-  if (a?.dispatch.error) what.append(el("span", a.dispatch.error, "sub"));
-  if (o.retryAt) what.append(el("span", `Retry after ${when(o.retryAt)}`, "sub"));
-  if (o.attempts.length > 1) what.append(el("span", `${o.attempts.length} attempts`, "sub"));
-  const run = el("span", undefined, "run");
-  if (a?.run || !compact) run.append(runLink(a?.run ?? null, a?.request.repository));
-  const result = el("span", undefined, "result");
-  if (a?.workflow) result.append(badge(a.workflow));
+  // Once GitHub has a run, how that run went is what a person wants; until then, how the dispatch itself stands.
+  const went = a?.workflow ?? o.summary;
+  const mark = badge(went);
+  mark.title = went.label;
+  const state = el("span", undefined, "state");
+  if (a?.run) {
+    const run = el("a");
+    run.href = runHref(a.request.repository, a.run.id);
+    run.title = `${went.label} · run #${a.run.id}`;
+    run.append(mark, el("span", `, run #${a.run.id}`, "sr-only"));
+    state.append(run);
+  } else state.append(mark);
+  // Why it stands as it does, in one line: the whole of it is the tooltip, and a tap opens it in place.
+  const why = [
+    ...(compact ? [] : [o.repository]),
+    o.trigger === "manual" ? "Manual" : "Scheduled",
+    ...(a?.workflow && o.summary.tone !== "ok" ? [o.summary.label] : []),
+    ...(a?.dispatch.error ? [a.dispatch.error] : []),
+    ...(o.retryAt ? [`Retry after ${when(o.retryAt)}`] : []),
+    ...(o.attempts.length > 1 ? [`${o.attempts.length} attempts`] : []),
+  ].join(" · ");
+  const sub = el("span", why, "sub");
+  sub.title = why;
+  sub.addEventListener("click", () => sub.classList.toggle("open"));
+  const who = el("span", undefined, "who");
+  if (!compact) {
+    const name = el("a", o.scheduleName, "name");
+    name.href = `/?schedule=${o.scheduleId}`;
+    who.append(name);
+  }
+  who.append(sub);
   const actions = el("span", undefined, "row-action-group");
   if (a && (a.needsReview || (a.dispatch.state === "accepted" && !a.run))) {
     actions.append(
@@ -51,22 +72,11 @@ export function dispatchItem(o, { compact = false } = {}) {
       }),
     );
   }
-  const dot = el("span", undefined, `dot tone-${o.summary.tone}`);
-  if (compact) {
-    const who = el("span", undefined, "who");
-    who.append(what, result.childElementCount ? result : "");
-    const rel = el("strong");
-    rel.append(relativeEl(o.scheduledAt));
-    t.replaceChildren(rel, `${DATE_TIME.format(new Date(o.scheduledAt))} · ${o.trigger === "manual" ? "Manual" : "Scheduled"}`);
-    const tail = el("span", undefined, "tail");
-    tail.append(run, actions);
-    li.append(dot, who, t, tail);
-  } else {
-    const who = el("span", undefined, "who");
-    const name = el("a", o.scheduleName, "name");
-    name.href = `/?schedule=${o.scheduleId}`;
-    who.append(name, el("span", o.repository, "sub"));
-    li.append(t, dot, who, what, run, result, actions);
-  }
+  const dot = el("span", undefined, `dot tone-${went.tone}${went.tone === "pending" ? " live" : ""}`);
+  // Under a day's heading the time of day is enough; in a schedule's own list, how long ago.
+  const t = compact ? agoEl(o.scheduledAt, "t") : el("span", TIME.format(new Date(o.scheduledAt)), "t");
+  t.title = when(o.scheduledAt);
+  // In a schedule's own list the badge leads the line and carries the tone itself.
+  li.append(...(compact ? [state, who] : [dot, who, state]), actions, t);
   return li;
 }

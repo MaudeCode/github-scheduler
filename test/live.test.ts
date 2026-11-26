@@ -161,8 +161,10 @@ test("every page has the same sidebar, marking itself or its section as the curr
     expect(page).toContain(link(current!, label!, true));
     expect(page.replace(' aria-current="page"', "")).toBe(schedules.replace(' aria-current="page"', ""));
   }
-  // Each settings page has tabs for all of them, marking itself.
-  expect((await h.call("GET", "/webhook")).text).toContain('<nav class="subnav" aria-label="Settings"><a href="/tokens">Tokens</a><a href="/webhook" aria-current="page">Webhook</a></nav>');
+  // Each settings page has tabs for all of them, marking itself, and after them the way to sign out, which a tab bar has no room for.
+  const tabs = (await h.call("GET", "/webhook")).text.match(/<nav class="subnav"[^]*?<\/nav>/)?.[0] ?? "";
+  expect(tabs).toStartWith('<nav class="subnav" aria-label="Settings"><a href="/tokens">Tokens</a><a href="/webhook" aria-current="page">Webhook</a>');
+  expect(tabs).toContain('action="/logout"');
   expect((await h.call("GET", "/")).text).not.toContain('class="subnav"');
 });
 

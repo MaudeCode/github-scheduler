@@ -35,7 +35,7 @@ The favicon, installed-app icons, sign-in heading and sidebar use the same blue 
 
 `bun run check:web [screenshot directory]` drives the app in Chromium and WebKit against the demo world. It needs the browsers of the pinned `playwright-core` once: `bunx playwright-core install chromium webkit`.
 
-Set `CHROME` to a Chromium executable if it is outside Playwright's usual cache. The check takes its pages from the sidebar, so a new page is covered when it is added. For each it covers the five Duo viewport sizes plus desktop, navigation that fits its bar, no sideways scrolling, short-screen editor actions and changes in reported safe-area insets. It then slows the fake GitHub down and checks that a first visit shows placeholders rather than an empty page, that a return visit paints before GitHub answers, and that an unchanged poll leaves the page alone; adds a repository and cuts a release from the page; and checks visibility and page restoration with a pending event stream and the SSO flows. It saves screenshots for visual inspection. Native installed-app backgrounding and folding still need a device check.
+Set `CHROME` to a Chromium executable if it is outside Playwright's usual cache. The check takes its pages from the sidebar, so a new page is covered when it is added. For each it covers the five Duo viewport sizes plus desktop, navigation that fits its bar, no sideways scrolling, a window whose panes scroll while its navigation stays put, two-line rows, short-screen editor actions and changes in reported safe-area insets. At the inner display's size it folds and opens the sidebar and resizes the list; at the outer display's it checks a detail's actions stay on screen and that a tap outside closes a question. It then slows the fake GitHub down and checks that a first visit shows placeholders rather than an empty page, that a return visit paints before GitHub answers, and that an unchanged poll leaves the page alone; adds a repository and cuts a release from the page; and checks visibility and page restoration with a pending event stream and the SSO flows. It saves screenshots for visual inspection. Native installed-app backgrounding and folding still need a device check.
 
 ## Container
 
@@ -176,7 +176,7 @@ Exactly-once delivery across SQLite and GitHub is not guaranteed. The service gu
 
 ### Resolving unknown attempts
 
-On the History page (`/history`), an unknown attempt offers:
+On the History page (`/history`), an unknown attempt shows as "Needs review", is counted on the History entry and in the page's bar ("1 to review", which filters to it), and offers:
 
 - **Check GitHub**: run reconciliation now.
 - **Link run…**: enter the run ID you found in GitHub. The run is read back before linking.
