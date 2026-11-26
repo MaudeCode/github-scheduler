@@ -9,7 +9,7 @@ import { api, refresh, start } from "./lib/api.js";
 import { CRON_SHAPES, describeCron, groupRepositories, repositoryName, repositoryOwner, sameName, when } from "./lib/format.js";
 import { block, detailHead, factList, hero } from "./ui/detail.js";
 import { formDialog } from "./ui/dialog.js";
-import { $, badge, button, el, relativeEl, showCount } from "./ui/elements.js";
+import { $, badge, button, el, relativeEl, showCount, untilEl } from "./ui/elements.js";
 import { notify } from "./ui/notify.js";
 import { dispatchItem } from "./ui/timeline.js";
 
@@ -297,9 +297,9 @@ function renderList() {
         status: last ? { label: `Last dispatch: ${last.summary.label}`, tone: last.summary.tone } : s.state,
         name: s.name,
         sub: `${s.repository} · ${describeCron(s.cron) ?? s.cron}`,
-        lead: s.enabled && s.nextRunAt ? relativeEl(s.nextRunAt, true) : "Paused",
-        trail: s.enabled && s.nextRunLocal ? s.nextRunLocal.slice(0, 16) : "",
+        lead: s.enabled && s.nextRunAt ? untilEl(s.nextRunAt) : "Paused",
         off: !s.enabled,
+        title: [last ? `Last dispatch: ${last.summary.label}` : s.state.label, s.enabled && s.nextRunAt ? `Next run ${when(s.nextRunAt)}` : ""].filter(Boolean).join(" · "),
       });
       split.link(a, s.id);
       return li;
@@ -342,7 +342,8 @@ async function renderDetail() {
   fact("State", [badge(s.state)]);
   if (s.createdByToken) {
     const tokenLink = el("a", s.createdByToken.name);
-    tokenLink.href = "/tokens";
+    // Straight to that token: the list narrowed to its name, which beside the list opens it.
+    tokenLink.href = `/tokens?${new URLSearchParams({ q: s.createdByToken.name })}`;
     fact("Created by", ["Token ", tokenLink, s.createdByToken.revoked ? " (revoked)" : ""]);
   }
   if (Object.keys(s.inputs ?? {}).length) fact("Inputs", [el("pre", JSON.stringify(s.inputs, null, 2))], "wide");
@@ -359,7 +360,8 @@ async function renderDetail() {
   timeline.append(...skeletonItems(3));
   recent.append(timeline);
 
-  pane.replaceChildren(split.backButton(), head, heroEl, facts, ...(s.enabled ? [upcoming] : []), recent);
+  // What happened last comes before what is set: whether it ran is what a person opens a schedule to see.
+  pane.replaceChildren(head, heroEl, recent, ...(s.enabled ? [upcoming] : []), block("Details", undefined, facts));
 
   const [next, history] = await Promise.allSettled([
     s.enabled ? api("GET", `/api/cron-preview?${new URLSearchParams({ cron: s.cron, timezone: s.timezone })}`) : Promise.resolve({ next: [] }),

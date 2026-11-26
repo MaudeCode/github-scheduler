@@ -1,6 +1,7 @@
 // @ts-check
 // The parts of a detail pane.
 import { el } from "./elements.js";
+import { backButton } from "./split.js";
 
 /** A titled section of a detail pane, with an optional link or action beside the title, then its content. @param {string} title @param {HTMLElement} [aside] @param {...(Node | string)} content */
 export function block(title, aside, ...content) {
@@ -26,14 +27,24 @@ export function factList() {
   return { facts, fact };
 }
 
-/** The top of a detail pane: what is shown, a line about it, and its actions on the right. @param {string} title @param {string} sub @param {...HTMLElement} actions */
+/**
+ * The top of a detail pane: its bar (the way back to the list where one pane shows at a time, and the actions),
+ * which stays on screen while the pane scrolls, and what is shown with a line about it.
+ * @param {Node | string} title @param {string | (Node | string)[]} sub a string, or parts such as a badge then words @param {...HTMLElement} actions
+ */
 export function detailHead(title, sub, ...actions) {
   const head = el("div", undefined, "detail-head");
-  const text = el("div");
-  text.append(el("h2", title), el("span", sub, "sub"));
+  const bar = el("div", undefined, "detail-bar");
   const toolbar = el("div", undefined, "toolbar");
   toolbar.append(...actions);
-  head.append(text, toolbar);
+  bar.append(backButton(), toolbar);
+  const text = el("div", undefined, "detail-title");
+  const h2 = el("h2");
+  h2.append(title);
+  const line = el("span", undefined, "sub");
+  line.append(...[sub].flat());
+  text.append(h2, line);
+  head.append(bar, text);
   return head;
 }
 

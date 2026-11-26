@@ -7,6 +7,7 @@ import { notify } from "./notify.js";
  * Give a `<dialog>` its frame, so every dialog has the same one: a head with the title from `data-title` (ID
  * `<id>-heading`) and a close button, its own content as the scrolling body, and, when it holds a form with
  * `data-submit`, the actions Cancel and that submit button (ID `<id>-submit`). Markup holds only the content.
+ * A tap outside closes it while nothing has been typed.
  * @param {HTMLDialogElement} dialog
  */
 export function dialogChrome(dialog) {
@@ -17,6 +18,12 @@ export function dialogChrome(dialog) {
   body.append(...(form ?? dialog).childNodes);
   const heading = el("h2", dialog.dataset.title ?? "");
   heading.id = `${dialog.id}-heading`;
+  // Opened, a dialog with no field asking for focus puts it on its title, which a screen reader then reads, not on
+  // Close, where it would draw a ring around a button nobody chose.
+  if (!dialog.querySelector("[autofocus]")) {
+    heading.tabIndex = -1;
+    heading.autofocus = true;
+  }
   dialog.setAttribute("aria-labelledby", heading.id);
   const close = button("Close", "x", async () => dialog.close(), "quiet");
   const head = el("div", undefined, "dialog-head");
@@ -34,6 +41,16 @@ export function dialogChrome(dialog) {
     frame.append(actions);
   }
   if (!form) dialog.append(frame);
+  // A tap outside the dialog closes it, as Cancel does, unless something has been typed into it since it opened.
+  let typed = false;
+  let outside = false;
+  dialog.addEventListener("input", () => (typed = true));
+  dialog.addEventListener("close", () => (typed = false));
+  // Only the backdrop is the dialog itself; a press that began inside (dragging to select) is not a tap outside.
+  dialog.addEventListener("pointerdown", (e) => (outside = e.target === dialog));
+  dialog.addEventListener("click", (e) => {
+    if (e.target === dialog && outside && !typed) dialog.close();
+  });
 }
 
 /**

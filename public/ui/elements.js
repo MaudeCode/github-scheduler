@@ -1,6 +1,6 @@
 // @ts-check
 // The smallest pieces every component is made of: elements, icons buttons, badges, placeholders, and updating without churn.
-import { ago, duration, relative, runHref, when } from "../lib/format.js";
+import { ago, duration, relative, until, when } from "../lib/format.js";
 import { notify } from "./notify.js";
 
 /** @param {string} id */
@@ -60,6 +60,14 @@ export function agoEl(iso, className) {
   return node;
 }
 
+/** How long until `iso` in a few characters ("in 12h"), for the end of a row, kept current by `tick()`; the full moment is its tooltip. @param {string} iso */
+export function untilEl(iso) {
+  const node = el("span", until(iso));
+  node.dataset.until = iso;
+  node.title = when(iso);
+  return node;
+}
+
 /**
  * How long something took, or while `to` is null, how long it has been going: "3m 05s", counting up every second by
  * `tick()`, so a running job's time moves between reads of GitHub.
@@ -82,6 +90,7 @@ export function tick() {
   setInterval(() => {
     for (const node of document.querySelectorAll("[data-rel]")) node.textContent = relative(/** @type {HTMLElement} */ (node).dataset.rel ?? null, "upcoming" in /** @type {HTMLElement} */ (node).dataset);
     for (const node of document.querySelectorAll("[data-ago]")) node.textContent = ago(/** @type {HTMLElement} */ (node).dataset.ago ?? "");
+    for (const node of document.querySelectorAll("[data-until]")) node.textContent = until(/** @type {HTMLElement} */ (node).dataset.until ?? "");
   }, 60_000);
 }
 
@@ -123,9 +132,9 @@ export function button(label, icon, action, className = "") {
   return b;
 }
 
-/** A dot in a badge's tone, with its label for screen readers. @param {{label: string, tone: string}} b */
-export function toneDot(b) {
-  const d = el("span", undefined, `dot tone-${b.tone}`);
+/** A dot in a badge's tone, with its label for screen readers. Something going on now turns. @param {{label: string, tone: string}} b @param {boolean} [live] */
+export function toneDot(b, live = false) {
+  const d = el("span", undefined, `dot tone-${b.tone}${live ? " live" : ""}`);
   d.title = b.label;
   return [d, el("span", b.label, "sr-only")];
 }
@@ -140,15 +149,6 @@ export function githubLink(href, label = "Open on GitHub") {
   a.title = label;
   a.setAttribute("aria-label", label);
   a.append(svgIcon("github"));
-  return a;
-}
-
-/** @param {{id: number} | null} run @param {string} [repository] */
-export function runLink(run, repository) {
-  if (!run) return "—";
-  if (!repository) return `#${run.id}`;
-  const a = el("a", `#${run.id}`);
-  a.href = runHref(repository, run.id);
   return a;
 }
 
@@ -176,11 +176,17 @@ export function show(node, data, build) {
   node.replaceChildren(...build());
 }
 
-/** Change the page inside a view transition where the browser has them and motion is welcome. @param {() => void} update */
-export function transition(update) {
+/**
+ * Change the page inside a view transition where the browser has them and motion is welcome.
+ * @param {() => void} update @param {"forward" | "back"} [nav] into a thing or back out of it, which the stylesheet draws as a slide where one pane shows at a time
+ */
+export function transition(update, nav) {
   if (!document.startViewTransition || matchMedia("(prefers-reduced-motion: reduce)").matches) return update();
+  const root = document.documentElement;
+  if (nav) root.dataset.nav = nav;
+  else delete root.dataset.nav;
   // A resize or a second transition aborts the animation, not the update; that is not an error.
   const { ready, finished } = document.startViewTransition(update);
   ready.catch(() => {});
-  finished.catch(() => {});
+  finished.catch(() => {}).then(() => root.dataset.nav === nav && delete root.dataset.nav);
 }

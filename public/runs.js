@@ -5,7 +5,7 @@ import { listFilters } from "./ui/filters.js";
 import { api, following, keepAnswer, paintKept, recallAnswer, refresh, start } from "./lib/api.js";
 import { plural, when } from "./lib/format.js";
 import { block, detailHead, factList } from "./ui/detail.js";
-import { $, badge, button, durationEl, el, githubLink, relativeEl, show, toneDot } from "./ui/elements.js";
+import { $, badge, bone, button, durationEl, el, githubLink, relativeEl, show, toneDot } from "./ui/elements.js";
 import { runItem, skeletonItems, skeletonList } from "./ui/list.js";
 import { notify } from "./ui/notify.js";
 import { splitPage } from "./ui/split.js";
@@ -112,7 +112,7 @@ function jobSection(job) {
   const current = job.status === "completed" ? null : job.steps.find((/** @type {any} */ s) => s.status === "in_progress");
   const name = el("strong", job.name);
   if (current) name.append(el("span", current.name, "sub"));
-  head.append(...toneDot(job.badge), name, badge(job.badge), durationEl(job.startedAt, job.completedAt, "muted small"));
+  head.append(...toneDot(job.badge, job.status === "in_progress"), name, badge(job.badge), durationEl(job.startedAt, job.completedAt, "muted small"));
   if (job.status === "completed") {
     head.append(
       logs.has(job.id)
@@ -132,7 +132,7 @@ function jobSection(job) {
   steps.append(
     ...job.steps.map((/** @type {any} */ s) => {
       const li = el("li");
-      li.append(...toneDot(s.badge), el("span", s.name, "label"), durationEl(s.startedAt, s.completedAt));
+      li.append(...toneDot(s.badge, s.status === "in_progress"), el("span", s.name, "label"), durationEl(s.startedAt, s.completedAt));
       return li;
     }),
   );
@@ -158,26 +158,27 @@ function renderDetail() {
   if (idle) document.title = "Runs · GitHub Scheduler";
   show(pane, [repository, split.selected, detail, [...logs.keys()], Boolean(runs?.length)], () => {
     if (idle) return [el("p", runs?.length ? "Choose a run" : "")];
-    const back = split.backButton();
-    if (!detail) return [back, block("Jobs", undefined, skeletonList("rows", 3))];
-    if ("error" in detail) return [back, el("p", detail.error, "error")];
+    if (!detail) return [detailHead(bone("w2"), ""), block("Jobs", undefined, skeletonList("rows", 3))];
+    if ("error" in detail) return [detailHead("Run", ""), el("p", detail.error, "error")];
     const { run, jobs } = detail;
     document.title = `${run.workflow ?? "Run"} #${run.id} · GitHub Scheduler`;
 
     const { facts, fact } = factList();
-    fact("Status", [badge(run.badge)]);
     fact("Repository", [repositoryLink(run.repository)]);
     fact("Event", [run.event]);
     if (run.branch) fact("Branch or tag", [run.branch]);
     fact("Commit", [el("code", run.sha.slice(0, 7))]);
-    const started = el("strong");
-    started.append(relativeEl(run.createdAt));
-    fact("Started", [started, el("span", when(run.createdAt), "sub")]);
+    fact("Started", [relativeEl(run.createdAt), el("span", when(run.createdAt), "sub")]);
     fact(run.active ? "Running for" : "Took", [durationEl(run.createdAt, run.active ? null : run.updatedAt)]);
     if (run.attempt > 1) fact("Attempt", [String(run.attempt)]);
 
     const content = !jobs ? [skeletonList("rows", 3)] : jobs.length ? jobs.map(jobSection) : [el("p", "No jobs yet", "muted small")];
-    return [back, detailHead(run.workflow ?? `Run ${run.id}`, run.title ?? "", githubLink(run.htmlUrl)), facts, block("Jobs", jobs?.length ? el("span", tally(jobs), "muted small") : undefined, ...content)];
+    // The jobs come first: how it went, and where it failed, is what a run is opened for.
+    return [
+      detailHead(run.workflow ?? `Run ${run.id}`, [badge(run.badge), [run.title, run.branch].filter(Boolean).join(" · ")], githubLink(run.htmlUrl)),
+      block("Jobs", jobs?.length ? el("span", tally(jobs), "muted small") : undefined, ...content),
+      block("Details", undefined, facts),
+    ];
   });
 }
 

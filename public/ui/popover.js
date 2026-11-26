@@ -15,8 +15,10 @@ export function attachPopover(button, panel) {
     const anchor = button.getBoundingClientRect();
     const edge = 8;
     panel.style.top = `${anchor.bottom + 6}px`;
-    // Its right edge under the button's, as far as the screen allows.
-    panel.style.left = `${Math.min(Math.max(anchor.right - panel.offsetWidth, edge), innerWidth - panel.offsetWidth - edge)}px`;
+    // Its right edge under the button's, as far as the bar the button is in and the screen allow: it opens over its
+    // own pane, not over the navigation beside it.
+    const bar = button.closest(".page-head")?.getBoundingClientRect().left ?? 0;
+    panel.style.left = `${Math.min(Math.max(anchor.right - panel.offsetWidth, bar + edge, edge), innerWidth - panel.offsetWidth - edge)}px`;
   });
 }
 

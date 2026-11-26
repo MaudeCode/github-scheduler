@@ -7,7 +7,7 @@ import { listFilters } from "./ui/filters.js";
 import { api, refresh, start } from "./lib/api.js";
 import { plural, sameName, when } from "./lib/format.js";
 import { dialogChrome, formDialog } from "./ui/dialog.js";
-import { $, button, checkbox, copyValue, el, relativeEl, showCount } from "./ui/elements.js";
+import { $, agoEl, button, checkbox, copyValue, el, relativeEl, showCount } from "./ui/elements.js";
 import { notify } from "./ui/notify.js";
 import { repositoryChoices, repositoryLink, repositoryPicker } from "./ui/repositories.js";
 
@@ -67,7 +67,7 @@ function render() {
         status: t.lastUsedAt ? { label: "In use", tone: "ok" } : { label: "Never used", tone: "neutral" },
         name: t.name,
         sub: summary(t),
-        lead: t.lastUsedAt ? relativeEl(t.lastUsedAt) : "Never used",
+        lead: t.lastUsedAt ? agoEl(t.lastUsedAt) : "Never used",
         off: !t.lastUsedAt,
       });
       split.link(a, t.id);
@@ -139,7 +139,6 @@ function renderDetail() {
   } else repositories.append(el("p", "Every repository the GitHub App is installed on", "muted small"));
 
   pane.replaceChildren(
-    split.backButton(),
     detailHead(t.name, `Created ${when(t.createdAt)}`, ...actions),
     used,
     lines("Access", access, "No access. Edit the token to grant some."),

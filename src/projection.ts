@@ -12,7 +12,7 @@ const DISPATCH: Record<AttemptState, { label: string; tone: Tone }> = {
   rejected: { label: "Rejected", tone: "error" },
   rate_limited: { label: "Rate limited", tone: "warn" },
   not_sent: { label: "Not sent", tone: "warn" },
-  unknown: { label: "Unknown, needs review", tone: "error" },
+  unknown: { label: "Needs review", tone: "error" },
   abandoned: { label: "Not dispatched", tone: "neutral" },
 };
 

@@ -27,9 +27,10 @@ bun run dev                # http://localhost:8080, token demo-operator-token, r
 `DESIGN.md` is the specification. Its **Component map** names the module and function for every piece of UI. Before writing markup, find the piece there and call it.
 
 - **Shared UI comes from `public/ui/`**, data and lifecycle from `public/lib/`. A page file (`public/<page>.js`) holds what only that page knows. When two pages need the same thing, it moves to `ui/` or `lib/` in that change, and `DESIGN.md` gains its line.
-- **A list-and-detail page is a `splitPage`** (`ui/split.js`): it owns the choice, the URL, history, the phone's back button and the wide-screen default. Rows are `pickItem`.
+- **A list-and-detail page is a `splitPage`** (`ui/split.js`): it owns the choice, the URL, history, the phone's back button, the wide-screen default and the edge that resizes the list. Rows are `pickItem`, two lines whatever they hold. A detail pane starts with `detailHead`, whose bar keeps the actions on screen, and leads with what the pane is opened for.
+- **The window is a frame**: `body` never scrolls, a pane does. Put nothing fixed inside a scrolling pane, and check a new page by scrolling it to its end at 382 px and 951 px: the navigation has not moved and the last line is clear of the tab bar.
 - **Every list has filters**, made by `listFilters` (`ui/filters.js`): a repository field wherever rows belong to a repository, a facet for the states people ask about, and search. The page's markup holds only a mount point for the button.
-- **Things link to each other**: a repository name is a `repositoryLink`, a run is a `runLink`, a schedule's name links to the schedule. Someone looking at one thing reaches the related ones in one click.
+- **Things link to each other**: a repository name is a `repositoryLink`, a run is its `runItem` or the badge of how it went, a schedule's name links to the schedule, and a link opens the very thing, not the page it is on. Someone looking at one thing reaches the related ones in one click.
 - **Every state is drawn**: loading is a skeleton in the shape of the content (`skeletonItems`, `skeletonList`, `bone`), empty is one line and the action, an error names the cause. "Empty" is shown only after a load says so.
 - **Paint what is known first**: the server embeds what it has in the page (`data` in `PAGES`, `src/app.ts`), the browser keeps its last answer (`recall`/`keep`), and fresh data replaces it through `show()`, which leaves the DOM alone when nothing changed.
 - **Messages go through `notify()`**; it floats, so nothing below it moves.
@@ -44,7 +45,7 @@ bun run dev                # http://localhost:8080, token demo-operator-token, r
 3. One entry in `PAGES` in `src/app.ts` (`name`, `label`, `icon`, `data`). The sidebar, title, script tag and the browser check pick it up from there.
 4. A section in `DESIGN.md`, and the page's states in the demo world.
 
-Done when `bun run check:web` passes with the new page in its output and you have looked at its screenshots at 382 px and 1440 px.
+Done when `bun run check:web` passes with the new page in its output and you have looked at its screenshots at 382 px, 951 px (a foldable's inner display, where the sidebar is a rail) and 1440 px, one at a time and at full size, for every state the page draws.
 
 ## Server
 

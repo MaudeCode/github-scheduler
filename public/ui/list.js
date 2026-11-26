@@ -14,22 +14,24 @@ export function skeletonItems(n) {
 }
 
 /**
- * One row of a `.pick-list`: a dot, a name with a line under it, and on the right a bold lead with a line under it.
+ * One row of a `.pick-list`, two lines whatever it holds: a dot, the name with a short value at its end, and under
+ * them where it is with a second value. Each is cut short at the end; `title` says the row in full.
  * Returns the row and its link; a split page makes the link choose the item with `split.link(a, id)`.
  * @param {object} row
  * @param {{ label: string, tone: string }} row.status the dot's tone, and what it means for screen readers and the tooltip
  * @param {string} row.name
  * @param {string} row.sub
- * @param {Node | string} [row.lead] the right side's first line, such as a relative time or a version
- * @param {string} [row.trail] the right side's second line
- * @param {boolean} [row.off] the right side is not a live value (paused, no release)
+ * @param {Node | string} [row.lead] the value at the end of the first line, such as a short time or a version
+ * @param {string} [row.trail] the value at the end of the second line
+ * @param {boolean} [row.off] the lead is not a live value (paused, no release)
  * @param {{ icon: string, label: string }} [row.mark] a setting in effect, as an accent icon after the name, such as an automatic patch release
  * @param {string} [row.href]
+ * @param {string} [row.title] the tooltip, when there is more to say than the status
  */
-export function pickItem({ status, name, sub, lead, trail = "", off = false, mark, href }) {
+export function pickItem({ status, name, sub, lead, trail = "", off = false, mark, href, title }) {
   const a = el("a");
   if (href) a.href = href;
-  a.title = status.label;
+  a.title = title ?? status.label;
   const nameEl = el("span", name, "name");
   if (mark) {
     const icon = el("span", undefined, "mark");
@@ -41,12 +43,11 @@ export function pickItem({ status, name, sub, lead, trail = "", off = false, mar
   }
   a.append(...toneDot(status), nameEl, el("span", sub, "sub"));
   if (lead !== undefined) {
-    const next = el("span", undefined, off ? "next off" : "next");
-    const strong = el("strong");
+    const strong = el("strong", undefined, off ? "lead off" : "lead");
     strong.append(lead);
-    next.append(strong, trail);
-    a.append(next);
+    a.append(strong);
   }
+  if (trail) a.append(el("span", trail, "trail"));
   const li = el("li");
   li.append(a);
   return { li, a };
@@ -65,7 +66,7 @@ export function runItem(r, withRepository = false) {
   a.title = [r.badge.label, r.title, r.branch, r.event].filter(Boolean).join(" · ");
   // Some workflows have no name of their own; the run's title, or its number, stands in.
   const where = [withRepository ? r.repository : r.title, r.branch].filter(Boolean).join(" · ") || r.event;
-  a.append(...toneDot(r.badge), el("span", r.workflow || r.title || `Run ${r.id}`, "name"), r.active ? durationEl(r.createdAt, null, "ago") : agoEl(r.createdAt, "ago"), el("span", where, "sub"));
+  a.append(...toneDot(r.badge, r.active), el("span", r.workflow || r.title || `Run ${r.id}`, "name"), r.active ? durationEl(r.createdAt, null, "ago") : agoEl(r.createdAt, "ago"), el("span", where, "sub"));
   const li = el("li");
   li.append(a);
   return { li, a };
