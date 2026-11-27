@@ -409,7 +409,7 @@ Copying the files directly is only safe while the service is stopped, and must i
 
 ## iPhone Duo
 
-The UIKit client in `ios/Scheduler.xcodeproj` hosts one web view. Its system tabs open Schedules, History, Runs, Releases and Settings. List tools open the site's filter and creation controls. On run and repository details, Open on GitHub opens the current record. Settings keeps token and webhook management and sign-out. Retry on the connection screen opens a page with a GET.
+The UIKit client in `ios/Scheduler.xcodeproj` hosts one web view. Its system tabs open Schedules, History, Runs, Releases and Settings. Filter opens a native sheet with the current page’s pickers and search field. Edits immediately update the page, its filter chips and its URL. Earlier clients use the web filter panel. Creation tools open the site’s existing dialogs. On run and repository details, Open on GitHub opens the current record. Settings keeps token and webhook management and sign-out. Retry on the connection screen opens a page with a GET.
 
 Pocket ID sign-in opens the system authentication sheet. `GET /auth/oidc/login?native_challenge=...` binds the validated provider result to the phone's S256 challenge. The fixed app callback carries a single-use code. `POST /auth/native/exchange` accepts JSON with the code and verifier for one minute and sets the normal operator session cookie in WebKit. The operator-token form also works in the app.
 

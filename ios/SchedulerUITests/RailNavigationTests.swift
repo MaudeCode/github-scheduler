@@ -22,14 +22,21 @@ final class RailNavigationTests: XCTestCase {
         else if localConsent.exists { localConsent.tap() }
         XCTAssertTrue(rail.waitForExistence(timeout: 30))
         XCTAssertTrue(rail.isSelected)
-        let add = app.buttons["New schedule"].firstMatch
-        XCTAssertTrue(add.isHittable)
-        add.tap()
-        XCTAssertTrue(app.webViews.buttons["Save schedule"].firstMatch.waitForExistence(timeout: 30))
+        let filter = app.buttons["Filter schedules"].firstMatch
+        filter.tap()
+        let state = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "State")).firstMatch
+        XCTAssertTrue(state.waitForExistence(timeout: 30))
+        state.tap()
+        app.buttons["Paused"].firstMatch.tap()
+        app.buttons["Done"].firstMatch.tap()
+        let paused = app.webViews.links.matching(NSPredicate(format: "label CONTAINS %@", "Site link check")).firstMatch
+        XCTAssertTrue(paused.waitForExistence(timeout: 30))
+        XCTAssertFalse(app.webViews.links.matching(NSPredicate(format: "label CONTAINS %@", "API nightly")).firstMatch.exists)
+        paused.tap()
         let back = app.buttons["Back"].firstMatch
         XCTAssertTrue(back.waitForExistence(timeout: 30))
         back.tap()
-        XCTAssertTrue(add.waitForExistence(timeout: 30))
+        XCTAssertTrue(paused.waitForExistence(timeout: 30))
         XCTAssertTrue(rail.isSelected)
     }
 }

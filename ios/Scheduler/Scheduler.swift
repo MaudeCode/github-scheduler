@@ -1,5 +1,6 @@
 import AuthenticationServices
 import CryptoKit
+import SwiftUI
 import UIKit
 import WebKit
 
@@ -42,10 +43,11 @@ private struct RailState: Decodable, Equatable {
     let tab: String
     let context: String
     let back: Bool
+    let filters: FilterSheetState?
     let modal: Bool
 }
 
-final class SchedulerController: UITabBarController, UITabBarControllerDelegate, WKNavigationDelegate, WKScriptMessageHandler, ASWebAuthenticationPresentationContextProviding {
+final class SchedulerController: UITabBarController, UITabBarControllerDelegate, WKNavigationDelegate, WKScriptMessageHandler, UIAdaptivePresentationControllerDelegate, ASWebAuthenticationPresentationContextProviding {
     private let host = Bundle.main.object(forInfoDictionaryKey: "SchedulerHost") as! String
     private var signInTask: Task<Void, Never>?
     private var authentication: ASWebAuthenticationSession?
@@ -62,6 +64,7 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
     }
     private var web: WKWebView!
     private var rail: RailState?
+    private var filterSheet: UIHostingController<FilterSheet>?
     private var unavailableView: UIContentUnavailableView?
     private var retryURL: URL?
 
@@ -108,6 +111,7 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
 
     private func showLogin() {
         rail = nil
+        updateFilterSheet(nil)
         setViewControllers([page()], animated: false)
         setTabBarHidden(true, animated: false)
         attach()
@@ -142,9 +146,42 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
         content.navigationItem.leftBarButtonItem?.accessibilityLabel = "Back"
     }
 
-    private func command(_ name: String, path: String = "", context: String) {
+    private func command(_ name: String, path: String = "", context: String, value: String = "", revision: Int = 0) {
         guard isScheduler(web.url) else { return }
-        web.callAsyncJavaScript("window.schedulerRail?.(action, path, context)", arguments: ["action": name, "path": path, "context": context], in: nil, in: .page, completionHandler: nil)
+        web.callAsyncJavaScript("window.schedulerRail?.(action, path, context, value, revision)",
+            arguments: ["action": name, "path": path, "context": context, "value": value, "revision": revision], in: nil, in: .page, completionHandler: nil)
+    }
+
+    private func updateFilterSheet(_ snapshot: FilterSheetState?) {
+        if let sheet = filterSheet {
+            if let snapshot, snapshot.id == sheet.rootView.editor.state.id {
+                sheet.rootView.editor.receive(snapshot)
+                return
+            }
+            filterSheet = nil
+            if sheet.presentingViewController != nil {
+                sheet.dismiss(animated: true) { [weak self] in self?.updateFilterSheet(self?.rail?.filters) }
+                return
+            }
+        }
+        guard let snapshot, presentedViewController == nil, unavailableView == nil else { return }
+        let id = snapshot.id
+        let editor = FilterEditor(state: snapshot, edit: { [weak self] key, value, revision in
+            self?.command("setFilter", path: key, context: id, value: value, revision: revision)
+        }, close: { [weak self] in self?.command("closeFilters", context: id) })
+        let sheet = UIHostingController(rootView: FilterSheet(editor: editor))
+        sheet.modalPresentationStyle = .pageSheet
+        sheet.sheetPresentationController?.detents = [.medium(), .large()]
+        sheet.sheetPresentationController?.largestUndimmedDetentIdentifier = .medium
+        sheet.sheetPresentationController?.prefersGrabberVisible = true
+        sheet.presentationController?.delegate = self
+        filterSheet = sheet
+        present(sheet, animated: true)
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        guard let sheet = filterSheet, sheet === presentationController.presentedViewController else { return }
+        command("closeFilters", context: sheet.rootView.editor.state.id)
     }
 
     func tabBarController(_ tabBarController: UITabBarController, shouldSelect viewController: UIViewController) -> Bool {
@@ -176,6 +213,7 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
         let index = next.tabs.firstIndex { $0.path == next.tab } ?? 0
         if selectedIndex != index { selectedIndex = index }
         attach()
+        updateFilterSheet(next.filters)
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
@@ -298,6 +336,7 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
             screen.trailingAnchor.constraint(equalTo: view.trailingAnchor), screen.topAnchor.constraint(equalTo: view.topAnchor),
             screen.bottomAnchor.constraint(equalTo: view.bottomAnchor)])
         unavailableView = screen
+        updateFilterSheet(nil)
         UIAccessibility.post(notification: .screenChanged, argument: screen)
     }
 

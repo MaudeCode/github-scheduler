@@ -68,6 +68,7 @@ export function listFilters({ name, label, mount, fields, onChange, sync }) {
   for (const field of fields) {
     const control = field.kind === "select" ? el("select") : el("input");
     control.id = `${name}-${field.key}`;
+    control.name = field.key;
     if (control instanceof HTMLSelectElement) fill(control, field, field.options ?? []);
     else {
       control.type = "search";
