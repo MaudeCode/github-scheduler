@@ -1,7 +1,7 @@
 // @ts-check
 // The filters of a list: one small button that opens a panel of fields, chips naming what is narrowing the list,
 // and the URL holding it all. Every list page makes one with `listFilters`; none builds filter controls itself.
-import { el, svgIcon } from "./elements.js";
+import { button as iconButton, el, svgIcon } from "./elements.js";
 import { attachPopover, markFilter } from "./popover.js";
 
 /**
@@ -36,9 +36,12 @@ export function listFilters({ name, label, mount, fields, onChange, sync }) {
   button.type = "button";
   button.id = `${name}-filter-button`;
   button.title = label;
+  button.dataset.railTool = "filter";
   button.setAttribute("aria-label", label);
   button.append(svgIcon("list-filter"));
   const panel = el("div", undefined, "popover-panel");
+  const close = iconButton("Close filters", "x", async () => panel.hidePopover(), "quiet filter-close");
+  panel.append(close);
   panel.id = `${name}-filters`;
   const chips = el("div", undefined, "filter-chips");
   chips.setAttribute("aria-label", "Active filters");
@@ -94,6 +97,7 @@ export function listFilters({ name, label, mount, fields, onChange, sync }) {
 
   function show() {
     const on = active();
+    button.dataset.filterCount = String(on.length);
     markFilter(button, on.map((a) => a.text));
     chips.hidden = !on.length;
     chips.replaceChildren(
@@ -128,7 +132,7 @@ export function listFilters({ name, label, mount, fields, onChange, sync }) {
     else {
       const url = new URL(location.href);
       writeParams(url.searchParams);
-      history.replaceState(null, "", url);
+      history.replaceState(history.state, "", url);
     }
     onChange(values, key, false);
   }

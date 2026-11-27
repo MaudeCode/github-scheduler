@@ -44,6 +44,7 @@ jobs:
       sha: ${{ steps.check.outputs.sha }}
       prerelease: ${{ steps.check.outputs.prerelease }}
       checks: ${{ steps.check.outputs.checks }}
+      ios_changed: ${{ steps.client.outputs.changed }}
     steps:
       - id: check
         uses: MaudeCode/.github/actions/release-preflight@7142f8bc63e5e63cdc7d0c4605f3a283de59624c # main
@@ -53,6 +54,26 @@ jobs:
           checks: |
             ci.yml: Typecheck and tests
             ci.yml: Browser checks
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.check.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compare the packaged Scheduler client with the last release
+        id: client
+        run: |
+          set -euo pipefail
+          previous=$(git describe --first-parent --tags --always --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' HEAD)
+          released=''
+          if [[ "$previous" == v* ]]; then released=$(ios/release-inputs "$previous"); fi
+          candidate=$(ios/release-inputs HEAD)
+          if [[ "$candidate" == "$released" ]]; then
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+            echo "Scheduler client matches $previous." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+            echo "Scheduler client changed since $previous." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   # A workflow change that merged now would leave this release published and untagged: GitHub refuses the workflow's
   # token when it tags a commit whose workflow files differ from main's. So open pull requests that change one are
@@ -80,6 +101,75 @@ jobs:
       version: ${{ needs.preflight.outputs.version }}
       sha: ${{ needs.preflight.outputs.sha }}
       passed: ${{ needs.preflight.outputs.checks }}
+
+  publish-ios:
+    name: Publish changed iOS client
+    needs: [preflight, freeze, validate]
+    if: needs.preflight.outputs.ios_changed == 'true'
+    runs-on: xcode-27
+    environment: testflight
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+      SCHEDULER_HOST: ${{ secrets.SCHEDULER_IOS_HOST }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          persist-credentials: false
+      - name: Resolve app identity and marketing version
+        id: app
+        env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          [[ -n "${SCHEDULER_HOST:-}" && "$SCHEDULER_HOST" != scheduler.example.com ]] || { echo "::error::Set SCHEDULER_IOS_HOST for the testflight environment"; exit 1; }
+          bundle=$(xcodebuild -project ios/Scheduler.xcodeproj -scheme Scheduler -configuration Release \
+            -destination generic/platform=iOS -showBuildSettings -json | jq -er '.[] | select(.target == "Scheduler") | .buildSettings.PRODUCT_BUNDLE_IDENTIFIER')
+          echo "bundle=$bundle" >> "$GITHUB_OUTPUT"
+          echo "version=${RELEASE_VERSION%%-*}" >> "$GITHUB_OUTPUT"
+      - id: number
+        uses: MaudeCode/.github/actions/ios-build-number@4bbc93c8a0c4d2775fb9cbc614ad877a3c7ad3a9
+        with:
+          bundle-id: ${{ steps.app.outputs.bundle }}
+          version: ${{ steps.app.outputs.version }}
+          commit: ${{ needs.preflight.outputs.sha }}
+          app-store-connect-key-id: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          app-store-connect-issuer-id: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          app-store-connect-private-key: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+      - id: signing
+        uses: MaudeCode/.github/actions/ios-signing@4bbc93c8a0c4d2775fb9cbc614ad877a3c7ad3a9
+        with:
+          bundle-ids: ${{ steps.app.outputs.bundle }}
+          certificate-p12-base64: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_P12_BASE64 }}
+          certificate-password: ${{ secrets.IOS_DISTRIBUTION_CERTIFICATE_PASSWORD }}
+          app-store-connect-key-id: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          app-store-connect-issuer-id: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          app-store-connect-private-key: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+      - name: Archive the release commit
+        env:
+          TEAM: ${{ steps.signing.outputs.team-id }}
+          PROFILE: ${{ fromJSON(steps.signing.outputs.profiles)[steps.app.outputs.bundle] }}
+          VERSION: ${{ steps.app.outputs.version }}
+          BUILD: ${{ steps.number.outputs.build-number }}
+        run: |
+          xcodebuild -quiet archive -project ios/Scheduler.xcodeproj -scheme Scheduler -configuration Release \
+            -destination generic/platform=iOS -archivePath "$RUNNER_TEMP/Scheduler.xcarchive" \
+            DEVELOPMENT_TEAM="$TEAM" CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY="Apple Distribution" \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE" SCHEDULER_HOST="$SCHEDULER_HOST" \
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD"
+      - uses: MaudeCode/.github/actions/ios-publish@4bbc93c8a0c4d2775fb9cbc614ad877a3c7ad3a9
+        with:
+          archive: ${{ runner.temp }}/Scheduler.xcarchive
+          export-options: ${{ steps.signing.outputs.export-options }}
+          bundle-id: ${{ steps.app.outputs.bundle }}
+          version: ${{ steps.app.outputs.version }}
+          build-number: ${{ steps.number.outputs.build-number }}
+          commit: ${{ needs.preflight.outputs.sha }}
+          upload: true
+          app-store-connect-key-id: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          app-store-connect-issuer-id: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          app-store-connect-private-key: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
 
   image:
     name: Publish Docker (${{ matrix.arch }})
@@ -139,7 +229,11 @@ jobs:
 
   manifest:
     name: Publish multi-platform tags
-    needs: [preflight, image]
+    needs: [preflight, image, publish-ios]
+    # Updating latest deploys the site. Wait for this release's client when the package changed.
+    if: >-
+      always() && !cancelled() && needs.image.result == 'success' &&
+      (needs.publish-ios.result == 'success' || (needs.preflight.outputs.ios_changed == 'false' && needs.publish-ios.result == 'skipped'))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -181,6 +275,7 @@ jobs:
   release:
     name: Tag and create the GitHub release
     needs: [preflight, manifest]
+    if: always() && !cancelled() && needs.manifest.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

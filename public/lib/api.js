@@ -1,6 +1,7 @@
 // @ts-check
 // Talking to the server: API calls, what a page kept from its last visit, and the page lifecycle (first view, live reloads, following GitHub).
 import { $, tick } from "../ui/elements.js";
+import { startRail } from "./duo.js";
 import { notify } from "../ui/notify.js";
 
 /**
@@ -163,6 +164,7 @@ export async function refresh() {
  */
 export function start(load) {
   loadPage = load;
+  startRail();
   const first = JSON.parse(/** @type {HTMLElement} */ ($("first-view")).textContent ?? "{}");
   // A profile picture that will not load gives way to the person's initials.
   const picture = /** @type {HTMLImageElement | null} */ (document.querySelector(".avatar img"));

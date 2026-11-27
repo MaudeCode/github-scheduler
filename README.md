@@ -406,3 +406,13 @@ Copying the files directly is only safe while the service is stopped, and must i
 3. Ensure each target workflow has an `on: workflow_dispatch` trigger with the inputs your schedules send.
 4. Store the operator token and App private key as secrets mounted as files. Deploy one replica with a persistent volume at `/data`, behind TLS.
 5. Create schedules, confirm a manual "Run now" reaches the workflow, and only then remove or disable the workflow's native `schedule:` trigger.
+
+## iPhone Duo
+
+The UIKit client in `ios/Scheduler.xcodeproj` hosts one web view. Its system tabs open Schedules, History, Runs, Releases and Settings. List tools open the site's filter and creation controls. On run and repository details, Open on GitHub opens the current record. Settings keeps token and webhook management and sign-out. Retry on the connection screen opens a page with a GET.
+
+Pocket ID sign-in opens the system authentication sheet. `GET /auth/oidc/login?native_challenge=...` binds the validated provider result to the phone's S256 challenge. The fixed app callback carries a single-use code. `POST /auth/native/exchange` accepts JSON with the code and verifier for one minute and sets the normal operator session cookie in WebKit. The operator-token form also works in the app.
+
+For a simulator run, start `bun ios/simulator-site.ts` and build with `SCHEDULER_HOST=localhost:<printed port>`. The loopback site uses sample repositories and a test identity provider. Run the native test with `SCHEDULER_TEST_DEVICE=<fresh Duo UDID> bun ios/simulator-site.ts --test`. It exercises cold-start recovery, the system sign-in sheet and native Back.
+
+Native PR testing is scoped to the iOS project, icon, rail bridge and iOS workflow. A release compares packaged app, project and icon inputs with the preceding release. When they change, the protected `testflight` job archives the release commit with the site's hostname from `SCHEDULER_IOS_HOST` and publishes through the shared Apple signing actions before tagging. Web-only releases ship to installed clients through the site.

@@ -1,0 +1,343 @@
+import AuthenticationServices
+import CryptoKit
+import UIKit
+import WebKit
+
+@main
+final class SchedulerApp: UIResponder, UIApplicationDelegate {}
+
+final class SchedulerScene: UIResponder, UIWindowSceneDelegate {
+    var window: UIWindow?
+    static let canvas = UIColor(named: "LaunchBackground") ?? .systemBackground
+
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
+        guard let scene = scene as? UIWindowScene else { return }
+        let window = UIWindow(windowScene: scene)
+        window.backgroundColor = Self.canvas
+        window.rootViewController = SchedulerController()
+        self.window = window
+        window.makeKeyAndVisible()
+    }
+
+    func sceneDidBecomeActive(_ scene: UIScene) {
+        (window?.rootViewController as? SchedulerController)?.retryUnavailable()
+    }
+
+    func sceneDidDisconnect(_ scene: UIScene) {
+        (window?.rootViewController as? SchedulerController)?.disconnect()
+        window = nil
+    }
+}
+
+private struct Destination: Decodable, Equatable {
+    let path: String
+    let name: String
+    let symbol: String?
+    let badge: Int?
+}
+
+private struct RailState: Decodable, Equatable {
+    let tabs: [Destination]
+    let actions: [Destination]
+    let tab: String
+    let context: String
+    let back: Bool
+    let modal: Bool
+}
+
+final class SchedulerController: UITabBarController, UITabBarControllerDelegate, WKNavigationDelegate, WKScriptMessageHandler, ASWebAuthenticationPresentationContextProviding {
+    private let host = Bundle.main.object(forInfoDictionaryKey: "SchedulerHost") as! String
+    private var signInTask: Task<Void, Never>?
+    private var authentication: ASWebAuthenticationSession?
+    private var origin: URL {
+        #if DEBUG
+        if URL(string: "http://" + host)?.host == "localhost" { return URL(string: "http://" + host)! }
+        #endif
+        return URL(string: "https://" + host)!
+    }
+
+    private func isScheduler(_ url: URL?) -> Bool {
+        guard let url else { return false }
+        return url.scheme == origin.scheme && url.host == origin.host && url.port == origin.port
+    }
+    private var web: WKWebView!
+    private var rail: RailState?
+    private var unavailableView: UIContentUnavailableView?
+    private var retryURL: URL?
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = SchedulerScene.canvas
+        delegate = self
+        let configuration = WKWebViewConfiguration()
+        configuration.applicationNameForUserAgent = "SchedulerDuo/1"
+        configuration.userContentController.add(self, name: "schedulerRail")
+        let script = try! String(contentsOf: Bundle.main.url(forResource: "SchedulerRail", withExtension: "js")!, encoding: .utf8)
+        let expected = String(decoding: try! JSONEncoder().encode(origin.absoluteString), as: UTF8.self)
+        configuration.userContentController.addUserScript(WKUserScript(
+            source: "if (location.origin === \(expected)) {\n\(script)\n}", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        web = WKWebView(frame: .zero, configuration: configuration)
+        // Let the native canvas show through until the first document paints.
+        web.isOpaque = false
+        web.backgroundColor = .clear
+        web.scrollView.backgroundColor = .clear
+        web.underPageBackgroundColor = .clear
+        web.navigationDelegate = self
+        web.scrollView.contentInsetAdjustmentBehavior = .never
+        web.translatesAutoresizingMaskIntoConstraints = false
+        showLogin()
+        loadPage(origin)
+    }
+
+    func disconnect() {
+        signInTask?.cancel()
+        authentication?.cancel()
+        web?.configuration.userContentController.removeScriptMessageHandler(forName: "schedulerRail")
+    }
+
+    private func page(_ item: Destination? = nil) -> UINavigationController {
+        let content = UIViewController()
+        content.view.backgroundColor = SchedulerScene.canvas
+        let navigation = UINavigationController(rootViewController: content)
+        navigation.setNavigationBarHidden(true, animated: false)
+        if let item {
+            navigation.tabBarItem = UITabBarItem(title: item.name, image: UIImage(systemName: item.symbol ?? "circle"), tag: 0)
+        }
+        return navigation
+    }
+
+    private func showLogin() {
+        rail = nil
+        setViewControllers([page()], animated: false)
+        setTabBarHidden(true, animated: false)
+        attach()
+    }
+
+    private func attach() {
+        guard let nav = selectedViewController as? UINavigationController, let content = nav.topViewController else { return }
+        if web.superview !== content.view {
+            web.removeFromSuperview()
+            content.view.addSubview(web)
+            let area = content.view.safeAreaLayoutGuide
+            NSLayoutConstraint.activate([web.leadingAnchor.constraint(equalTo: area.leadingAnchor),
+                web.trailingAnchor.constraint(equalTo: area.trailingAnchor), web.topAnchor.constraint(equalTo: area.topAnchor),
+                web.bottomAnchor.constraint(equalTo: area.bottomAnchor)])
+        }
+        guard let rail else { return }
+        nav.setNavigationBarHidden(!rail.back, animated: false)
+        content.navigationItem.leftBarButtonItem = rail.back ? UIBarButtonItem(
+            image: UIImage(systemName: "chevron.backward"), primaryAction: UIAction(title: "Back") { [weak self] _ in
+                self?.command("back", context: rail.context)
+            }) : nil
+        let pageItems = rail.actions.map { action in
+            let item = UIBarButtonItem(image: UIImage(systemName: action.symbol ?? "circle"), primaryAction: UIAction(title: action.name) { [weak self] _ in
+                self?.command("openAction", path: action.path, context: rail.context)
+            })
+            if let count = action.badge, count > 0 { item.badge = .count(count) }
+            item.accessibilityLabel = action.name
+            return item
+        }
+        content.setToolbarItems(pageItems, animated: false)
+        nav.setToolbarHidden(pageItems.isEmpty, animated: false)
+        content.navigationItem.leftBarButtonItem?.accessibilityLabel = "Back"
+    }
+
+    private func command(_ name: String, path: String = "", context: String) {
+        guard isScheduler(web.url) else { return }
+        web.callAsyncJavaScript("window.schedulerRail?.(action, path, context)", arguments: ["action": name, "path": path, "context": context], in: nil, in: .page, completionHandler: nil)
+    }
+
+    func tabBarController(_ tabBarController: UITabBarController, shouldSelect viewController: UIViewController) -> Bool {
+        rail?.modal != true
+    }
+
+    func tabBarController(_ tabBarController: UITabBarController, didSelect viewController: UIViewController) {
+        guard let rail, rail.tabs.indices.contains(selectedIndex) else { return }
+        attach()
+        command("navigate", path: rail.tabs[selectedIndex].path, context: rail.context)
+    }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        let source = message.frameInfo.securityOrigin
+        guard message.frameInfo.isMainFrame, source.protocol == origin.scheme, source.host == origin.host,
+              source.port == (origin.port ?? 0) || (origin.port == nil && source.port == 443),
+              let data = try? JSONSerialization.data(withJSONObject: message.body),
+              let next = try? JSONDecoder().decode(RailState.self, from: data) else { return }
+        guard !next.tabs.isEmpty else { return }
+        guard rail != next else { return }
+        if rail?.tabs != next.tabs {
+            setViewControllers(next.tabs.map { page($0) }, animated: false)
+            setTabBarHidden(false, animated: false)
+        }
+        for (tab, controller) in zip(next.tabs, viewControllers ?? []) {
+            controller.tabBarItem.badgeValue = tab.badge.flatMap { $0 > 0 ? String($0) : nil }
+        }
+        rail = next
+        let index = next.tabs.firstIndex { $0.path == next.tab } ?? 0
+        if selectedIndex != index { selectedIndex = index }
+        attach()
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = action.request.url else { decisionHandler(.cancel); return }
+        if action.targetFrame?.isMainFrame == false { decisionHandler(.allow); return }
+        if isScheduler(url), url.path == "/auth/oidc/login", action.targetFrame?.isMainFrame == true {
+            decisionHandler(.cancel)
+            startSignIn(url)
+            return
+        }
+        if isScheduler(url), action.targetFrame != nil { decisionHandler(.allow); return }
+        decisionHandler(.cancel)
+        if action.navigationType == .linkActivated, ["https", "http"].contains(url.scheme) {
+            UIApplication.shared.open(url)
+        }
+    }
+
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        view.window ?? ASPresentationAnchor()
+    }
+
+    private func startSignIn(_ login: URL) {
+        guard signInTask == nil, view.window != nil else { return }
+        signInTask = Task { @MainActor in
+            defer { signInTask = nil }
+            do {
+                let supported = try await web.evaluateJavaScript(#"!!document.querySelector('a[data-native-handoff="1"]')"#)
+                guard supported as? Bool == true else { throw SignInError.serverUpdate }
+                try Task.checkCancellation()
+                let verifier = Self.base64URL(SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) })
+                let challenge = Self.base64URL(Data(SHA256.hash(data: Data(verifier.utf8))))
+                let start = login.appending(queryItems: [URLQueryItem(name: "native_challenge", value: challenge)])
+                let callback = try await systemSignIn(start)
+                try Task.checkCancellation()
+                guard let fields = URLComponents(url: callback, resolvingAgainstBaseURL: false),
+                      fields.scheme == Self.callbackScheme, fields.host == "sign-in", fields.path.isEmpty,
+                      fields.queryItems?.first(where: { $0.name == "state" })?.value == challenge,
+                      let code = fields.queryItems?.first(where: { $0.name == "code" })?.value,
+                      isScheduler(web.url) else { throw SignInError.denied }
+                // The POST runs in WebKit's cookie store. Only Scheduler sets the HttpOnly session cookie.
+                _ = try await web.callAsyncJavaScript("""
+                    const res = await fetch("/auth/native/exchange", {
+                      method: "POST", credentials: "same-origin", redirect: "error",
+                      headers: {"Content-Type": "application/json"}, body: JSON.stringify({code, verifier})
+                    });
+                    if (!res.ok) throw new Error("Sign-in expired");
+                    const destination = new URL((await res.json()).returnTo, location.origin);
+                    if (destination.origin !== location.origin) throw new Error("Invalid destination");
+                    location.replace(destination.href);
+                    """, arguments: ["code": code, "verifier": verifier], in: nil, contentWorld: .defaultClient)
+            } catch {
+                if Task.isCancelled || (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin { return }
+                let message = (error as? SignInError)?.errorDescription ?? "Return to Scheduler and try signing in again."
+                let alert = UIAlertController(title: "Couldn’t sign in", message: message, preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: "OK", style: .default))
+                present(alert, animated: true)
+            }
+        }
+    }
+
+    private static let callbackScheme = "house.thezoo.githubscheduler"
+
+    private func systemSignIn(_ url: URL) async throws -> URL {
+        defer { authentication = nil }
+        return try await withCheckedThrowingContinuation { continuation in
+            let session = ASWebAuthenticationSession(url: url, callback: .customScheme(Self.callbackScheme)) { result, error in
+                if let result { continuation.resume(returning: result) }
+                else { continuation.resume(throwing: error ?? SignInError.denied) }
+            }
+            authentication = session
+            session.presentationContextProvider = self
+            if !session.start() { continuation.resume(throwing: SignInError.presentation) }
+        }
+    }
+
+    private static func base64URL(_ bytes: Data) -> String {
+        bytes.base64EncodedString().replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    }
+
+    private enum SignInError: LocalizedError {
+        case serverUpdate, denied, presentation
+        var errorDescription: String? {
+            switch self {
+            case .serverUpdate: "This Scheduler server needs an update to support iPhone sign-in."
+            case .denied: "Pocket ID sign-in was denied or expired."
+            case .presentation: "iOS couldn’t open the sign-in sheet. Try again."
+            }
+        }
+    }
+
+    private func loadPage(_ url: URL) {
+        web.load(URLRequest(url: url, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 15))
+    }
+
+    func retryUnavailable() {
+        guard let url = retryURL, !web.isLoading else { return }
+        loadPage(url)
+    }
+
+    private func unavailable(_ url: URL?, message: String? = nil) {
+        // Retry only a page GET. Action requests and sign-in callbacks belong to their original attempts.
+        if let url, isScheduler(url), ["", "/", "/history", "/runs", "/releases", "/tokens", "/webhook"].contains(url.path) {
+            retryURL = url
+        } else { retryURL = origin }
+        var config = UIContentUnavailableConfiguration.empty()
+        config.image = UIImage(systemName: "network.slash")
+        config.text = "Scheduler is unreachable"
+        config.secondaryText = message ?? "Connect to your home network or Tailscale, then retry."
+        config.button.title = "Retry connection"
+        config.button.image = UIImage(systemName: "arrow.clockwise")
+        config.buttonProperties.primaryAction = UIAction(title: "Retry connection") { [weak self] _ in self?.retryUnavailable() }
+        if let unavailableView { unavailableView.configuration = config; return }
+        let screen = UIContentUnavailableView(configuration: config)
+        screen.backgroundColor = .systemBackground
+        screen.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(screen)
+        NSLayoutConstraint.activate([screen.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            screen.trailingAnchor.constraint(equalTo: view.trailingAnchor), screen.topAnchor.constraint(equalTo: view.topAnchor),
+            screen.bottomAnchor.constraint(equalTo: view.bottomAnchor)])
+        unavailableView = screen
+        UIAccessibility.post(notification: .screenChanged, argument: screen)
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                 decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        if response.isForMainFrame, isScheduler(response.response.url),
+           let http = response.response as? HTTPURLResponse, (500...599).contains(http.statusCode),
+           http.value(forHTTPHeaderField: "X-Scheduler-Page") != "login" {
+            unavailable(http.url)
+            decisionHandler(.cancel)
+        } else { decisionHandler(.allow) }
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        if rail != nil { showLogin() }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard isScheduler(webView.url) else { return }
+        unavailableView?.removeFromSuperview()
+        unavailableView = nil
+        retryURL = nil
+    }
+
+    private func navigationFailed(_ error: Error) {
+        let failure = error as NSError
+        if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
+        // WebKit also reports a policy cancellation when opening the system sign-in sheet or an external link.
+        if failure.domain == "WebKitErrorDomain" && failure.code == 102 { return }
+        unavailable(failure.userInfo[NSURLErrorFailingURLErrorKey] as? URL,
+                    message: failure.domain == NSURLErrorDomain ? nil : failure.localizedDescription)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        navigationFailed(error)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        navigationFailed(error)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { webView.reload() }
+}
