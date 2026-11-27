@@ -147,6 +147,7 @@ export function githubLink(href, label = "Open on GitHub") {
   const a = externalLink(href, "");
   a.className = "button icon quiet";
   a.title = label;
+  a.dataset.railTool = "github";
   a.setAttribute("aria-label", label);
   a.append(svgIcon("github"));
   return a;

@@ -592,7 +592,14 @@ body.login-page { display: block; overflow-y: auto; }
 /* One pane at a time: the list, or the chosen item over it with a way back. Its bar holds the way back and the
    actions and stays put; the name scrolls with what it names. */
 @media (max-width: 900px) {
-  :root { --gutter: var(--space-4); }
+  :root { --gutter: var(--space-4); --single-pane: 1; }
+  .form-columns, .cron-parts { grid-template-columns: 1fr; }
+}
+/* The native tabs already sit outside the web view's measured width. */
+@media (min-width: 701px) {
+  :root[data-duo] { --single-pane: 0; }
+}
+@container style(--single-pane: 1) {
   main.split { grid-template-columns: minmax(0, 1fr); }
   .split > .detail-pane { grid-column: 1; }
   .list-pane { border-right: 0; }
@@ -604,7 +611,6 @@ body.login-page { display: block; overflow-y: auto; }
   .detail-title { padding: var(--space-3) 0 0; }
   .detail-title h2 { font-size: var(--text-xl); white-space: normal; overflow-wrap: anywhere; }
   .detail-title .sub { white-space: normal; overflow-wrap: anywhere; flex-wrap: wrap; }
-  .form-columns, .cron-parts { grid-template-columns: 1fr; }
 }
 @media (pointer: coarse) {
   input, select, textarea { font-size: max(16px, 1rem); }
@@ -666,3 +672,13 @@ body.login-page { display: block; overflow-y: auto; }
   .dialog-head { min-height: 48px; }
   .actions { padding-top: var(--space-2); padding-bottom: var(--space-2); }
 }
+
+/* UIKit takes these controls only after the installed bridge accepts the page's rail. */
+.filter-close { display: none; }
+:root[data-duo] body { display: flex; flex-direction: column; }
+:root[data-duo] main { flex: 1; }
+:root[data-duo] .side, :root[data-duo] [data-rail-tool], :root[data-duo] .back { display: none; }
+:root[data-duo] .subnav-session { display: flex; align-items: center; gap: var(--space-1); margin-left: auto; }
+:root[data-duo] .filter-close { display: flex; margin-left: auto; }
+:root[data-duo] .popover-panel { max-height: calc(100dvh - 16px); overflow-y: auto; }
+:root[data-duo] #status { bottom: var(--space-3); }

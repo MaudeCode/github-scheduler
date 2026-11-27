@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import * as client from "openid-client";
 import { cookieHeader, readCookie, type Identity, type ProviderSession } from "./auth";
 import { isSecureOrLoopback, type OidcConfig } from "./config";
@@ -10,10 +10,10 @@ const LOGIN_TTL_MS = 10 * 60_000;
 const MAX_PENDING = 1000;
 export const CALLBACK_PATH = "/auth/oidc/callback";
 
-type Pending = { state: string; nonce: string; verifier: string; createdAt: number; returnTo: string; silent: boolean };
+type Pending = { state: string; nonce: string; verifier: string; createdAt: number; returnTo: string; silent: boolean; nativeChallenge?: string };
 
 export type OidcResult =
-  | { ok: true; identity: Extract<Identity, { method: "oidc" }>; returnTo: string; provider?: ProviderSession }
+  | { ok: true; identity: Extract<Identity, { method: "oidc" }>; returnTo: string; provider?: ProviderSession; nativeChallenge?: string }
   | { ok: false; status: 401 | 403; message: string; silent: boolean };
 
 /**
@@ -23,6 +23,27 @@ export type OidcResult =
 export class Oidc {
   private configuration?: Promise<client.Configuration>;
   private pending = new Map<string, Pending>();
+
+  private handoffs = new Map<string, { expires: number; result: Extract<OidcResult, { ok: true }> }>();
+
+  /** The validated identity stays here until the original phone redeems its code. */
+  handoff(result: Extract<OidcResult, { ok: true }>, challenge: string): URL {
+    const code = randomBytes(32).toString("base64url");
+    for (const [key, item] of this.handoffs) if (item.expires <= this.now()) this.handoffs.delete(key);
+    if (this.handoffs.size >= MAX_PENDING) this.handoffs.delete(this.handoffs.keys().next().value!);
+    this.handoffs.set(code, { result, expires: this.now() + 60_000 });
+    const callback = new URL("house.thezoo.githubscheduler://sign-in");
+    callback.search = new URLSearchParams({ code, state: challenge }).toString();
+    return callback;
+  }
+
+  redeem(code: unknown, verifier: unknown) {
+    if (typeof code !== "string" || typeof verifier !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(verifier)) return;
+    const handoff = this.handoffs.get(code);
+    if (!handoff || handoff.expires <= this.now() || createHash("sha256").update(verifier).digest("base64url") !== handoff.result.nativeChallenge) return;
+    this.handoffs.delete(code);
+    return handoff.result;
+  }
 
   constructor(
     private settings: OidcConfig,
@@ -69,7 +90,7 @@ export class Oidc {
   }
 
   /** Start a sign-in: returns the authorization URL and the cookie that ties the callback to it. */
-  async begin(options: { returnTo?: string; silent?: boolean } = {}): Promise<{ location: string; cookie: string }> {
+  async begin(options: { returnTo?: string; silent?: boolean; nativeChallenge?: string } = {}): Promise<{ location: string; cookie: string }> {
     const config = await this.config();
     const now = this.now();
     for (const [id, p] of this.pending) if (now - p.createdAt > LOGIN_TTL_MS) this.pending.delete(id);
@@ -82,6 +103,7 @@ export class Oidc {
       createdAt: now,
       returnTo: options.returnTo ?? "/",
       silent: options.silent ?? false,
+      nativeChallenge: options.nativeChallenge,
     };
     const id = randomBytes(32).toString("base64url");
     this.pending.set(id, pending);
@@ -148,7 +170,7 @@ export class Oidc {
     const label = [claims.name, claims.preferred_username, claims.email].find((v): v is string => typeof v === "string" && v.length > 0);
     this.log.info("Sign-in", { method: "oidc", outcome: "accepted", subject: claims.sub });
     const email = typeof claims.email === "string" && claims.email ? claims.email : undefined;
-    return { ok: true, identity: { method: "oidc", subject: claims.sub, name: label ?? claims.sub, email, picture: this.picture(claims.picture) }, returnTo: pending.returnTo, provider };
+    return { ok: true, identity: { method: "oidc", subject: claims.sub, name: label ?? claims.sub, email, picture: this.picture(claims.picture) }, nativeChallenge: pending.nativeChallenge, returnTo: pending.returnTo, provider };
   }
 
   async recheck(provider: ProviderSession, subject: string, save: (session: ProviderSession) => boolean): Promise<boolean> {

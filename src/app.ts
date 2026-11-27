@@ -69,7 +69,7 @@ const ACTIVE_RUNS_MS = 8_000;
 /** Job logs downloading at once. Each holds up to LOG_LIMIT_BYTES, so this bounds their memory. */
 const LOG_DOWNLOADS = 4;
 const encoder = new TextEncoder();
-const OIDC_SIGN_IN = `<a class="button primary" href="/auth/oidc/login">Sign in with Pocket ID</a><p class="divider">or</p>`;
+const OIDC_SIGN_IN = `<a class="button primary" data-native-handoff="1" href="/auth/oidc/login">Sign in with Pocket ID</a><p class="divider">or</p>`;
 /** Who is signed in, for the sidebar: a name, a line under it, and a picture when the provider gave one. */
 function sessionView(identity: Identity) {
   return identity.method === "oidc"
@@ -1092,7 +1092,18 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       return page("login", 401, "Invalid token");
     }
     if (method === "GET" && path === "/auth/oidc/login" && oidc) {
-      return beginOidc();
+      const challenge = url.searchParams.get("native_challenge");
+      if (challenge !== null && !/^[A-Za-z0-9_-]{43}$/.test(challenge)) return json({ error: "Invalid sign-in challenge" }, 400);
+      return beginOidc({ nativeChallenge: challenge ?? undefined });
+    }
+    if (method === "POST" && path === "/auth/native/exchange" && oidc) {
+      if (req.headers.get("content-type")?.split(";")[0] !== "application/json") return json({ error: "Expected JSON" }, 415);
+      const { code, verifier } = await readJson(req);
+      const result = oidc.redeem(code, verifier);
+      if (!result) return json({ error: "Sign-in expired or invalid" }, 401);
+      const headers = auth.startSession(result.identity, result.provider);
+      headers.set("Cache-Control", "no-store");
+      return Response.json({ returnTo: result.returnTo }, { headers });
     }
     if (method === "GET" && path === CALLBACK_PATH && oidc) {
       const result = await oidc.complete(req);
@@ -1101,6 +1112,12 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         res.headers.append("Set-Cookie", oidc.clearLoginCookie());
         if (result.silent) res.headers.append("Set-Cookie", auth.ssoCookie(false));
         return res;
+      }
+      if (result.nativeChallenge) {
+        return new Response(null, { status: 302, headers: {
+          Location: oidc.handoff(result, result.nativeChallenge).href,
+          "Cache-Control": "no-store", "Set-Cookie": oidc.clearLoginCookie(),
+        } });
       }
       // Finish on a same-site navigation after the provider's callback.
       const headers = auth.startSession(result.identity, result.provider);
@@ -1120,7 +1137,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     if (signedInPage) {
       // An API token can't load a page, only the operator can.
       if ((await auth.authenticate(req))?.kind !== "operator") {
-        if (oidc && auth.prefersSso(req)) return beginOidc({ silent: true, returnTo: url.pathname + url.search });
+        if (oidc && auth.prefersSso(req) && !req.headers.get("user-agent")?.includes("SchedulerDuo/")) return beginOidc({ silent: true, returnTo: url.pathname + url.search });
         return page("login");
       }
       const identity = auth.identity(req) ?? { method: "token" };
@@ -1176,7 +1193,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     // One pass, with a function, so text put in (a name with "$&" in it) is never read as a pattern, and nothing put in is itself filled in.
     const fill = (html: string) => html.replace(/<!--([a-z]+)-->/g, (marker, key: string) => parts[key] ?? marker);
     const html = fill(layout.replace("<!--page-->", () => fill(parts.page!))).replace('href="/style.css"', `href="${versioned}/style.css"`);
-    return new Response(html, { status, headers: { "Content-Type": "text/html; charset=utf-8" } });
+    return new Response(html, { status, headers: { "Content-Type": "text/html; charset=utf-8", "X-Scheduler-Page": name } });
   }
 
   /**

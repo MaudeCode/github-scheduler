@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -40,8 +41,8 @@ function setCookie(res: Response, name: string): string | undefined {
 const cookieValue = (header: string | undefined) => header?.split(";")[0]!.split("=")[1] ?? "";
 
 /** Start a sign-in, let the provider approve it, and deliver the callback. */
-async function signIn(user: FakeUser, opts: { fault?: TokenFault; tamper?: (url: URL) => void; withoutCookie?: boolean; delayMs?: number } = {}) {
-  const start = await browser("/auth/oidc/login");
+async function signIn(user: FakeUser, opts: { fault?: TokenFault; tamper?: (url: URL) => void; withoutCookie?: boolean; delayMs?: number; nativeChallenge?: string } = {}) {
+  const start = await browser("/auth/oidc/login" + (opts.nativeChallenge ? `?native_challenge=${opts.nativeChallenge}` : ""));
   const loginCookie = setCookie(start, "gs_oidc");
   const back = new URL(idp.approve(start.headers.get("location")!, user, opts.fault));
   opts.tamper?.(back);
@@ -105,6 +106,40 @@ describe("OIDC sign-in", () => {
     expect(tokenSignIn.status).toBe(303);
     const tokenCookie = `gs_session=${cookieValue(setCookie(tokenSignIn, "gs_session"))}`;
     expect((await (await browser("/api/meta", { cookie: tokenCookie })).json()).session.method).toBe("token");
+  });
+
+  test("system sign-in issues a WebKit session only for the original verifier and only once", async () => {
+    await setup();
+    const verifier = "v".repeat(43);
+    const nativeChallenge = createHash("sha256").update(verifier).digest("base64url");
+    const { callback } = await signIn(ADA, { nativeChallenge });
+    expect(callback.status).toBe(302);
+    expect(setCookie(callback, "gs_session")).toBeUndefined();
+    const handoff = new URL(callback.headers.get("location")!);
+    expect([handoff.protocol, handoff.host, handoff.pathname]).toEqual(["house.thezoo.githubscheduler:", "sign-in", ""]);
+    expect(handoff.searchParams.get("state")).toBe(nativeChallenge);
+    const exchange = (proof: string) => h.app.fetch(new Request("http://scheduler.test/auth/native/exchange", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: handoff.searchParams.get("code"), verifier: proof }),
+    }));
+    expect((await exchange("w".repeat(43))).status).toBe(401);
+    const signedIn = await exchange(verifier);
+    const cookie = `gs_session=${cookieValue(setCookie(signedIn, "gs_session"))}`;
+    expect((await (await browser("/api/meta", { cookie })).json()).session.name).toBe(ADA.name);
+    expect((await exchange(verifier)).status).toBe(401);
+  });
+
+  test("an expired phone handoff cannot establish a session", async () => {
+    await setup();
+    const verifier = "x".repeat(43);
+    const { callback } = await signIn(ADA, { nativeChallenge: createHash("sha256").update(verifier).digest("base64url") });
+    const code = new URL(callback.headers.get("location")!).searchParams.get("code");
+    h.clock.advance(MINUTE);
+    const res = await h.app.fetch(new Request("http://scheduler.test/auth/native/exchange", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code, verifier }),
+    }));
+    expect(res.status).toBe(401);
+    expect(setCookie(res, "gs_session")).toBeUndefined();
   });
 
   test("a single sign-on session is not kept going by use: after twelve hours the provider is asked again, so a removal from the group takes effect", async () => {

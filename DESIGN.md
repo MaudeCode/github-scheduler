@@ -187,3 +187,7 @@ The app mark is the blue glass stopwatch and play button in `design/Scheduler.ic
 
 ## Accessibility floor
 Focus ring 2 px accent on every control. Icon buttons have `aria-label` and `title`. A row cut short says itself in full in its `title`. Tables have `aria-labelledby`. Status line is `role=status` and `aria-live`. Dialogs are native `<dialog>` with `aria-labelledby`. `prefers-reduced-motion` disables transitions. Touch targets are 44 px.
+
+## Native Duo rail
+
+`lib/duo.js` projects the sidebar and the current page's available controls into UIKit after a version 1 bridge connects. `listFilters` supplies Filter and its active count. The primary list button opens its existing dialog, and `githubLink` supplies the detail destination. Row selection stays in `splitPage`. The bridge checks the current page, selection and open panel again on each tap. A confirmation and its submit action stay with the web control that owns the change.

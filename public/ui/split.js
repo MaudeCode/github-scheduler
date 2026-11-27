@@ -5,7 +5,7 @@ import { keep, recall } from "../lib/api.js";
 import { $, button, transition } from "./elements.js";
 
 /** Whether the detail pane sits beside the list, so something should always be showing in it. */
-const wide = () => matchMedia("(min-width: 901px)").matches;
+const wide = () => getComputedStyle(document.documentElement).getPropertyValue("--single-pane").trim() !== "1";
 
 /** The page's split, for the parts of a pane that need it without being handed it. @type {{ back: string, choose(id: null): void } | null} */
 let page = null;
@@ -76,15 +76,26 @@ export function splitPage({ param, back, render, changed, params }) {
   function syncUrl(push = false) {
     const url = new URL(location.href);
     url.search = new URLSearchParams({ ...params?.(), ...(selected ? { [param]: selected } : {}) }).toString();
-    if (url.href !== location.href) history[push ? "pushState" : "replaceState"](null, "", url);
+    if (url.href !== location.href) history[push ? "pushState" : "replaceState"](push ? { ...history.state, railDetail: true } : history.state, "", url);
   }
 
   /** A newly chosen item starts at its top; beside the list the detail pane scrolls on its own, and it is the same element from one item to the next. */
   const toTop = () => $("split").querySelector(".detail-pane")?.scrollTo(0, 0);
 
+  const pane = /** @type {HTMLElement} */ ($("split").querySelector(".list-pane"));
+  /** The activated row and its position before a narrow detail covered the list.
+   * @type {{href: string, offset: number, scroll: number} | null} */
+  let anchor = null;
+  function restoreList() {
+    if (!anchor || !pane.checkVisibility()) return;
+    const row = Array.from(pane.querySelectorAll("a")).find(a => a.href === anchor?.href);
+    pane.scrollTop = row ? pane.scrollTop + row.getBoundingClientRect().top - pane.getBoundingClientRect().top - anchor.offset : anchor.scroll;
+    anchor = null;
+  }
   function draw() {
     $("split").classList.toggle("has-selection", selected !== null);
     render();
+    if (selected === null) restoreList();
   }
 
   /** @param {string | number | null} id @param {boolean} [push] @param {boolean} [animate] false when the list itself is changing under an open control, such as its filter */
@@ -105,9 +116,15 @@ export function splitPage({ param, back, render, changed, params }) {
   /** The items the page last settled against, in list order. @type {(string | number)[]} */
   let listed = [];
   // A window that becomes wide with nothing chosen (a foldable opened on the list) shows the first item, as a wide one does from the start.
-  matchMedia("(min-width: 901px)").addEventListener("change", (wider) => {
-    if (wider.matches && selected === null && listed.length) choose(listed[0] ?? null, false, false);
-  });
+  let wasWide = wide();
+  const resized = () => {
+    const isWide = wide();
+    if (isWide && !wasWide && selected === null && listed.length) choose(listed[0] ?? null, false, false);
+    if (isWide && !wasWide) restoreList();
+    wasWide = isWide;
+  };
+  addEventListener("resize", resized);
+  addEventListener("scheduler-rail-ready", resized);
 
   window.addEventListener("popstate", () => {
     const before = selected;
@@ -148,6 +165,7 @@ export function splitPage({ param, back, render, changed, params }) {
       a.addEventListener("click", (e) => {
         if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
         e.preventDefault();
+        if (!wide()) anchor = { href: a.href, offset: a.getBoundingClientRect().top - pane.getBoundingClientRect().top, scroll: pane.scrollTop };
         choose(id, true);
       });
       return a;

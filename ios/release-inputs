@@ -1,0 +1,4 @@
+#!/bin/bash
+# The committed inputs to Scheduler.app. Git tree IDs include file contents and deletions.
+set -euo pipefail
+git ls-tree "${1:?supply the release commit or tag}" -- ios/Scheduler ios/Scheduler.xcodeproj design/Scheduler.icon | git hash-object --stdin

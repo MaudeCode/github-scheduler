@@ -1,4 +1,5 @@
 // Run with Bun so the disposable API harness can be imported. Browser binaries belong to Playwright.
+import { checkDuo } from "./check-duo.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -55,6 +56,7 @@ try {
         await page.goto(origin + path);
         for (const sub of await page.locator(".subnav a").evaluateAll(links => links.map(a => a.getAttribute("href")))) if (!paths.includes(sub)) paths.push(sub);
       }
+      await checkDuo(context, origin, sizes, out, engine);
       for (const [width, height] of sizes) {
         await page.setViewportSize({ width, height });
         for (const path of paths) {

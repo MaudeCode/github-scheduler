@@ -1,0 +1,105 @@
+// The native rail projects the controls on this document. The web page still owns each action.
+const symbols = new Map([["/", "calendar"], ["/history", "clock.arrow.circlepath"], ["/runs", "play.circle"], ["/releases", "tag"], ["/tokens", "gearshape"]]);
+const actionSymbols = new Map([["filter", "line.3.horizontal.decrease"], ["add", "plus"], ["github", "arrow.up.right.square"]]);
+
+export function startRail() {
+  const shell = /** @type {Window & {schedulerDuo?: {version: number, publish(state: object): void}, schedulerRail?: (action: string, path: string, context: string) => void}} */ (window);
+  const bridge = shell.schedulerDuo;
+  if (bridge?.version !== 1 || typeof bridge.publish !== "function") return;
+  const tabs = Array.from(document.querySelectorAll(".side nav a"), node => /** @type {HTMLAnchorElement} */ (node));
+  const current = tabs.find(link => link.hasAttribute("aria-current"));
+  if (!current) return;
+  const documentId = crypto.randomUUID();
+  const activePanel = () => document.querySelector("dialog[open], .popover-panel:popover-open");
+  const detailOnly = () => !!document.querySelector(".split.has-selection") && !document.querySelector(".list-pane")?.checkVisibility();
+  function controls() {
+    if (activePanel()) return [];
+    return Array.from(document.querySelectorAll("[data-rail-tool]"), node => /** @type {HTMLElement} */ (node)).filter(node =>
+      !node.matches(":disabled") && (!node.closest(".page-head") || !detailOnly()) &&
+      (!node.closest(".detail-pane") || node.closest(".detail-pane")?.checkVisibility()) &&
+      (!(node instanceof HTMLAnchorElement) || /^https?:$/.test(node.protocol)));
+  }
+  function state() {
+    const panel = activePanel();
+    const actions = controls().map(node => ({
+      path: node.dataset.railTool, name: node.dataset.label || node.title,
+      symbol: actionSymbols.get(node.dataset.railTool ?? ""), badge: Number(node.dataset.filterCount) || 0,
+    }));
+    return {
+      tab: current?.pathname,
+      tabs: tabs.map(a => ({ path: a.pathname, name: a.title, symbol: symbols.get(a.pathname), badge: Number(a.querySelector(".nav-count")?.textContent) || 0 })),
+      actions, modal: !!panel, back: !!panel || detailOnly() || !!history.state?.railRelated,
+      context: JSON.stringify([documentId, location.href, panel?.id, actions, document.querySelector(".detail-bar [data-rail-tool=github]")?.getAttribute("href")]),
+    };
+  }
+  let sent = "";
+  const publish = () => {
+    const next = state();
+    const json = JSON.stringify(next);
+    if (sent === json) return;
+    bridge.publish(next);
+    sent = json;
+    if (!document.documentElement.dataset.duo) {
+      document.documentElement.dataset.duo = "1";
+      dispatchEvent(new Event("scheduler-rail-ready"));
+    }
+  };
+  // Save a tab's place only for this web view's signed-in session.
+  const tabKey = "scheduler.duo.tabs";
+  const places = () => JSON.parse(sessionStorage.getItem(tabKey) ?? "{}");
+  const scroller = () => document.querySelector(".list-pane") ?? document.querySelector("main");
+  let listScroll = places()[current.pathname]?.scroll ?? 0;
+  scroller()?.addEventListener("scroll", () => {
+    const pane = scroller();
+    if (pane?.checkVisibility()) listScroll = pane.scrollTop;
+  }, { passive: true });
+  const remember = () => {
+    const all = places();
+    const pane = scroller();
+    all[current.pathname] = { url: location.pathname + location.search, scroll: pane?.checkVisibility() ? pane.scrollTop : listScroll };
+    sessionStorage.setItem(tabKey, JSON.stringify(all));
+  };
+  const saved = places()[current.pathname];
+  let restore = saved?.url === location.pathname + location.search ? saved : null;
+  function restoreScroll() {
+    const pane = scroller();
+    if (!pane || !restore?.scroll || !pane.checkVisibility()) return;
+    pane.scrollTop = restore.scroll;
+    if (Math.abs(pane.scrollTop - restore.scroll) < 1) restore = null;
+  }
+  document.addEventListener("pointerdown", () => { restore = null; }, { once: true });
+  const relatedKey = "scheduler.duo.related";
+  if (sessionStorage.getItem(relatedKey) === location.pathname + location.search) {
+    history.replaceState({ ...history.state, railRelated: true }, "");
+  }
+  sessionStorage.removeItem(relatedKey);
+  document.addEventListener("click", event => {
+    const a = event.target instanceof Element ? event.target.closest("a") : null;
+    if (!event.defaultPrevented && !event.metaKey && !event.ctrlKey && !event.shiftKey && a?.origin === location.origin &&
+        a.pathname !== location.pathname && !a.target && !a.closest(".side, .subnav")) sessionStorage.setItem(relatedKey, a.pathname + a.search);
+  });
+  addEventListener("pagehide", remember);
+  shell.schedulerRail = (action, path, context) => {
+    const next = state();
+    if (context !== next.context) { publish(); return; }
+    if (action === "back" && next.back) {
+      const panel = activePanel();
+      if (panel instanceof HTMLDialogElement) panel.requestClose();
+      else if (panel instanceof HTMLElement) panel.hidePopover();
+      else if (history.state?.railDetail || history.state?.railRelated) history.back();
+      else /** @type {HTMLButtonElement | null} */ (document.querySelector(".detail-bar .back"))?.click();
+    } else if (action === "navigate" && !next.modal && path !== current.pathname && tabs.some(a => a.pathname === path)) {
+      const url = new URL(places()[path]?.url ?? path, location.origin);
+      if (url.origin === location.origin && (url.pathname === path || (path === "/tokens" && url.pathname === "/webhook"))) location.assign(url);
+    } else if (action === "openAction") {
+      controls().find(node => node.dataset.railTool === path)?.click();
+    }
+  };
+  publish();
+  new MutationObserver(() => { restoreScroll(); publish(); }).observe(document.body, {
+    childList: true, subtree: true, attributes: true, attributeFilter: ["open", "class", "href", "disabled", "data-filter-count"],
+  });
+  document.addEventListener("toggle", publish, true);
+  addEventListener("resize", publish);
+  addEventListener("pageshow", () => { sent = ""; publish(); restoreScroll(); });
+}

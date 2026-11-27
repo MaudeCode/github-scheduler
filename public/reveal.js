@@ -41,3 +41,11 @@ addEventListener("DOMContentLoaded", () => {
     name();
   });
 });
+
+// A fresh sign-in starts with fresh tab positions in the native shell.
+addEventListener("DOMContentLoaded", () => {
+  if (document.body.classList.contains("login-page")) {
+    sessionStorage.removeItem("scheduler.duo.tabs");
+    sessionStorage.removeItem("scheduler.duo.related");
+  }
+});
