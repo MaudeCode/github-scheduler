@@ -3,7 +3,7 @@ const symbols = new Map([["/", "calendar"], ["/history", "clock.arrow.circlepath
 const actionSymbols = new Map([["filter", "line.3.horizontal.decrease"], ["add", "plus"], ["github", "arrow.up.right.square"]]);
 
 export function startRail() {
-  const shell = /** @type {Window & {schedulerDuo?: {version: number, publish(state: object): void}, schedulerRail?: (action: string, path: string, context: string) => void}} */ (window);
+  const shell = /** @type {Window & {schedulerDuo?: {version: number, nativeFilters?: boolean, publish(state: object): void}, schedulerRail?: (action: string, path: string, context: string, value?: string, revision?: number) => void}} */ (window);
   const bridge = shell.schedulerDuo;
   if (bridge?.version !== 1 || typeof bridge.publish !== "function") return;
   const tabs = Array.from(document.querySelectorAll(".side nav a"), node => /** @type {HTMLAnchorElement} */ (node));
@@ -19,16 +19,34 @@ export function startRail() {
       (!node.closest(".detail-pane") || node.closest(".detail-pane")?.checkVisibility()) &&
       (!(node instanceof HTMLAnchorElement) || /^https?:$/.test(node.protocol)));
   }
+  /** @type {{id: string, button: HTMLButtonElement, revision: number} | null} */
+  let editor = null;
+  // Read the live select elements: their grouped choices can arrive from GitHub after the sheet opens.
+  const fields = () => Array.from(editor?.button.popoverTargetElement?.querySelectorAll("input[name], select[name]") ?? [],
+    node => /** @type {HTMLInputElement | HTMLSelectElement} */ (node));
+  function filterState() {
+    if (!editor) return null;
+    return { id: editor.id, revision: editor.revision, title: editor.button.dataset.label ?? editor.button.title, fields: fields().map(field => ({
+      key: field.name, label: field.labels?.[0]?.textContent ?? field.name, value: field.value,
+      placeholder: field instanceof HTMLInputElement ? field.placeholder : null,
+      options: field instanceof HTMLSelectElement ? Array.from(field.options, option => ({
+        value: option.value, label: option.label,
+        group: option.parentElement instanceof HTMLOptGroupElement ? option.parentElement.label : null,
+      })) : null,
+    })) };
+  }
   function state() {
     const panel = activePanel();
-    const actions = controls().map(node => ({
+    const tools = controls();
+    if (editor && !tools.includes(editor.button)) editor = null;
+    const actions = tools.map(node => ({
       path: node.dataset.railTool, name: node.dataset.label || node.title,
       symbol: actionSymbols.get(node.dataset.railTool ?? ""), badge: Number(node.dataset.filterCount) || 0,
     }));
     return {
       tab: current?.pathname,
       tabs: tabs.map(a => ({ path: a.pathname, name: a.title, symbol: symbols.get(a.pathname), badge: Number(a.querySelector(".nav-count")?.textContent) || 0 })),
-      actions, modal: !!panel, back: !!panel || detailOnly() || !!history.state?.railRelated,
+      filters: filterState(), actions, modal: !!panel, back: !!panel || detailOnly() || !!history.state?.railRelated,
       context: JSON.stringify([documentId, location.href, panel?.id, actions, document.querySelector(".detail-bar [data-rail-tool=github]")?.getAttribute("href")]),
     };
   }
@@ -78,9 +96,25 @@ export function startRail() {
     if (!event.defaultPrevented && !event.metaKey && !event.ctrlKey && !event.shiftKey && a?.origin === location.origin &&
         a.pathname !== location.pathname && !a.target && !a.closest(".side, .subnav")) sessionStorage.setItem(relatedKey, a.pathname + a.search);
   });
-  addEventListener("pagehide", remember);
-  shell.schedulerRail = (action, path, context) => {
+  addEventListener("pagehide", () => { remember(); editor = null; });
+  addEventListener("popstate", () => { editor = null; publish(); });
+  shell.schedulerRail = (action, path, context, value, revision = 0) => {
     const next = state();
+    // Filter changes rewrite the URL. Bind edits to this opening of the sheet across those URL changes.
+    if (action === "setFilter" || action === "closeFilters") {
+      if (!editor || editor.id !== context) return;
+      if (action === "closeFilters") editor = null;
+      else if (typeof value === "string" && Number.isSafeInteger(revision) && revision > editor.revision) {
+        editor.revision = revision;
+        const field = fields().find(f => f.name === path);
+        if (field && (!(field instanceof HTMLSelectElement) || Array.from(field.options).some(o => o.value === value))) {
+          field.value = value;
+          field.dispatchEvent(new Event(field instanceof HTMLSelectElement ? "change" : "input", { bubbles: true }));
+        }
+      }
+      publish();
+      return;
+    }
     if (context !== next.context) { publish(); return; }
     if (action === "back" && next.back) {
       const panel = activePanel();
@@ -92,7 +126,11 @@ export function startRail() {
       const url = new URL(places()[path]?.url ?? path, location.origin);
       if (url.origin === location.origin && (url.pathname === path || (path === "/tokens" && url.pathname === "/webhook"))) location.assign(url);
     } else if (action === "openAction") {
-      controls().find(node => node.dataset.railTool === path)?.click();
+      const control = controls().find(node => node.dataset.railTool === path);
+      if (path === "filter" && bridge.nativeFilters && control instanceof HTMLButtonElement && control.popoverTargetElement) {
+        editor ??= { id: crypto.randomUUID(), button: control, revision: 0 };
+        publish();
+      } else control?.click();
     }
   };
   publish();

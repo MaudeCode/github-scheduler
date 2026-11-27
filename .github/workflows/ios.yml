@@ -5,6 +5,7 @@ on:
     paths:
       - 'ios/**'
       - 'public/lib/duo.js'
+      - 'public/ui/filters.js'
       - 'design/Scheduler.icon/**'
       - '.github/workflows/ios.yml'
 

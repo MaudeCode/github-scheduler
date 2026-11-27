@@ -15,10 +15,23 @@ export async function checkDuo(context, origin, sizes, out, engine) {
     await page.locator("html[data-duo]").waitFor({ state: "attached" });
     const command = (action, path) => page.evaluate(([a, p]) => window.schedulerRail(a, p, window.railState.context), [action, path]);
     await command("openAction", "filter");
-    const search = page.locator(".popover-panel:popover-open input[type=search]");
-    await search.fill("API");
-    await page.getByRole("button", { name: "Close filters" }).click();
-    await page.waitForFunction(() => window.railState.actions.some(a => a.path === "filter" && a.badge === 1));
+    await page.waitForFunction(() => window.railState.filters || document.querySelector(".popover-panel:popover-open"));
+    const sheet = await page.evaluate(() => window.railState.filters);
+    assert.ok(sheet, "the rail opens system filter controls");
+    assert.equal(await page.locator(".popover-panel:popover-open").count(), 0);
+    assert(sheet.fields.find(f => f.key === "state").options.some(o => o.value === "paused"));
+    const change = (key, value, revision) => page.evaluate(([id, field, text, sequence]) =>
+      window.schedulerRail("setFilter", field, id, text, sequence), [sheet.id, key, value, revision]);
+    await change("state", "paused", 1);
+    await page.waitForFunction(() => new URL(location.href).searchParams.get("state") === "paused");
+    assert.match(await page.locator("#schedule-list").innerText(), /Site link check/);
+    await page.getByTitle("Remove the state filter").click();
+    await page.waitForFunction(() => window.railState.filters.fields.find(f => f.key === "state").value === "");
+    await change("q", "API", 2);
+    await page.evaluate(id => window.schedulerRail("closeFilters", "", id), sheet.id);
+    await page.waitForFunction(() => !window.railState.filters && window.railState.actions.some(a => a.path === "filter" && a.badge === 1));
+    await change("q", "late edit", 3);
+    assert.equal(new URL(page.url()).searchParams.get("q"), "API");
     const row = page.locator("#schedule-list a").first();
     const href = await row.getAttribute("href");
     const stale = await page.evaluate(() => window.railState.context);
@@ -60,15 +73,22 @@ export async function checkDuo(context, origin, sizes, out, engine) {
     await command("navigate", "/runs");
     await page.waitForURL(runLocation);
     await page.locator(".detail-title h2").first().waitFor();
-    // On this first release an unrecognized shell uses all of the normal browser controls.
-    const fallback = await context.newPage();
-    try {
-      await fallback.addInitScript(() => { window.schedulerDuo = { version: 0 }; });
-      await fallback.goto(origin);
-      await fallback.getByRole("button", { name: "Filter schedules" }).click();
-      await fallback.locator(".popover-panel:popover-open input[type=search]").waitFor();
-      assert(await fallback.locator(".side nav").isVisible());
-    } finally { await fallback.close(); }
+    // The shipped 1.8 rail and an unrecognized wrapper both retain reachable web filters.
+    for (const version of [1, 0]) {
+      const fallback = await context.newPage();
+      try {
+        await fallback.addInitScript(v => { window.schedulerDuo = { version: v, publish(state) { window.oldRail = state; } }; }, version);
+        await fallback.goto(origin);
+        if (version === 1) {
+          await fallback.waitForFunction(() => window.oldRail?.actions.some(a => a.path === "filter"));
+          await fallback.evaluate(() => window.schedulerRail("openAction", "filter", window.oldRail.context));
+        } else {
+          await fallback.getByRole("button", { name: "Filter schedules" }).click();
+          assert(await fallback.locator(".side nav").isVisible());
+        }
+        await fallback.locator(".popover-panel:popover-open input[type=search]").waitFor();
+      } finally { await fallback.close(); }
+    }
     console.log(`${engine}: Duo filters, contextual actions, fold and Back`);
   } finally { await page.close(); }
 }
