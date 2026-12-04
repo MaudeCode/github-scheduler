@@ -7,6 +7,8 @@ export const API_VERSION = "2026-03-10";
 const TOKEN_REFRESH_MARGIN_MS = 5 * 60_000;
 const DEFAULT_RETRY_MS = 60_000;
 const INSTALLED_TTL_MS = 60_000;
+/** Leave headroom below GitHub's shared secondary limit when a page fans out across installations. */
+const MAX_CONCURRENT_REQUESTS = 8;
 /** How long a repository's workflow and ref lists are reused before GitHub is asked again. */
 const LISTING_TTL_MS = 60_000;
 /** Branch and tag lists stop after this many pages of 100. */
@@ -14,6 +16,8 @@ const REF_PAGE_LIMIT = 10;
 
 type Permissions = Record<string, "read" | "write">;
 const DISPATCH: Permissions = { actions: "write" };
+const ACTIONS_READ: Permissions = { actions: "read" };
+const METADATA: Permissions = { metadata: "read" };
 /** Reads workflow files, branches and tags. Optional: without it those lists fall back. */
 const CONTENTS: Permissions = { contents: "read" };
 /** Creates release tags. Only cutting a release asks for it. */
@@ -85,7 +89,7 @@ export type GitHubOptions = {
   log: Logger;
 };
 
-type Token = { value: string; expiresAt: number };
+type Token = { value: string; expiresAt: number; installation: number };
 
 function base64url(data: string | Buffer): string {
   return Buffer.from(data).toString("base64url");
@@ -111,6 +115,9 @@ function nextPage(link: string | null, apiUrl: string): string | null {
 export class GitHubClient {
   private key: KeyObject;
   private tokens = new Map<string, Token>();
+  private tokenRequests = new Map<string, Promise<string>>();
+  private activeRequests = 0;
+  private requestWaiters: Array<() => void> = [];
   /** What each workflow file declares, by blob SHA. Content-addressed, so never stale. */
   private workflowFiles = new Map<string, WorkflowFile>();
   private installed?: { repositories: Map<string, Installed>; loadedAt: number };
@@ -136,46 +143,70 @@ export class GitHubClient {
 
   /** `path` is relative to the API URL, or an absolute pagination URL on the same origin. */
   private async request(method: string, path: string, auth: string, body?: unknown): Promise<Response> {
-    // The one place every GitHub call passes: nothing is sent during a rate-limit backoff.
     this.checkBlocked();
-    const res = await fetch(path.startsWith("http") ? path : `${this.opts.apiUrl}${path}`, {
-      method,
-      headers: {
-        Accept: "application/vnd.github+json",
-        Authorization: `Bearer ${auth}`,
-        "X-GitHub-Api-Version": API_VERSION,
-        "User-Agent": "github-scheduler",
-        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
-      },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(this.opts.timeoutMs),
-      redirect: "manual",
-    });
-    // Installation tokens rejected before expiry were revoked together (key rotation, reinstall): mint fresh ones next time.
-    if (res.status === 401) this.tokens.clear();
-    return res;
+    if (this.activeRequests < MAX_CONCURRENT_REQUESTS) this.activeRequests++;
+    else await new Promise<void>((resume) => this.requestWaiters.push(resume));
+    try {
+      // A request ahead of this one can have hit the limit while this one was queued.
+      this.checkBlocked();
+      const url = path.startsWith("http") ? path : `${this.opts.apiUrl}${path}`;
+      const res = await fetch(url, {
+        method,
+        headers: {
+          Accept: "application/vnd.github+json",
+          Authorization: `Bearer ${auth}`,
+          "X-GitHub-Api-Version": API_VERSION,
+          "User-Agent": "github-scheduler",
+          ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(this.opts.timeoutMs),
+        redirect: "manual",
+      });
+      if (res.status === 403 || res.status === 429) {
+        const message = await errorMessage(res.clone());
+        const retryAt = this.rateLimit(res, message);
+        if (retryAt !== null) {
+          this.opts.log.warn("GitHub rate limit received", {
+            method, path: new URL(url).pathname, status: res.status,
+            requestId: res.headers.get("x-github-request-id"), remaining: res.headers.get("x-ratelimit-remaining"),
+            retryAt: new Date(retryAt).toISOString(), activeRequests: this.activeRequests, queuedRequests: this.requestWaiters.length,
+          });
+          throw new GitHubError(`Rate limited by GitHub: ${message}`, res.status, retryAt);
+        }
+      }
+      if (res.status === 401) {
+        // Reinstalls and revocations can invalidate every scope together. A late 401 from an
+        // already discarded token must not evict its replacement or another installation's tokens.
+        const installation = [...this.tokens.values()].find((token) => token.value === auth)?.installation;
+        for (const [key, token] of this.tokens) if (token.installation === installation) this.tokens.delete(key);
+      }
+      return res;
+    } finally {
+      const next = this.requestWaiters.shift();
+      if (next) next();
+      else this.activeRequests--;
+    }
   }
 
   /** Rate-limit instant for a response, or null when it is not a rate limit. Also blocks further calls. */
   private rateLimit(res: Response, message: string): number | null {
     const remaining = res.headers.get("x-ratelimit-remaining");
     const retryAfter = res.headers.get("retry-after");
-    const limited =
-      res.status === 429 || (res.status === 403 && (remaining === "0" || retryAfter !== null || /rate limit/i.test(message)));
+    const limited = res.status === 429 || remaining === "0" || retryAfter !== null || /rate limit/i.test(message);
     if (!limited) return null;
     const reset = res.headers.get("x-ratelimit-reset");
     const now = this.opts.now();
     // Retry-After may also be a date, and a header can be malformed: an unreadable one falls back to the default wait.
     const stated = retryAfter ? now + Number(retryAfter) * 1000 : reset && remaining === "0" ? Number(reset) * 1000 : NaN;
-    const retryAt = Number.isFinite(stated) ? stated : now + DEFAULT_RETRY_MS;
+    const retryAt = Number.isFinite(new Date(stated).getTime()) ? stated : now + DEFAULT_RETRY_MS;
     this.blockedUntil = Math.max(this.blockedUntil, retryAt);
     return retryAt;
   }
 
   private async fail(res: Response, what: string): Promise<GitHubError> {
     const message = await errorMessage(res);
-    const retryAt = this.rateLimit(res, message);
-    return new GitHubError(`${what}: HTTP ${res.status} ${message}`.trim(), res.status, retryAt ?? undefined);
+    return new GitHubError(`${what}: HTTP ${res.status} ${message}`.trim(), res.status);
   }
 
   private checkBlocked(): void {
@@ -200,18 +231,26 @@ export class GitHubClient {
     return token;
   }
 
-  private tokenKey(fullName: string, permissions: Permissions): string {
-    return `${fullName} ${JSON.stringify(permissions)}`;
-  }
-
-  /** A token for one repository with exactly `permissions`, cached per repository and permission set. */
-  private async installationToken(target: Installed, permissions: Permissions = DISPATCH): Promise<string> {
-    const key = this.tokenKey(target.fullName, permissions);
+  /** Share both a valid token and its in-flight refresh with callers of the same scope. */
+  private async installationToken(installation: number, permissions: Permissions, repository?: string): Promise<string> {
+    const scope = { permissions, ...(repository === undefined ? {} : { repositories: [repository] }) };
+    const key = `${installation} ${JSON.stringify(scope)}`;
     const cached = this.tokens.get(key);
     if (cached && cached.expiresAt - TOKEN_REFRESH_MARGIN_MS > this.opts.now()) return cached.value;
-    const body = await this.accessToken(target.installation, { repositories: [target.fullName.split("/")[1]], permissions });
-    this.tokens.set(key, { value: body.token, expiresAt: Date.parse(body.expires_at) });
-    return body.token;
+    const pending = this.tokenRequests.get(key);
+    if (pending) return pending;
+    const request = this.accessToken(installation, scope).then(({ token, expires_at }) => {
+      this.tokens.set(key, { value: token, expiresAt: Date.parse(expires_at), installation });
+      return token;
+    }).finally(() => this.tokenRequests.delete(key));
+    this.tokenRequests.set(key, request);
+    return request;
+  }
+
+  /** Actions reads share an installation token. Writes and Contents reads retain their repository scope. */
+  private repositoryToken(target: Installed, permissions = ACTIONS_READ): Promise<string> {
+    const repository = permissions === ACTIONS_READ ? undefined : target.fullName.split("/")[1]!;
+    return this.installationToken(target.installation, permissions, repository);
   }
 
   /** Follows Link pagination, stopping after `maxPages`; `truncated` reports a stop with pages left. */
@@ -235,7 +274,7 @@ export class GitHubClient {
     // A suspended installation refuses tokens; its repositories are not schedulable until it is unsuspended.
     for (const { id } of installations.filter((i) => !i.suspended_at)) {
       // Listing needs only metadata: this token cannot touch Actions.
-      const { token } = await this.accessToken(id, { permissions: { metadata: "read" } });
+      const token = await this.installationToken(id, METADATA);
       const { items: repos } = await this.paginate("/installation/repositories?per_page=100", token, (b) => (b as { repositories: { full_name: string }[] }).repositories, what);
       for (const r of repos) repositories.set(r.full_name.toLowerCase(), { fullName: r.full_name, installation: id });
     }
@@ -285,7 +324,7 @@ export class GitHubClient {
       const target = await this.resolve(req.repository);
       if (!target) return { state: "rejected", error: `GitHub App is not installed on ${req.repository}` };
       path = `${repoPath(target)}/actions/workflows/${encodeURIComponent(req.workflow)}/dispatches`;
-      token = await this.installationToken(target);
+      token = await this.repositoryToken(target, DISPATCH);
       // A refresh above may have hit a rate limit while falling back to the cached list.
       this.checkBlocked();
     } catch (err) {
@@ -308,6 +347,9 @@ export class GitHubClient {
         inputs: req.inputs,
       });
     } catch (err) {
+      if (err instanceof GitHubError && err.retryAt !== undefined) {
+        return { state: "rate_limited", httpStatus: err.status, error: err.message, retryAt: err.retryAt };
+      }
       const reason = err instanceof Error && err.name === "TimeoutError" ? "timed out" : `failed: ${(err as Error).message}`;
       return { state: "unknown", error: `Dispatch request ${reason}; GitHub may have created a run` };
     }
@@ -323,10 +365,6 @@ export class GitHubClient {
       };
     }
     const message = await errorMessage(res);
-    const retryAt = this.rateLimit(res, message);
-    if (retryAt !== null) {
-      return { state: "rate_limited", httpStatus: res.status, error: `Rate limited by GitHub: ${message}`, retryAt };
-    }
     if (res.status === 401) {
       // Rejected before processing; request() dropped the cached token, so the retry mints a fresh one.
       return { state: "not_sent", httpStatus: 401, error: `GitHub rejected the token: ${message}`, retryAt: this.opts.now() + DEFAULT_RETRY_MS };
@@ -343,9 +381,9 @@ export class GitHubClient {
     return target;
   }
 
-  private async get<T>(repository: string | Installed, path: string, what: string, permissions = DISPATCH): Promise<T> {
+  private async get<T>(repository: string | Installed, path: string, what: string, permissions = ACTIONS_READ): Promise<T> {
     const target = typeof repository === "string" ? await this.installedOrThrow(repository) : repository;
-    const token = await this.installationToken(target, permissions);
+    const token = await this.repositoryToken(target, permissions);
     const res = await this.request("GET", `${repoPath(target)}${path}`, token);
     if (!res.ok) throw await this.fail(res, what);
     return (await res.json()) as T;
@@ -382,7 +420,7 @@ export class GitHubClient {
 
   private async loadWorkflows(repository: string): Promise<WorkflowList> {
     const target = await this.installedOrThrow(repository);
-    const token = await this.installationToken(target);
+    const token = await this.repositoryToken(target);
     const { items } = await this.paginate(
       `${repoPath(target)}/actions/workflows?per_page=100`,
       token,
@@ -453,7 +491,7 @@ export class GitHubClient {
     const { default_branch: defaultBranch } = await this.get<{ default_branch: string }>(target, "", "Reading repository failed");
     const names = (b: unknown) => (b as { name: string }[]).map((r) => r.name);
     const listed = await this.withContents(async () => {
-      const token = await this.installationToken(target, CONTENTS);
+      const token = await this.repositoryToken(target, CONTENTS);
       const list = (kind: string) => this.paginate(`${repoPath(target)}/${kind}?per_page=100`, token, names, `Listing ${kind} failed`, REF_PAGE_LIMIT);
       return Promise.all([list("branches"), list("tags")]);
     });
@@ -483,7 +521,7 @@ export class GitHubClient {
     const repo = await this.get<{ default_branch: string; html_url: string }>(target, "", "Reading repository failed");
     const [commit, refs, workflow] = await Promise.all([
       this.get<{ sha: string; html_url?: string; commit: { message: string; committer?: { date?: string } } }>(target, `/commits/${encodeURIComponent(repo.default_branch)}`, "Reading the default branch failed", CONTENTS),
-      this.paginate(`${repoPath(target)}/git/matching-refs/tags/v?per_page=100`, await this.installationToken(target, CONTENTS), (b) => b as { ref: string }[], "Listing tags failed"),
+      this.paginate(`${repoPath(target)}/git/matching-refs/tags/v?per_page=100`, await this.repositoryToken(target, CONTENTS), (b) => b as { ref: string }[], "Listing tags failed"),
       this.releaseWorkflow(target),
     ]);
     return {
@@ -548,7 +586,7 @@ export class GitHubClient {
    */
   async createTag(repository: string, tag: string, sha: string, message: string): Promise<"created" | "exists"> {
     const target = await this.installedOrThrow(repository);
-    const token = await this.installationToken(target, CONTENTS_WRITE);
+    const token = await this.repositoryToken(target, CONTENTS_WRITE);
     const signer = this.opts.tagSigner;
     const content = signer ? signedTag(signer, tag, sha, message, this.opts.now()) : { message };
     const object = await this.request("POST", `${repoPath(target)}/git/tags`, token, { tag, object: sha, type: "commit", ...content });
@@ -576,7 +614,7 @@ export class GitHubClient {
     const target = await this.installedOrThrow(repository);
     const { items } = await this.paginate(
       `${repoPath(target)}/actions/runs/${runId}/jobs?filter=latest&per_page=100`,
-      await this.installationToken(target),
+      await this.repositoryToken(target),
       (b) => (b as { jobs: RawJob[] }).jobs,
       "Listing jobs failed",
     );
@@ -594,7 +632,7 @@ export class GitHubClient {
    */
   async jobLog(repository: string, jobId: number): Promise<{ text: string; truncated: boolean }> {
     const target = await this.installedOrThrow(repository);
-    const res = await this.request("GET", `${repoPath(target)}/actions/jobs/${jobId}/logs`, await this.installationToken(target));
+    const res = await this.request("GET", `${repoPath(target)}/actions/jobs/${jobId}/logs`, await this.repositoryToken(target));
     const location = res.headers.get("location");
     if (res.status !== 302 || !location) throw await this.fail(res, "Reading job log failed");
     const log = await fetch(location, { signal: AbortSignal.timeout(this.opts.timeoutMs) });

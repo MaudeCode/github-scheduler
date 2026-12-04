@@ -6,7 +6,7 @@ let h: Harness;
 afterEach(() => h?.cleanup());
 
 const dispatchTokens = () => h.fake.tokenRequests.filter((t) => t.permissions?.actions === "write");
-const listingTokens = () => h.fake.tokenRequests.filter((t) => t.permissions?.actions !== "write");
+const listingTokens = () => h.fake.tokenRequests.filter((t) => t.permissions.metadata === "read");
 
 test("installation tokens are scoped to one repository with actions:write and refreshed before expiry", async () => {
   h = harness();
@@ -17,21 +17,20 @@ test("installation tokens are scoped to one repository with actions:write and re
   h.clock.advance(30 * MINUTE);
   await trigger();
   expect(dispatchTokens()).toEqual([{ installation: 1000, repositories: ["api"], permissions: { actions: "write" } }]);
+  expect(listingTokens()).toEqual([{ installation: 1000, permissions: { metadata: "read" } }]);
 
   h.clock.advance(26 * MINUTE); // inside the 5-minute refresh margin of the 60-minute token
   await trigger();
   expect(dispatchTokens()).toHaveLength(2);
   expect(h.fake.dispatchRequests).toHaveLength(3);
-  // Listing installed repositories only ever asks for metadata.
-  expect(listingTokens().length).toBeGreaterThan(0);
-  for (const t of listingTokens()) expect(t).toEqual({ installation: 1000, permissions: { metadata: "read" } });
+  expect(listingTokens()).toEqual(Array.from({ length: 2 }, () => ({ installation: 1000, permissions: { metadata: "read" } })));
 });
 
 test("a revoked installation token is replaced and the dispatch retried", async () => {
   h = harness();
   const s = await h.createSchedule();
   await h.call("POST", `/api/schedules/${s.id}/trigger`);
-  h.fake.revokeTokens();
+  h.fake.revokeTokens({ actions: "write" });
   h.clock.advance(MINUTE);
   const second = await h.call("POST", `/api/schedules/${s.id}/trigger`);
   expect(second.body.occurrence.latestAttempt.dispatch).toMatchObject({ state: "not_sent", httpStatus: 401 });
@@ -112,7 +111,7 @@ test("a rate limit hit while refreshing the repository list holds back dispatche
   const s = await h.createSchedule();
   await h.call("POST", `/api/schedules/${s.id}/trigger`);
   h.clock.advance(MINUTE + 1000); // the cached list expires; the dispatch token is still valid
-  h.fake.faults.token.push({ kind: "status", status: 429, headers: { "retry-after": "120" }, body: { message: "API rate limit exceeded" } });
+  h.fake.faults.repositories.push({ kind: "status", status: 429, headers: { "retry-after": "120" }, body: { message: "API rate limit exceeded" } });
   const res = await h.call("POST", `/api/schedules/${s.id}/trigger`);
   expect(res.body.occurrence.latestAttempt.dispatch.state).toBe("rate_limited");
   expect(h.fake.dispatchRequests).toHaveLength(1);

@@ -7,6 +7,32 @@ afterEach(() => h?.cleanup());
 
 const runs = (query = "", headers?: Record<string, string>) => h.call("GET", `/api/runs?repository=${REPOS[0]}${query}`, undefined, headers);
 
+test("a cold runs list and detail share one read-only token per installation", async () => {
+  h = harness({ repositories: [...REPOS, "other-org/tools"] });
+  const run = h.fake.addRun({ repository: REPOS[0], workflow: "ci.yml", event: "push", ref: "main", status: "in_progress", conclusion: null, createdAt: h.clock.t });
+  const [list, detail] = await Promise.all([
+    h.call("GET", "/api/runs"),
+    h.call("GET", `/api/runs/${run.id}?repository=${REPOS[0]}`),
+  ]);
+  expect([list.status, list.body.unavailable, detail.status]).toEqual([200, [], 200]);
+  expect(h.fake.tokenRequests.filter((t) => t.permissions.actions).sort((a, b) => a.installation - b.installation)).toEqual([
+    { installation: 1000, permissions: { actions: "read" } },
+    { installation: 1001, permissions: { actions: "read" } },
+  ]);
+});
+
+test("a broad runs refresh stays within GitHub's concurrent request limit", async () => {
+  const repositories = Array.from({ length: 16 }, (_, i) => `example-org/repo-${i}`);
+  h = harness({ repositories });
+  h.fake.concurrencyLimit = 8;
+  h.fake.latencyMs = 15;
+  for (const repository of repositories) {
+    h.fake.addRun({ repository, workflow: "ci.yml", event: "push", ref: "main", status: "completed", conclusion: "success", createdAt: h.clock.t });
+  }
+  const list = await h.call("GET", "/api/runs");
+  expect([list.status, list.body.unavailable, list.body.runs?.length]).toEqual([200, [], repositories.length]);
+});
+
 test("runs of every workflow and event are listed newest first, and filter by workflow, branch and event", async () => {
   h = harness();
   h.fake.setWorkflows(REPOS[0], [{ name: "CI", path: ".github/workflows/ci.yml" }, { name: "Release", path: ".github/workflows/release.yml" }]);
