@@ -77,6 +77,9 @@ export class FakeGitHub {
   contentsGranted = true;
   /** How long every answer takes, to behave like the real API over a network. */
   latencyMs = 0;
+  /** Refuse requests above this concurrency with GitHub's secondary-limit response. */
+  concurrencyLimit = Infinity;
+  private activeRequests = 0;
   /** While true, log downloads hang until the client gives up. */
   holdLogs = false;
   /** Whether it was granted Contents: write as well, which creating tags needs. */
@@ -103,7 +106,7 @@ export class FakeGitHub {
   get blobRequests(): string[] {
     return this.requests.flatMap((r) => r.match(/\/git\/blobs\/([0-9a-f]+)$/)?.slice(1) ?? []);
   }
-  readonly faults: { dispatch: Fault[]; token: Fault[] } = { dispatch: [], token: [] };
+  readonly faults: { dispatch: Fault[]; token: Fault[]; repositories: Fault[] } = { dispatch: [], token: [], repositories: [] };
   tokenTtlMs = 60 * 60_000;
 
   constructor(
@@ -258,7 +261,7 @@ export class FakeGitHub {
 
   static start(repositories: string[], now?: () => number, autoCompleteMs?: number): FakeGitHub {
     const fake = new FakeGitHub(repositories, now, autoCompleteMs);
-    fake.server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (req) => fake.handle(req) });
+    fake.server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (req) => fake.serve(req) });
     return fake;
   }
 
@@ -281,9 +284,11 @@ export class FakeGitHub {
     return [...this.tokens.keys()];
   }
 
-  /** Invalidate every issued installation token, as an App key rotation or uninstall would. */
-  revokeTokens(): void {
-    this.tokens.clear();
+  /** Invalidate issued tokens, optionally limited to a permission set. */
+  revokeTokens(permissions?: IssuedToken["permissions"]): void {
+    for (const [value, token] of this.tokens) {
+      if (!permissions || Bun.deepEquals(token.permissions, permissions)) this.tokens.delete(value);
+    }
   }
 
   /** A run GitHub started on its own, such as a push. */
@@ -434,6 +439,18 @@ export class FakeGitHub {
     return Response.json(fault.body ?? { message: `Injected HTTP ${fault.status}` }, { status: fault.status, headers: fault.headers });
   }
 
+  private async serve(req: Request): Promise<Response> {
+    if (this.activeRequests >= this.concurrencyLimit) {
+      return this.respond({ kind: "status", status: 403, headers: { "retry-after": "1" }, body: { message: "You have exceeded a secondary rate limit." } });
+    }
+    this.activeRequests++;
+    try {
+      return await this.handle(req);
+    } finally {
+      this.activeRequests--;
+    }
+  }
+
   private async handle(req: Request): Promise<Response> {
     if (this.latencyMs) await Bun.sleep(this.latencyMs);
     const url = new URL(req.url);
@@ -451,6 +468,9 @@ export class FakeGitHub {
     if (path === "/installation/repositories" && req.method === "GET") {
       const token = this.token(req);
       if (!token) return Response.json({ message: "Bad credentials" }, { status: 401 });
+      const fault = this.faults.repositories.shift();
+      if (fault?.kind === "status") return this.respond(fault);
+      if (fault) return this.hang();
       const all = this.reposOf(token.installation).filter((r) => !token.repositories || token.repositories.includes(r.split("/")[1]!));
       return this.page(url, all, (page) => ({ total_count: all.length, repositories: page.map((full_name) => ({ full_name })) }));
     }
@@ -495,6 +515,7 @@ export class FakeGitHub {
     const reachable = this.reposOf(token.installation).includes(repository) && (!token.repositories || token.repositories.includes(repo));
     if (!reachable) return Response.json({ message: "Resource not accessible by integration" }, { status: 403 });
     const denied = () => Response.json({ message: "Resource not accessible by integration" }, { status: 403 });
+    if (rest.startsWith("actions/") && !token.permissions.actions) return denied();
     const refs = this.refs.get(repository) ?? { defaultBranch: "main", branches: ["main"], tags: [] };
     const workflows = this.workflows.get(repository) ?? [];
     const blobSha = (content: string) => createHash("sha1").update(content).digest("hex");
@@ -502,7 +523,6 @@ export class FakeGitHub {
     if (rest === "" && req.method === "GET") return Response.json({ full_name: repository, default_branch: refs.defaultBranch, html_url: `${this.web}/${repository}` });
 
     if (rest === "actions/workflows" && req.method === "GET") {
-      if (!token.permissions.actions) return denied();
       return this.page(url, workflows, (page) => ({ total_count: workflows.length, workflows: page.map(({ content: _, ...w }) => w) }));
     }
 

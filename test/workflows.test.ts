@@ -103,7 +103,7 @@ test("a revoked token is dropped after a 401 on a paginated read, so the next li
   h = harness();
   h.fake.setWorkflows(REPOS[0], [file("Nightly", "workflow_dispatch")]);
   expect((await h.call("GET", `/api/workflows?repository=${REPOS[0]}`)).status).toBe(200);
-  h.fake.revokeTokens();
+  h.fake.revokeTokens({ actions: "read" });
   h.clock.advance(MINUTE);
   expect((await h.call("GET", `/api/workflows?repository=${REPOS[0]}`)).status).toBe(502);
   expect((await h.call("GET", `/api/workflows?repository=${REPOS[0]}`)).status).toBe(200);
