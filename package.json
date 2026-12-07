@@ -13,14 +13,14 @@
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.4.0",
-    "croner": "11.0.0",
-    "openid-client": "6.8.8"
+    "croner": "11.0.1",
+    "openid-client": "6.9.1"
   },
   "devDependencies": {
     "@modelcontextprotocol/client": "2.4.0",
-    "@types/bun": "1.4.4",
-    "jose": "6.2.14",
-    "playwright-core": "1.63.0",
+    "@types/bun": "1.4.5",
+    "jose": "6.2.19",
+    "playwright-core": "1.65.2",
     "typescript": "7.0.2"
   }
 }
