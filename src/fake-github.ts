@@ -45,6 +45,12 @@ export const TAG_LAST_RELEASE: FakeWorkflow = {
   path: ".github/workflows/release.yml",
   content: "name: Release\nrun-name: Release ${{ inputs.tag }}\non:\n  workflow_dispatch:\n    inputs:\n      tag: { required: true, type: string }\n      sha: { required: true, type: string }\n",
 };
+/** The workflow that makes a shipped TestFlight build public, by the same contract: dispatched with the version's tag. */
+export const TESTFLIGHT_PUBLIC: FakeWorkflow = {
+  name: "TestFlight Public",
+  path: ".github/workflows/testflight-public.yml",
+  content: "name: TestFlight Public\nrun-name: TestFlight Public ${{ inputs.tag }}\non:\n  workflow_dispatch:\n    inputs:\n      tag: { required: true, type: string }\n",
+};
 
 /**
  * Local stand-in for the GitHub REST endpoints the scheduler uses: App installation tokens,
@@ -142,20 +148,25 @@ export class FakeGitHub {
    * The demo world. Every repository has the three workflows and a `main` branch, and between them they show
    * each state the UI has to draw:
    * - `example-org/api`: released (v1.3.0, v1.4.0, whose release run passed), two commits unreleased, one of them a
-   *   feature, so a minor is suggested; a failed CI run with a long log, and a passed nightly.
+   *   feature, so a minor is suggested; a failed CI run with a long log, and a passed nightly. v1.4.0 was made public
+   *   on TestFlight.
    * - `example-org/web`: v2.0.0 is being released right now (its run is in progress for the next 40 seconds).
-   * - `example-org/mobile`: its last release run failed, and one commit is unreleased.
+   * - `example-org/mobile`: its last release run failed, and one commit is unreleased. Making v0.8.0 public on
+   *   TestFlight failed, so it is offered again.
    * - `acme-labs/site`: commits but no release yet, and a run on a branch with a very long name.
    * Commits follow Conventional Commits, and each release is dated when its run was, by its tagged commit.
    * - `acme-labs/docs`: nothing but the first commit and no runs.
    * - `acme-labs/cli`: releases tag last, by dispatching its release workflow; v0.4.0 shipped, and the run for v0.5.0
    *   failed, so v0.5.0 is offered again. A commit has landed since, so two are unreleased and the failed one's is not the head.
+   *   v0.4.0 has not been made public on TestFlight yet.
    */
   private seedDemo(): void {
     const [api, web, mobile, site, , cli] = DEMO_REPOSITORIES as [string, string, string, string, string, string];
     const ago = (minutes: number) => this.now() - minutes * 60_000;
     const done = (repository: string, workflow: string, event: string, ref: string, conclusion: string, minutes: number) =>
       this.addRun({ repository, workflow, event, ref, status: "completed", conclusion, createdAt: ago(minutes) });
+    const madePublic = (repository: string, tag: string, conclusion: string, minutes: number) =>
+      this.addRun({ repository, workflow: "testflight-public.yml", ref: "main", inputs: { tag }, status: "completed", conclusion, createdAt: ago(minutes) });
     for (const r of DEMO_REPOSITORIES) {
       this.setWorkflows(r, DEMO_WORKFLOWS);
       this.setRefs(r, { defaultBranch: "main", branches: ["main", "develop"], tags: [] });
@@ -166,6 +177,8 @@ export class FakeGitHub {
     headAt(api, 2 * 24 * 60);
     this.setRefs(api, { defaultBranch: "main", branches: ["main", "develop"], tags: ["v1.3.0", "v1.4.0"] });
     done(api, "release.yml", "push", "v1.4.0", "success", 2 * 24 * 60);
+    this.setWorkflows(api, [...DEMO_WORKFLOWS, TESTFLIGHT_PUBLIC]);
+    madePublic(api, "v1.4.0", "success", 24 * 60);
     this.commit(api, "feat: show the next run in the schedule list", ago(20 * 60));
     this.commit(api, "fix: keep the history filter on narrow screens", ago(3 * 60));
     done(api, "nightly.yml", "schedule", "main", "success", 20 * 60);
@@ -180,6 +193,8 @@ export class FakeGitHub {
     headAt(mobile, 5 * 24 * 60);
     this.setRefs(mobile, { defaultBranch: "main", branches: ["main"], tags: ["v0.8.0"] });
     done(mobile, "release.yml", "push", "v0.8.0", "failure", 5 * 24 * 60);
+    this.setWorkflows(mobile, [...DEMO_WORKFLOWS, TESTFLIGHT_PUBLIC]);
+    madePublic(mobile, "v0.8.0", "failure", 4 * 24 * 60);
     this.commit(mobile, "chore: bump the base image", ago(26 * 60));
 
     this.commit(site, "feat: add the pricing page", ago(4 * 60));
@@ -188,7 +203,7 @@ export class FakeGitHub {
     // A branch name longer than a list row, as dependency bots make them.
     done(site, "ci.yml", "pull_request", "fast-update/ghcr.io-example-org-github-scheduler-1.x", "success", 25);
 
-    this.setWorkflows(cli, [DEMO_WORKFLOWS[0]!, TAG_LAST_RELEASE, DEMO_WORKFLOWS[2]!]);
+    this.setWorkflows(cli, [DEMO_WORKFLOWS[0]!, TAG_LAST_RELEASE, DEMO_WORKFLOWS[2]!, TESTFLIGHT_PUBLIC]);
     headAt(cli, 3 * 24 * 60);
     this.setRefs(cli, { defaultBranch: "main", branches: ["main"], tags: ["v0.4.0"] });
     const release = (tag: string, conclusion: string, minutes: number) =>

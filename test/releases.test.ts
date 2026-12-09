@@ -3,7 +3,9 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig } from "../src/config";
-import { TAG_LAST_RELEASE } from "../src/fake-github";
+import { TAG_LAST_RELEASE, TESTFLIGHT_PUBLIC } from "../src/fake-github";
+import type { WorkflowRun } from "../src/github";
+import { promotionRunTag, releaseRunTag } from "../src/projection";
 import { tagPayload } from "../src/signing";
 import { compareVersions, latestRelease, nextReleases, parseVersion, suggestRelease } from "../src/validation";
 import { REPOS, harness, type Harness } from "./harness";
@@ -261,6 +263,77 @@ test("a repository releases by dispatch when release.yml, or else a workflow nam
   h.clock.advance(61_000);
   expect((await cut("v0.0.1", (await state()).body.head.sha)).status).toBe(202);
   expect(h.fake.dispatchRequests.at(-1)?.workflow).toBe("publish.yml");
+});
+
+/** Released, on the Releases page, and with the TestFlight Public workflow. */
+async function publishable() {
+  released();
+  h.fake.setWorkflows(repository, [TAG_LAST_RELEASE, TESTFLIGHT_PUBLIC]);
+  await h.call("POST", "/api/release-repositories", { repository });
+}
+const makePublic = (tag: string, headers?: Record<string, string>) => h.call("POST", "/api/releases/public", { repository, tag }, headers);
+const promotion = async () => (await state()).body.public;
+
+test("a repository offers making a release public only with a testflight-public.yml that takes a tag", async () => {
+  released();
+  expect(await promotion()).toBeNull();
+  h.fake.setWorkflows(repository, [{ ...TESTFLIGHT_PUBLIC, content: "name: TestFlight Public\non: workflow_dispatch\n" }]);
+  h.clock.advance(61_000); // past the cached answer
+  expect(await promotion()).toBeNull();
+  h.fake.setWorkflows(repository, [TESTFLIGHT_PUBLIC]);
+  h.clock.advance(61_000);
+  expect(await promotion()).toEqual({ workflow: "testflight-public.yml", runs: [] });
+});
+
+test("a shipped version is made public by dispatching TestFlight Public with its tag, once while a run is going, again after one failed", async () => {
+  await publishable();
+  const dispatches = () => h.fake.dispatchRequests.length;
+  const started = await makePublic("v1.1.0-rc.1");
+  expect([started.status, started.body.promotion]).toEqual([202, { repository, tag: "v1.1.0-rc.1", run: expect.objectContaining({ id: expect.any(Number) }) }]);
+  expect(h.fake.dispatchRequests).toEqual([{ repository, workflow: "testflight-public.yml", ref: "main", inputs: { tag: "v1.1.0-rc.1" } }]);
+  const id = started.body.promotion.run.id;
+  expect((await promotion()).runs).toEqual([{ tag: "v1.1.0-rc.1", state: "queued", run: expect.objectContaining({ id, title: "TestFlight Public v1.1.0-rc.1" }) }]);
+
+  const again = await makePublic("v1.1.0-rc.1");
+  expect([again.status, again.body.promotion.run.id, dispatches()]).toEqual([200, id, 1]);
+  h.fake.runs.find((r) => r.id === id)!.status = "in_progress";
+  expect((await promotion()).runs[0].state).toBe("running");
+
+  h.fake.completeRun(id, "failure");
+  expect((await promotion()).runs[0].state).toBe("failed");
+  const retried = await makePublic("v1.1.0-rc.1");
+  expect([retried.status, dispatches()]).toEqual([202, 2]);
+  h.fake.completeRun(retried.body.promotion.run.id);
+  expect((await promotion()).runs).toEqual([expect.objectContaining({ state: "succeeded", run: expect.objectContaining({ id: retried.body.promotion.run.id }) })]);
+});
+
+test("making a release public is refused for a tag that is no shipped version, a repository without the workflow or off the page, and a token without release", async () => {
+  released();
+  expect([(await makePublic("v1.0.0")).status, (await makePublic("v1.0.0")).body.error]).toEqual([404, `${repository} is not on the Releases page`]);
+  await h.call("POST", "/api/release-repositories", { repository });
+  const noWorkflow = await makePublic("v1.0.0");
+  expect([noWorkflow.status, noWorkflow.body.error]).toEqual([422, expect.stringContaining(`${repository} has no TestFlight Public workflow`)]);
+  h.fake.setWorkflows(repository, [TESTFLIGHT_PUBLIC]);
+  h.clock.advance(61_000);
+  for (const tag of ["v9.9.9", "nightly", "1.0.0", ""]) {
+    const res = await makePublic(tag);
+    expect([tag, res.status, res.body.fields?.tag]).toEqual([tag, 422, expect.any(String)]);
+  }
+  const none = await tokenFor("none", { runs: true });
+  const refused = await makePublic("v1.0.0", none);
+  expect([refused.status, refused.body.error]).toEqual([403, "This token needs the release permission"]);
+  expect(h.fake.dispatchRequests).toEqual([]);
+  expect((await makePublic("v1.0.0", await tokenFor("releaser", { release: true }))).status).toBe(202);
+});
+
+test("a run is a release or a promotion only by its exact title", () => {
+  const titled = (title: string) => ({ title }) as WorkflowRun;
+  expect(["TestFlight Public v1.2.3", "Release v1.2.3", "TestFlight Public v1.2.3 again", "TestFlight Public main"].map((t) => [promotionRunTag(titled(t)), releaseRunTag(titled(t))])).toEqual([
+    ["v1.2.3", null],
+    [null, "v1.2.3"],
+    [null, null],
+    [null, null],
+  ]);
 });
 
 test("API tokens need the release permission and stay inside their repositories", async () => {

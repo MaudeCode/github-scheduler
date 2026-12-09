@@ -7,12 +7,12 @@ import { GitHubClient, GitHubError, LOG_LIMIT_BYTES, type WorkflowRun } from "./
 import { Logger } from "./log";
 import { createMcp } from "./mcp";
 import { CALLBACK_PATH, Oidc } from "./oidc";
-import { OUTCOMES, jobView, occurrenceViews, releaseAttempt, releaseRunTag, runView, scheduleView, tokenView, webhookView, type Outcome } from "./projection";
+import { OUTCOMES, jobView, occurrenceViews, promotionRunTag, promotionView, releaseAttempt, releaseRunTag, runView, scheduleView, tokenView, webhookView, type Outcome } from "./projection";
 import { TIME_ZONES, occurrences, parseCron, runsCloserThan } from "./cron";
 import { CowtailNotifier } from "./notify";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
 import { Store, type Permissions, type ScheduleFields, type ScheduleRow, type TokenRow } from "./store";
-import { compareVersions, latestRelease, nextReleases, parseVersion, suggestRelease, validatePatchAfterDays, validateRelease, validateSchedule, validateTiming, validateToken, workflowReference, type ReleaseFields, type Validation } from "./validation";
+import { compareVersions, latestRelease, nextReleases, parseVersion, suggestRelease, validatePatchAfterDays, validatePromotion, validateRelease, validateSchedule, validateTiming, validateToken, workflowReference, type ReleaseFields, type Validation } from "./validation";
 
 const PUBLIC_DIR = join(import.meta.dir, "..", "public");
 /**
@@ -145,6 +145,7 @@ export const TOKEN_ROUTES = new Set([
   "GET jobs/:id/log",
   "GET releases",
   "POST releases",
+  "POST releases/public",
   "GET release-repositories",
   "POST release-repositories",
 ]);
@@ -223,6 +224,12 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return repository && principal.kind === "token" && !inRepositories(principal.token, repository) ? null : repository;
   }
 
+  /** The repository a request body names, as GitHub spells it; null when this caller can't reach it. */
+  async function bodyRepository(principal: Principal, body: unknown): Promise<string | null> {
+    const name = (body as { repository?: unknown } | null)?.repository;
+    return typeof name === "string" && name.trim() ? reachableRepository(principal, name.trim()) : null;
+  }
+
   /**
    * The repository a GitHub-backed route is about: the `repository` query parameter as GitHub spells it. The
    * permission is checked first, so a token without it gets 403 whether or not the repository exists; one it
@@ -252,7 +259,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   type ReleaseRun = { id: number; htmlUrl: string | null };
   /** The release start in progress per repository, so starts queue behind one another. */
   const releaseStarts = new Map<string, Promise<unknown>>();
-  /** A release started moments ago, by repository and tag: when, of which commit, the runs for that tag listed before it, and its run if GitHub named one. */
+  /** A release or promotion started moments ago, by repository, workflow and tag: when, of which commit, the runs for that tag listed before it, and its run if GitHub named one. */
   const startedReleases = new Map<string, { at: number; sha: string; known: Set<number>; run: ReleaseRun | null }>();
   /** How long a start stands for a run GitHub has not listed yet. */
   const RELEASE_START_MS = 30_000;
@@ -317,12 +324,13 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     const state = await fromGitHub("the repository's releases", () => github.releaseState(repository));
     const latest = latestRelease(state.tags);
     const patchAfterDays = store.patchAfterDays(repository);
-    const [unreleased, runs, released] = await Promise.all([
+    const [unreleased, runs, released, promotions] = await Promise.all([
       latest ? fromGitHub("unreleased commits", () => github.unreleased(repository, latest, state.head.sha)) : null,
       state.workflow
         ? releaseRuns(repository, state.workflow)
         : latest ? fromGitHub("the release's runs", () => github.listRuns(repository, { branch: latest, event: "push", limit: 10 })) : [],
       latest ? releasedAt(repository, latest) : null,
+      state.publicWorkflow ? releaseRuns(repository, state.publicWorkflow) : [],
     ]);
     return remember("release", repository, {
       repository,
@@ -342,6 +350,12 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       // with no release yet has nothing to patch, so none is due.
       patch: patchAfterDays && { afterDays: patchAfterDays, dueAt: released === null ? null : new Date(released + patchAfterDays * DAY).toISOString() },
       runs: (state.workflow ? runs.filter((r) => latest !== null && releaseRunTag(r) === latest) : runs).map((r) => runView(r, repository)),
+      // Making the shipped version's TestFlight build public, when the repository has the workflow for it: the newest
+      // run for the version the page shows.
+      public: state.publicWorkflow && {
+        workflow: state.publicWorkflow,
+        runs: [latest && promotionView(promotions, latest, repository)].filter((p) => p !== null),
+      },
     });
   }
 
@@ -432,63 +446,127 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
    */
   async function dispatchRelease(principal: Principal, release: ReleaseFields & { tagUrl: string }, workflow: string, branch: string): Promise<Response> {
     const { repository, tag, sha } = release;
-    // One start at a time per repository: a dispatch has no uniqueness of its own, so two cuts of a version that both
-    // looked before either dispatched would each start a run and publish twice.
+    const started = await dispatchOnce({
+      repository,
+      workflow,
+      branch,
+      tag,
+      inputs: { tag, sha },
+      sha,
+      runTag: releaseRunTag,
+      // A run still going, or one that succeeded and whose tag is about to show. Only a failure is retried.
+      standing: (runs) => runs.find((r) => r.status !== "completed") ?? runs.find((r) => r.conclusion === "success"),
+      what: "a release workflow",
+      again: "Cutting it again",
+    });
+    // The same release only when it is of the same commit: a version under way from another commit is not this
+    // request's, and answering as if it were would report a commit no workflow was given.
+    if (started.from !== sha) throw new HttpError(409, { error: `${tag} is already being released from ${started.from.slice(0, 7)}`, fields: { tag: `${tag} is already being released` } });
+    if (!started.created) return json({ release: { ...release, run: started.run } });
+    afterRelease(repository);
+    log.info("Release workflow started", { repository, tag, sha, workflow, by: who(principal) });
+    return json({ release: { ...release, run: started.run } }, 202);
+  }
+
+  /**
+   * Make a shipped version's TestFlight build public: start the repository's TestFlight Public workflow with its tag.
+   * While a run for that tag is queued or running, it is returned and nothing starts; after one finished, it starts again.
+   */
+  async function makePublic(principal: Principal, { repository, tag }: { repository: string; tag: string }): Promise<Response> {
+    if (!store.listReleaseRepositories().some((r) => r.toLowerCase() === repository.toLowerCase())) throw new HttpError(404, { error: `${repository} is not on the Releases page` });
+    const state = await fromGitHub("the repository's releases", () => github.releaseState(repository));
+    const workflow = state.publicWorkflow;
+    if (!workflow) throw new HttpError(422, { error: `${repository} has no TestFlight Public workflow (.github/workflows/testflight-public.yml taking a tag)` });
+    const unreleased = `${tag} is not a released version of ${repository}`;
+    if (!parseVersion(tag) || !state.tags.includes(tag)) throw new HttpError(422, { error: unreleased, fields: { tag: unreleased } });
+    const started = await dispatchOnce({
+      repository,
+      workflow,
+      branch: state.defaultBranch,
+      tag,
+      inputs: { tag },
+      sha: state.head.sha,
+      runTag: promotionRunTag,
+      standing: (runs) => runs.find((r) => r.status !== "completed"),
+      what: "the TestFlight Public workflow",
+      again: "Making it public again",
+    });
+    const promotion = { repository, tag, run: started.run };
+    if (!started.created) return json({ promotion });
+    log.info("TestFlight Public workflow started", { repository, tag, workflow, by: who(principal) });
+    return json({ promotion }, 202);
+  }
+
+  /**
+   * Dispatch `workflow` for `tag` unless a run for it stands: returns that run and the commit it is for, or the run just
+   * started. Starts queue per repository, and a start moments ago stands until GitHub lists its run, so a version is
+   * never started twice by requests that each looked before the other dispatched.
+   */
+  async function dispatchOnce(o: {
+    repository: string;
+    workflow: string;
+    branch: string;
+    tag: string;
+    inputs: Record<string, string>;
+    /** The commit this start is for. */
+    sha: string;
+    /** The version a run of the workflow is for, from its title. */
+    runTag: (r: WorkflowRun) => string | null;
+    /** Of the tag's runs, newest first, the one that makes starting again unneeded. */
+    standing: (runs: WorkflowRun[]) => WorkflowRun | undefined;
+    /** For messages: what is being started, and what asking again is. */
+    what: string;
+    again: string;
+  }): Promise<{ run: ReleaseRun | null; from: string; created: boolean }> {
+    const { repository, workflow, tag } = o;
+    // One start at a time per repository: a dispatch has no uniqueness of its own, so two requests that both
+    // looked before either dispatched would each start a run.
     const turn = (releaseStarts.get(repository) ?? Promise.resolve()).then(start, start);
     releaseStarts.set(repository, turn.catch(() => undefined));
     return turn;
 
-    async function start(): Promise<Response> {
-      const runs = (await releaseRuns(repository, workflow)).filter((r) => releaseRunTag(r) === tag);
-      // The same release only when it is of the same commit: a version under way from another commit is not this
-      // request's, and answering as if it were would report a commit no workflow was given.
-      const same = (run: ReleaseRun | null, from: string) => {
-        if (from !== sha) throw new HttpError(409, { error: `${tag} is already being released from ${from.slice(0, 7)}`, fields: { tag: `${tag} is already being released` } });
-        return json({ release: { ...release, run } });
-      };
-      // A run still going, or one that succeeded and whose tag is about to show. Only a failure is retried.
-      const standing = runs.find((r) => r.status !== "completed") ?? runs.find((r) => r.conclusion === "success");
-      const key = `${repository} ${tag}`;
+    async function start() {
+      const runs = (await releaseRuns(repository, workflow)).filter((r) => o.runTag(r) === tag);
+      const standing = o.standing(runs);
+      const key = `${repository} ${workflow} ${tag}`;
       const started = startedReleases.get(key);
       // A run is on the branch's head whatever commit it releases, so the commit is the one this process started it
       // for: the run GitHub named, or, when its answer was lost, the one that was not listed before the start. A run
-      // this process did not start is taken to release its own commit.
+      // this process did not start is taken to be of its own commit.
       const mine = started && (started.run ? started.run.id === standing?.id : standing && !started.known.has(standing.id));
-      if (standing) return same({ id: standing.id, htmlUrl: standing.htmlUrl }, mine ? started.sha : standing.headSha);
+      if (standing) return { run: { id: standing.id, htmlUrl: standing.htmlUrl }, from: mine ? started.sha : standing.headSha, created: false };
       // GitHub's run list can trail a dispatch it accepted. Until a run it did not list before shows up, the start
-      // made moments ago stands; once one has, and finished, cutting again is a retry.
-      if (started && now() - started.at < RELEASE_START_MS && runs.every((r) => started.known.has(r.id))) return same(started.run, started.sha);
-      const outcome = await github.dispatch({ repository, workflow, ref: branch, inputs: { tag, sha } });
+      // made moments ago stands; once one has, and finished, asking again is a retry.
+      if (started && now() - started.at < RELEASE_START_MS && runs.every((r) => started.known.has(r.id))) return { run: started.run, from: started.sha, created: false };
+      const outcome = await github.dispatch({ repository, workflow, ref: o.branch, inputs: o.inputs });
+      const failed = `Starting ${o.what} failed`;
       if (outcome.state === "rejected") {
-        log.warn("Starting a release workflow failed", { repository, tag, error: outcome.error });
+        log.warn(failed, { repository, tag, error: outcome.error });
         throw new HttpError(409, { error: `GitHub refused ${tag}: ${outcome.error}` });
       }
       if (outcome.state === "not_sent" || outcome.state === "rate_limited") {
         // Nothing reached GitHub, or it turned the request away for now: there is no start to remember, and the
-        // next cut dispatches.
-        log.warn("Starting a release workflow failed", { repository, tag, error: outcome.error });
+        // next request dispatches.
+        log.warn(failed, { repository, tag, error: outcome.error });
         const retryAt = outcome.retryAt ? { retryAt: new Date(outcome.retryAt).toISOString() } : {};
         throw new HttpError(outcome.state === "rate_limited" ? 503 : 502, { error: `Could not start ${tag}: ${outcome.error}. Retrying is safe.`, ...retryAt });
       }
       // Recorded for an unknown outcome too: a lost answer or a 5xx can follow a run GitHub did create, and a second
-      // dispatch before that run is listed would publish the version twice.
+      // dispatch before that run is listed would start the version twice.
       const run: ReleaseRun | null = outcome.runId ? { id: outcome.runId, htmlUrl: outcome.htmlUrl ?? null } : null;
-      startedReleases.set(key, { at: now(), sha, known: new Set(runs.map((r) => r.id)), run });
+      startedReleases.set(key, { at: now(), sha: o.sha, known: new Set(runs.map((r) => r.id)), run });
       if (outcome.state === "unknown") {
-        log.warn("Starting a release workflow may have failed", { repository, tag, error: outcome.error });
-        throw new HttpError(502, { error: `Could not confirm ${tag} started: ${outcome.error}. Cutting it again is safe: a run GitHub did start is found, not started twice.` });
+        log.warn(`Starting ${o.what} may have failed`, { repository, tag, error: outcome.error });
+        throw new HttpError(502, { error: `Could not confirm ${tag} started: ${outcome.error}. ${o.again} is safe: a run GitHub did start is found, not started twice.` });
       }
-      afterRelease(repository);
-      log.info("Release workflow started", { repository, tag, sha, workflow, by: who(principal) });
-      return json({ release: { ...release, run } }, 202);
+      return { run, from: o.sha, created: true };
     }
   }
 
   /** Validate a schedule body against the repositories and shortest run interval this caller can use. */
   async function validateBody(req: Request, principal: Principal): Promise<Validation> {
     const body = await readJson(req);
-    const name = (body as { repository?: unknown })?.repository;
-    const repository = typeof name === "string" && name.trim() ? await reachableRepository(principal, name.trim()) : null;
+    const repository = await bodyRepository(principal, body);
     const v = validateSchedule(body, () => repository);
     const interval = principal.kind === "token" ? principal.token.limits.minIntervalMinutes : undefined;
     if (v.ok && interval && runsCloserThan(parseCron(v.value.cron), v.value.timezone, now(), interval * MINUTE)) {
@@ -766,7 +844,9 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     const parts = path.split("/").slice(2); // ["schedules", "1", "pause"]
     const [resource, rawId, action] = parts;
 
-    if (principal.kind === "token" && !TOKEN_ROUTES.has(`${method} ${parts.map((p, i) => (i === 1 ? ":id" : p)).join("/")}`)) {
+    // A second part is an ID, as in schedules/:id, or a word of the route itself, as in releases/public.
+    const route = (id: boolean) => `${method} ${parts.map((p, i) => (id && i === 1 ? ":id" : p)).join("/")}`;
+    if (principal.kind === "token" && !TOKEN_ROUTES.has(route(true)) && !TOKEN_ROUTES.has(route(false))) {
       throw new HttpError(403, { error: "API tokens cannot use this route" });
     }
 
@@ -863,8 +943,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       if (method === "GET") return json({ repositories: listed() });
       if (method === "POST") {
         const body = await readJson(req);
-        const name = (body as { repository?: unknown })?.repository;
-        const installed = typeof name === "string" && name.trim() ? await reachableRepository(principal, name.trim()) : null;
+        const installed = await bodyRepository(principal, body);
         // Left out, the automatic patch release stays as it is.
         const days = body && typeof body === "object" && "patchAfterDays" in body ? validatePatchAfterDays(body) : null;
         const fields = { ...(!installed && { repository: "Choose a repository the GitHub App is installed on" }), ...(days && !days.ok && days.errors) };
@@ -895,11 +974,20 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       if (method === "GET") return json(await releaseView(await repositoryFor(principal, "release", url)));
       authorize(principal, "release");
       const body = await readJson(req);
-      const name = (body as { repository?: unknown })?.repository;
-      const repository = typeof name === "string" && name.trim() ? await reachableRepository(principal, name.trim()) : null;
+      const repository = await bodyRepository(principal, body);
       const v = validateRelease(body, () => repository);
       if (!v.ok) return json({ error: "Invalid release", fields: v.errors }, 400);
       return cutRelease(principal, v.value);
+    }
+
+    if (resource === "releases" && rawId === "public" && parts.length === 2 && method === "POST") {
+      authorize(principal, "release");
+      const body = await readJson(req);
+      const repository = await bodyRepository(principal, body);
+      const v = validatePromotion(body, () => repository);
+      // A tag that is no version, like one that names no release, is 422; a repository out of reach is 400 as for a cut.
+      if (!v.ok) return json({ error: "Invalid release", fields: v.errors }, v.errors.repository ? 400 : 422);
+      return makePublic(principal, v.value);
     }
 
     if (resource === "schedules" && parts.length === 1) {
