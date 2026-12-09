@@ -1,10 +1,11 @@
 import { createMcpHandler, fromJsonSchema, McpServer } from "@modelcontextprotocol/server";
 import type { Logger } from "./log";
+import { PATCH_AFTER_MAX_DAYS } from "./validation";
 
 type Args = Record<string, unknown>;
 
 const INSTRUCTIONS =
-  "Manages cron schedules that dispatch GitHub Actions workflows. To add a schedule: call list_repositories, then list_workflows and list_refs for the repository, then preview_cron to check the timing, then create_schedule. To follow workflow runs, including ones the scheduler did not start: list_runs, then get_run for its jobs and steps, and get_job_log for a finished job. To cut a release: get_release, then cut_release with a tag and the SHA of the commit to release (the head it returned, or in dispatch mode any commit since the latest release), then get_release again to follow its runs. A repository with mode \"tag\" is released by creating the tag; one with mode \"dispatch\" by starting its release workflow, which creates the tag when it succeeds, and a failed attempt's version can be cut again. A refused call returns the API's JSON error, which names any permission this token lacks; the operator grants permissions.";
+  "Manages cron schedules that dispatch GitHub Actions workflows. To add a schedule: call list_repositories, then list_workflows and list_refs for the repository, then preview_cron to check the timing, then create_schedule. To follow workflow runs, including ones the scheduler did not start: list_runs, then get_run for its jobs and steps, and get_job_log for a finished job. To cut a release: get_release, then cut_release with a tag and the SHA of the commit to release (the head it returned, or in dispatch mode any commit since the latest release), then get_release again to follow its runs. A release puts its repository on the operator's Releases page; to set a repository up for releases before its first, or to give it an automatic patch release, call add_release_repository, and list_release_repositories shows the page's list. A repository with mode \"tag\" is released by creating the tag; one with mode \"dispatch\" by starting its release workflow, which creates the tag when it succeeds, and a failed attempt's version can be cut again. A refused call returns the API's JSON error, which names any permission this token lacks; the operator grants permissions.";
 
 const ID = { type: "integer", minimum: 1 };
 const REPOSITORY = { type: "string", description: "owner/repo, as list_repositories returns it" };
@@ -115,6 +116,20 @@ const TOOLS: Record<string, Tool> = {
       sha: { type: "string", description: "The full SHA of the commit to release: the head get_release returned, or in dispatch mode any of its unreleased commits" },
     },
     required: ["repository", "tag", "sha"],
+  },
+  list_release_repositories: {
+    route: "GET /api/release-repositories",
+    description: "The repositories on the Releases page that this token can reach. Needs the release permission.",
+    readOnly: true,
+  },
+  add_release_repository: {
+    route: "POST /api/release-repositories",
+    description: "Put a repository on the Releases page, and optionally set its automatic patch release: how many days it may go without a release before Scheduler cuts the next patch from the head of its default branch (null for off; left out, the setting stays as it is). get_release returns it as patch. Safe to retry. Needs the release permission.",
+    properties: {
+      repository: REPOSITORY,
+      patchAfterDays: { type: ["integer", "null"], minimum: 1, maximum: PATCH_AFTER_MAX_DAYS, description: "Whole days, such as 80 for a TestFlight build, which lasts 90; null turns it off" },
+    },
+    required: ["repository"],
   },
   get_job_log: { route: "GET /api/jobs/:id/log", description: "A finished job's log as text, at most its last 512 KB. Needs the runs permission.", ...inRepository },
 };

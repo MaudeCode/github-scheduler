@@ -209,10 +209,10 @@ All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's ses
 | `GET /api/runs/:id?repository=` | One run and the jobs of its latest attempt, with their steps. |
 | `GET /api/jobs/:id/log?repository=` | A finished job's log as `text/plain`, at most its last 512 KB. `409` while the job is still running; `503` with `Retry-After` while four other logs are downloading. |
 | `GET /api/releases?repository=` | What a [release](#cutting-releases) would start from: `defaultBranch`, `head` (`sha`, first line of `message`, `committedAt`, `url`), `latest` release (`tag`, `url`, and `releasedAt`, its tag's date), `unreleased` commit count with the newest 20 `commits` (`sha`, `message`, `author`, `committedAt`, `url`) and `compareUrl`, the `next` `patch`, `minor` and `major` tags, `suggested` as `{bump, reason}` (`bump` null when the commits could not all be read) naming [the one the commits call for](#suggested-version), and the latest release's `runs`. `patch` is the repository's [automatic patch release](#automatic-patch-releases) as `{afterDays, dueAt}` (`dueAt` null until there is a release), or `null` when off. `mode` is `"tag"` or `"dispatch"` (see [tag-last releases](#tag-last-releases)); for a dispatch repository, `runs` are those titled `Release <latest tag>`, and `attempt` is the newest release run for a later version as `{tag, state: "running" \| "failed", badge, run}`, or `null`. |
-| `GET /api/release-repositories` | The repositories on the Releases page. Operator only, like the next three. |
-| `POST /api/release-repositories` | Add one. Body `{repository}`, which must be installed. Returns the list. |
-| `PUT /api/release-repositories?repository=` | Set its [automatic patch release](#automatic-patch-releases). Body `{patchAfterDays}`: whole days from 1 to 3650, or `null` for off. Returns `{repository, patchAfterDays}`; `404` when it is not on the list. |
-| `DELETE /api/release-repositories?repository=` | Take one off. Returns the list. |
+| `GET /api/release-repositories` | The repositories on the Releases page. An API token needs `release` and gets only those in its repositories. |
+| `POST /api/release-repositories` | Add one. Body `{repository, patchAfterDays?}`: `repository` must be installed (and, for a token, one of its repositories); `patchAfterDays` sets its [automatic patch release](#automatic-patch-releases) as `PUT` does, and left out keeps the current setting. Adding one already there changes nothing else, so a retry is safe. `201` with the list as the caller sees it. An API token needs `release`. |
+| `PUT /api/release-repositories?repository=` | Set its [automatic patch release](#automatic-patch-releases). Body `{patchAfterDays}`: whole days from 1 to 3650, or `null` for off. Returns `{repository, patchAfterDays}`; `404` when it is not on the list. Operator only. |
+| `DELETE /api/release-repositories?repository=` | Take one off. Returns the list. Operator only. |
 | `POST /api/releases` | Cut a release. Body `{repository, tag, sha}`: `sha` must be the current head, and `tag` a version after the latest. `201` with `{release: {repository, tag, sha, tagUrl}}`; a retry of a release that exists returns `200`. For a dispatch repository it starts the release workflow instead: `202` with the `release` and its `run` (`id`, `htmlUrl`, or `null` when GitHub did not say), or `200` with the run already going for that version. |
 | `GET /api/tokens` | Unrevoked API tokens. Operator only, like every `/api/tokens` route. |
 | `POST /api/tokens` | Issue a token. Returns `{token, secret}`. |
@@ -257,7 +257,7 @@ The secret appears only in the response to `POST /api/tokens` and `POST /api/tok
 | `delete` | `none`, `own`, `all` | Deleting a schedule and its history. |
 | `attempts` | `none`, `own`, `all` | Reconciling and resolving attempts. |
 | `runs` | `true`, `false` | Reading workflow runs, their jobs and logs, in its repositories. |
-| `release` | `true`, `false` | Reading a repository's release state, including the latest tag's runs, and cutting releases, in its repositories. |
+| `release` | `true`, `false` | Reading a repository's release state, including the latest tag's runs, and cutting releases, in its repositories; reading the [Releases page's list](#cutting-releases) and adding its repositories to it, with their automatic patch release. |
 
 `own` means schedules this token created; `createdByToken` on a schedule names its creator and is `null` when the operator created it. The workflow and ref lists need `create` or `edit` to be granted. `GET /api/meta` and `GET /api/cron-preview` work for any token.
 
@@ -321,6 +321,8 @@ Lowering a limit doesn't change existing schedules, which keep running. It appli
 | `get_job_log(id, repository)` | `GET /api/jobs/:id/log` |
 | `get_release(repository)` | `GET /api/releases` |
 | `cut_release(repository, tag, sha)` | `POST /api/releases` |
+| `list_release_repositories` | `GET /api/release-repositories` |
+| `add_release_repository(repository, patchAfterDays?)` | `POST /api/release-repositories` |
 
 `/api/events` and `/api/tokens` have no tools. There are no MCP resources, prompts or subscriptions, and no MCP OAuth.
 
@@ -353,7 +355,7 @@ A repository releases by tag or [tag last](#tag-last-releases). By tag, a releas
 
 The page lists the repositories you add to it ("Add", which offers every repository the GitHub App is installed on; the bin icon on a repository takes it off again, and changes nothing on GitHub). Each row shows the latest release tag, how many commits are unreleased, and a dot for how its latest release run went. Choosing one shows the latest version and when it was released, how its release run went, the release controls, the unreleased commits themselves, and the runs the latest tag started. Pick Patch, Minor or Major, each showing the tag it would cut, or Custom for any `vX.Y.Z` with an optional prerelease such as `v1.5.0-rc.1`, then "Cut". The bump [the commits call for](#suggested-version) is already chosen. After a confirmation, Scheduler creates an annotated tag at the head (message `<repo> X.Y.Z`) and then its ref. GitHub treats that like a pushed tag, so the release workflow starts. The page then follows the runs the tag started, each opening in the [run view](#following-runs), and reads again every 10 seconds until they finish, or for up to two minutes while GitHub has started none yet.
 
-The list is what the page shows, kept in the database, and only the operator changes it. It is not a limit: what an API token may release is its `release` permission and its repositories.
+The list is what the page shows, kept in the database. A release cut by anyone, an API token or an [automatic patch](#automatic-patch-releases) included, puts its repository on it, so what an agent releases shows on the page; a retry that writes nothing, and a refused cut, add nothing. An API token with `release` can also add one of its repositories and set its automatic patch release (`POST /api/release-repositories`, the `add_release_repository` tool); changing the days from the page and taking a repository off are the operator's. The list is not a limit: what an API token may release is its `release` permission and its repositories.
 
 The rules, checked against GitHub at the moment of the cut:
 
@@ -376,7 +378,7 @@ For such a repository the version checks apply (a version tag, after the latest)
 
 ### Automatic patch releases
 
-A repository on the page can be given a number of days it may go without a release: the calendar icon in its header, "Days without a release", empty for off. Once its latest release is that old, Scheduler cuts the next patch (`v1.4.0` → `v1.4.1`) from the head of the default branch, even when nothing has changed since. It is for builds that expire, such as TestFlight's, which last 90 days: set it below that, say 80. The page shows when the next one is due.
+A repository on the page can be given a number of days it may go without a release: the calendar icon in its header, "Days without a release", empty for off, or an API token's `add_release_repository` with `patchAfterDays`. Once its latest release is that old, Scheduler cuts the next patch (`v1.4.0` → `v1.4.1`) from the head of the default branch, even when nothing has changed since. It is for builds that expire, such as TestFlight's, which last 90 days: set it below that, say 80. The page shows when the next one is due.
 
 A release's age is its annotated tag's date, which both Scheduler's tags and the tag-last `release-tag` action carry; a lightweight tag counts from its commit's date, so its patch only comes sooner. A patch Scheduler cut itself counts from the cut once its tag is the latest release, so a release workflow that makes lightweight tags is not patched again the next day. Each repository is checked once a day, which is also how soon a failed attempt is tried again. The cut follows the same rules and log line as one from the page, with `by: "automatic patch"`. A repository with no release yet is left alone: its first release is cut by hand. Taking a repository off the page ends its automatic patches.
 
