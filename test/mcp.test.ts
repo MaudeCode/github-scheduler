@@ -35,6 +35,8 @@ const TOOLS: Record<string, "read" | "destructive" | undefined> = {
   get_job_log: "read",
   get_release: "read",
   cut_release: undefined,
+  list_release_repositories: "read",
+  add_release_repository: undefined,
 };
 
 async function issue(permissions: object = {}, repositories: string[] | null = null) {
@@ -145,6 +147,15 @@ describe("the current protocol", () => {
     const { head, next } = (await tool(client, "get_release", { repository: REPOS[0] })).json();
     expect((await tool(client, "cut_release", { repository: REPOS[0], tag: next.minor, sha: head.sha })).json().release.tag).toBe("v1.1.0");
     expect((await tool(client, "get_release", { repository: REPOS[0] })).json().runs.map((r: { branch: string }) => r.branch)).toEqual(["v1.1.0"]);
+  });
+
+  test("the release list tools put a repository on the Releases page with its automatic patch days", async () => {
+    h = harness();
+    h.fake.setRefs(REPOS[0], { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0"] });
+    const client = await connect((await issue({ release: true })).secret);
+    expect((await tool(client, "add_release_repository", { repository: REPOS[0], patchAfterDays: 80 })).json().repositories).toEqual([REPOS[0]]);
+    expect((await tool(client, "list_release_repositories")).json().repositories).toEqual([REPOS[0]]);
+    expect((await tool(client, "get_release", { repository: REPOS[0] })).json().patch.afterDays).toBe(80);
   });
 
   test("the operator token works through the same path", async () => {

@@ -15,6 +15,9 @@ const repository = REPOS[0];
 const state = (headers?: Record<string, string>) => h.call("GET", `/api/releases?repository=${repository}`, undefined, headers);
 const cut = (tag: string, sha: string, headers?: Record<string, string>) => h.call("POST", "/api/releases", { repository, tag, sha }, headers);
 const refWrites = () => h.fake.requests.filter((r) => r === `POST /repos/${repository}/git/refs`).length;
+/** The repositories in the Releases page's first view. */
+const page = async () => JSON.parse((await h.call("GET", "/releases")).text.match(/<script id="first-view"[^>]*>(.*?)<\/script>/s)![1]!).repositories;
+const tokenFor = async (name: string, permissions: object, repositories: string[] | null = null) => ({ authorization: `Bearer ${(await h.call("POST", "/api/tokens", { name, permissions, repositories })).body.secret}` });
 
 /** v1.0.0 and v1.1.0-rc.1 at an older commit, and two commits since. */
 function released() {
@@ -262,18 +265,29 @@ test("a repository releases by dispatch when release.yml, or else a workflow nam
 
 test("API tokens need the release permission and stay inside their repositories", async () => {
   const head = released();
-  const issue = async (name: string, permissions: object) => ({ authorization: `Bearer ${(await h.call("POST", "/api/tokens", { name, permissions, repositories: [REPOS[1]] })).body.secret}` });
+  const issue = (name: string, permissions: object) => tokenFor(name, permissions, [REPOS[1]]);
   const none = await issue("none", { runs: true });
-  for (const res of [await state(none), await cut("v1.1.0", head, none)]) expect([res.status, res.body.error]).toEqual([403, "This token needs the release permission"]);
+  const list = (headers: Record<string, string>) => h.call("GET", "/api/release-repositories", undefined, headers);
+  const add = (name: string, headers: Record<string, string>) => h.call("POST", "/api/release-repositories", { repository: name }, headers);
+  for (const res of [await state(none), await cut("v1.1.0", head, none), await list(none), await add(REPOS[1], none)]) {
+    expect([res.status, res.body.error]).toEqual([403, "This token needs the release permission"]);
+  }
   const releaser = await issue("releaser", { release: true });
   expect((await state(releaser)).status).toBe(404);
   expect((await cut("v1.1.0", head, releaser)).body.fields.repository).toBe("Choose a repository the GitHub App is installed on");
   expect((await h.call("GET", `/api/releases?repository=${REPOS[1]}`, undefined, releaser)).status).toBe(200);
+
+  // On the Releases page's list too: another repository is not installed, and the operator's others are not shown.
+  expect((await add(repository, releaser)).body.fields.repository).toBe("Choose a repository the GitHub App is installed on");
+  expect(await page()).toEqual([]);
+  await h.call("POST", "/api/release-repositories", { repository });
+  expect((await list(releaser)).body.repositories).toEqual([]);
+  expect((await add(REPOS[1], releaser)).body.repositories).toEqual([REPOS[1]]);
+  expect(await page()).toEqual([repository, REPOS[1]]);
 });
 
-test("the Releases page lists only the repositories the operator added, and shows what is unreleased", async () => {
+test("the Releases page lists only the repositories added to it, and shows what is unreleased", async () => {
   const head = released();
-  const page = async () => JSON.parse((await h.call("GET", "/releases")).text.match(/<script id="first-view"[^>]*>(.*?)<\/script>/s)![1]!).repositories;
   expect(await page()).toEqual([]);
 
   const added = await h.call("POST", "/api/release-repositories", { repository: repository.toUpperCase() });
@@ -286,16 +300,55 @@ test("the Releases page lists only the repositories the operator added, and show
   const view = (await state()).body;
   expect(view.commits.map((c: { message: string; sha: string }) => [c.message, c.sha])).toEqual([["Fix a bug", head], ["Add a feature", expect.any(String)]]);
 
-  // The list is the operator's: a token can't change it, and it doesn't limit what a token with release may cut.
-  const token = { authorization: `Bearer ${(await h.call("POST", "/api/tokens", { name: "releaser", permissions: { release: true }, repositories: null })).body.secret}` };
-  expect((await h.call("POST", "/api/release-repositories", { repository: REPOS[1] }, token)).status).toBe(403);
+  // The list doesn't limit what a token with release may cut.
+  const token = await tokenFor("releaser", { release: true });
   expect((await h.call("GET", `/api/releases?repository=${REPOS[1]}`, undefined, token)).status).toBe(200);
 
+  // Only the operator takes one off.
+  expect((await h.call("DELETE", `/api/release-repositories?repository=${repository}`, undefined, token)).status).toBe(403);
   // A repository the App left can still be taken off.
   h.fake.uninstall(repository);
   h.clock.advance(61_000);
   expect((await h.call("DELETE", `/api/release-repositories?repository=${repository}`)).body.repositories).toEqual([]);
   expect((await h.call("DELETE", `/api/release-repositories?repository=${repository}`)).status).toBe(404);
+});
+
+test("an API token with release puts a repository on the Releases page and sets its automatic patch release", async () => {
+  released();
+  const token = await tokenFor("releaser", { release: true });
+  const add = (body: object) => h.call("POST", "/api/release-repositories", body, token);
+  const added = await add({ repository });
+  expect([added.status, added.body.repositories]).toEqual([201, [repository]]);
+  expect((await add({ repository })).status).toBe(201); // safe to retry
+  expect(await page()).toEqual([repository]);
+
+  expect((await add({ repository, patchAfterDays: 80 })).status).toBe(201);
+  expect((await state()).body.patch.afterDays).toBe(80);
+  await add({ repository }); // left out, the days stay
+  expect((await state()).body.patch.afterDays).toBe(80);
+  for (const [name, days] of [[REPOS[1], 0], [REPOS[1], 3651], [REPOS[1], "80"], [repository, 0]] as const) {
+    const res = await add({ repository: name, patchAfterDays: days });
+    expect([name, days, res.status, res.body.fields?.patchAfterDays]).toEqual([name, days, 400, expect.stringContaining("whole number")]);
+  }
+  expect(await page()).toEqual([repository]);
+  expect((await state()).body.patch.afterDays).toBe(80);
+  await add({ repository, patchAfterDays: null });
+  expect((await state()).body.patch).toBeNull();
+});
+
+test("a release a token cuts puts its repository on the Releases page, by tag and by dispatch; a refused one adds nothing", async () => {
+  const head = released();
+  const token = await tokenFor("releaser", { release: true });
+  expect((await cut("v1.0.0", head, token)).status).toBe(409);
+  expect((await cut("1.2.0", head, token)).status).toBe(400);
+  expect(await page()).toEqual([]);
+  expect((await cut("v1.1.0", head, token)).status).toBe(201);
+  expect(await page()).toEqual([repository]);
+
+  h.fake.setWorkflows(REPOS[1], [TAG_LAST_RELEASE]);
+  const dispatched = await h.call("POST", "/api/releases", { repository: REPOS[1], tag: "v0.1.0", sha: h.fake.head(REPOS[1]).sha }, token);
+  expect(dispatched.status).toBe(202);
+  expect(await page()).toEqual([repository, REPOS[1]]);
 });
 
 const DAY = 24 * 60 * 60_000;
@@ -313,8 +366,7 @@ test("the automatic patch days are the operator's to set, in whole days, for a r
   await listedRelease();
   expect((await setPatchDays(0)).body.fields.patchAfterDays).toContain("whole number");
   expect((await setPatchDays(1.5)).status).toBe(400);
-  const token = { authorization: `Bearer ${(await h.call("POST", "/api/tokens", { name: "releaser", permissions: { release: true }, repositories: null })).body.secret}` };
-  expect((await setPatchDays(90, token)).status).toBe(403);
+  expect((await setPatchDays(90, await tokenFor("releaser", { release: true }))).status).toBe(403);
   expect((await h.call("PUT", `/api/release-repositories?repository=${REPOS[1]}`, { patchAfterDays: 90 })).status).toBe(404); // not on the page
 
   expect((await setPatchDays(90)).body).toEqual({ repository, patchAfterDays: 90 });

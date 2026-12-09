@@ -145,6 +145,8 @@ export const TOKEN_ROUTES = new Set([
   "GET jobs/:id/log",
   "GET releases",
   "POST releases",
+  "GET release-repositories",
+  "POST release-repositories",
 ]);
 
 type Action = keyof Permissions;
@@ -344,6 +346,15 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   }
 
   /**
+   * A release was just written: its run should show in the all-repositories list at once, and the repository on the
+   * Releases page whoever cut it, so what an agent releases is what the page shows.
+   */
+  function afterRelease(repository: string): void {
+    recent.delete(repository);
+    store.addReleaseRepository(repository, now());
+  }
+
+  /**
    * Release a commit of the default branch: its head, or for a tag-last repository any commit since the last release.
    * Safe to retry: a tag already at that commit is the same release. Versions only go up. A repository releasing by tag gets the tag, which starts
    * its tag-triggered workflow; one releasing by dispatch gets its release workflow started, which tags last.
@@ -384,7 +395,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       if (commit !== sha) throw alreadyAt(commit ?? "an unknown commit");
       return json({ release });
     }
-    recent.delete(repository); // Its release run should show in the all-repositories list at once.
+    afterRelease(repository);
     log.info("Release tag created", { repository, tag, sha, by: who(principal) });
     return json({ release }, 201);
   }
@@ -467,7 +478,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         log.warn("Starting a release workflow may have failed", { repository, tag, error: outcome.error });
         throw new HttpError(502, { error: `Could not confirm ${tag} started: ${outcome.error}. Cutting it again is safe: a run GitHub did start is found, not started twice.` });
       }
-      recent.delete(repository); // Its release run should show in the all-repositories list at once.
+      afterRelease(repository);
       log.info("Release workflow started", { repository, tag, sha, workflow, by: who(principal) });
       return json({ release: { ...release, run } }, 202);
     }
@@ -843,23 +854,34 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       return new Response(head + text, { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
     }
 
-    // The Releases page's list. It is the operator's shortlist, not a limit: what a token may release is its permission and repositories.
+    // The Releases page's list. It is not a limit: what a token may release is its permission and repositories. A token
+    // with release sees and adds its own repositories; changing the days on the page and taking one off are the operator's.
     if (resource === "release-repositories" && parts.length === 1) {
-      operatorOnly(principal);
-      if (method === "GET") return json({ repositories: store.listReleaseRepositories() });
-      const name = method === "POST" ? ((await readJson(req)) as { repository?: unknown })?.repository : url.searchParams.get("repository");
-      const repository = typeof name === "string" ? name.trim() : "";
+      if (method === "GET" || method === "POST") authorize(principal, "release");
+      else operatorOnly(principal);
+      const listed = () => store.listReleaseRepositories().filter((r) => principal.kind === "operator" || inRepositories(principal.token, r));
+      if (method === "GET") return json({ repositories: listed() });
       if (method === "POST") {
-        const installed = repository ? await installedRepository(repository) : null;
-        if (!installed) return json({ error: "Invalid repository", fields: { repository: "Choose a repository the GitHub App is installed on" } }, 400);
+        const body = await readJson(req);
+        const name = (body as { repository?: unknown })?.repository;
+        const installed = typeof name === "string" && name.trim() ? await reachableRepository(principal, name.trim()) : null;
+        // Left out, the automatic patch release stays as it is.
+        const days = body && typeof body === "object" && "patchAfterDays" in body ? validatePatchAfterDays(body) : null;
+        const fields = { ...(!installed && { repository: "Choose a repository the GitHub App is installed on" }), ...(days && !days.ok && days.errors) };
+        if (!installed || (days && !days.ok)) return json({ error: installed ? "Invalid automatic patch release" : "Invalid repository", fields }, 400);
         store.addReleaseRepository(installed, now());
-        return json({ repositories: store.listReleaseRepositories() }, 201);
+        if (days) {
+          store.setPatchAfterDays(installed, days.value.patchAfterDays);
+          log.info("Automatic patch release set", { repository: installed, days: days.value.patchAfterDays, by: who(principal) });
+        }
+        return json({ repositories: listed() }, 201);
       }
+      const repository = url.searchParams.get("repository")?.trim() ?? "";
       if (method === "PUT") {
         const v = validatePatchAfterDays(await readJson(req));
         if (!v.ok) return json({ error: "Invalid automatic patch release", fields: v.errors }, 400);
         if (!store.setPatchAfterDays(repository, v.value.patchAfterDays)) throw new HttpError(404, { error: "That repository is not on the list" });
-        log.info("Automatic patch release set", { repository, days: v.value.patchAfterDays });
+        log.info("Automatic patch release set", { repository, days: v.value.patchAfterDays, by: who(principal) });
         return json({ repository, patchAfterDays: v.value.patchAfterDays });
       }
       if (method === "DELETE") {
