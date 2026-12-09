@@ -232,16 +232,30 @@ export function validatePatchAfterDays(body: unknown): Validation<{ patchAfterDa
   return { ok: false, errors: { patchAfterDays: `Enter a whole number of days from 1 to ${PATCH_AFTER_MAX_DAYS}, or turn it off` } };
 }
 
-/** The shape of a release request; whether it is the head and a later version is checked against GitHub. */
-export function validateRelease(body: unknown, canonicalRepository: (r: string) => string | null): Validation<ReleaseFields> {
+/** The repository and version tag a release request names, and what is wrong with them. */
+function releaseTarget(body: unknown, canonicalRepository: (r: string) => string | null, errors: FieldErrors<ReleaseFields>) {
   const input = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
-  const errors: FieldErrors<ReleaseFields> = {};
   const repository = canonicalRepository(text(input.repository));
   if (!repository) errors.repository = "Choose a repository the GitHub App is installed on";
   const tag = text(input.tag);
   if (!parseVersion(tag)) errors.tag = "Enter a version tag such as v1.2.3 or v1.2.3-rc.1";
+  return { input, repository: repository!, tag };
+}
+
+/** The shape of a release request; whether it is the head and a later version is checked against GitHub. */
+export function validateRelease(body: unknown, canonicalRepository: (r: string) => string | null): Validation<ReleaseFields> {
+  const errors: FieldErrors<ReleaseFields> = {};
+  const { input, repository, tag } = releaseTarget(body, canonicalRepository, errors);
   const sha = text(input.sha).toLowerCase();
   if (!COMMIT.test(sha)) errors.sha = "Send the full commit SHA of the default branch head";
   if (Object.keys(errors).length) return { ok: false, errors };
-  return { ok: true, value: { repository: repository!, tag, sha } };
+  return { ok: true, value: { repository, tag, sha } };
+}
+
+/** The shape of a request to make a release public; whether the tag exists is checked against GitHub. */
+export function validatePromotion(body: unknown, canonicalRepository: (r: string) => string | null): Validation<Omit<ReleaseFields, "sha">> {
+  const errors: FieldErrors<ReleaseFields> = {};
+  const { repository, tag } = releaseTarget(body, canonicalRepository, errors);
+  if (Object.keys(errors).length) return { ok: false, errors };
+  return { ok: true, value: { repository, tag } };
 }

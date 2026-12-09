@@ -66,10 +66,27 @@ export function runView(r: WorkflowRun, repository: string) {
   };
 }
 
-/** The version a tag-last release run is for, from its title `Release <tag>`; null for any other run. */
-export function releaseRunTag(r: WorkflowRun): string | null {
-  const tag = r.title?.match(/^Release (\S+)$/)?.[1];
+/** The version a run is for when its title is exactly `<name> <tag>`; null for any other run. */
+function titledVersion(r: WorkflowRun, name: string): string | null {
+  const tag = r.title?.startsWith(`${name} `) ? r.title.slice(name.length + 1) : null;
   return tag && parseVersion(tag) ? tag : null;
+}
+
+/** The version a tag-last release run is for, from its title `Release <tag>`; null for any other run. */
+export const releaseRunTag = (r: WorkflowRun) => titledVersion(r, "Release");
+
+/** The version a TestFlight Public run makes public, from its title `TestFlight Public <tag>`; null for any other run. */
+export const promotionRunTag = (r: WorkflowRun) => titledVersion(r, "TestFlight Public");
+
+/**
+ * How making `tag` public went: its newest TestFlight Public run, queued, running, succeeded or failed (a cancelled
+ * run included, so it is offered again). Null when it has none. `runs` are newest first.
+ */
+export function promotionView(runs: WorkflowRun[], tag: string, repository: string) {
+  const run = runs.find((r) => promotionRunTag(r) === tag);
+  if (!run) return null;
+  const state = run.status === "completed" ? (run.conclusion === "success" ? "succeeded" : "failed") : run.status === "in_progress" ? "running" : "queued";
+  return { tag, state: state as "queued" | "running" | "succeeded" | "failed", run: runView(run, repository) };
 }
 
 /** How long a release run that succeeded is given for its tag to show in GitHub's tag list. */

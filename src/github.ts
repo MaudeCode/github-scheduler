@@ -11,6 +11,8 @@ const INSTALLED_TTL_MS = 60_000;
 const MAX_CONCURRENT_REQUESTS = 8;
 /** How long a repository's workflow and ref lists are reused before GitHub is asked again. */
 const LISTING_TTL_MS = 60_000;
+/** The file of the workflow that makes a shipped TestFlight build public, by the contract in MaudeCode/.github. */
+const PUBLIC_WORKFLOW = "testflight-public.yml";
 /** Branch and tag lists stop after this many pages of 100. */
 const REF_PAGE_LIMIT = 10;
 
@@ -58,9 +60,14 @@ export type ReleaseState = {
   tags: string[];
   /** The release workflow's file when the repository releases by dispatch (tag last), or null when it releases by tag. */
   workflow: string | null;
+  /** The TestFlight Public workflow's file when the repository has one that takes `tag` by dispatch, else null. */
+  publicWorkflow: string | null;
 };
-/** What a workflow file declares: a workflow_dispatch trigger, one taking `tag` and `sha` (a tag-last release), and its name. */
-type WorkflowFile = { dispatch: boolean; release: boolean; name: string | null };
+/**
+ * What a workflow file declares: a workflow_dispatch trigger, one taking `tag` (`takesTag`, as TestFlight Public does)
+ * and `sha` as well (a tag-last release), and its name.
+ */
+type WorkflowFile = { dispatch: boolean; takesTag: boolean; release: boolean; name: string | null };
 /** `message` is the first line; `body` is all of it. */
 export type UnreleasedCommit = { sha: string; message: string; body: string; author: string | null; committedAt: string | null; url: string | null };
 export type RunFilter = { workflow?: string; branch?: string; event?: string; /** Only runs created at or after this instant. */ since?: number; limit: number };
@@ -481,6 +488,17 @@ export class GitHubClient {
     });
   }
 
+  /**
+   * The workflow that makes a shipped TestFlight build public (RELEASES.md in MaudeCode/.github): testflight-public.yml,
+   * if it takes `tag` by workflow_dispatch. Only that file is read. Null without one.
+   */
+  private publicWorkflow(target: Installed): Promise<string | null> {
+    return this.listing("public-workflow", target.fullName, async () => {
+      const file = (await this.workflowDirectory(target)).find((f) => f.path === `.github/workflows/${PUBLIC_WORKFLOW}`);
+      return file && (await this.workflowFile(target, file.sha)).takesTag ? PUBLIC_WORKFLOW : null;
+    });
+  }
+
   /** The default branch first, then the other branches, then tags. Without Contents: read, only the default branch. */
   listRefs(repository: string): Promise<RefList> {
     return this.listing("refs", repository, () => this.loadRefs(repository));
@@ -519,10 +537,11 @@ export class GitHubClient {
   async releaseState(repository: string): Promise<ReleaseState> {
     const target = await this.installedOrThrow(repository);
     const repo = await this.get<{ default_branch: string; html_url: string }>(target, "", "Reading repository failed");
-    const [commit, refs, workflow] = await Promise.all([
+    const [commit, refs, workflow, publicWorkflow] = await Promise.all([
       this.get<{ sha: string; html_url?: string; commit: { message: string; committer?: { date?: string } } }>(target, `/commits/${encodeURIComponent(repo.default_branch)}`, "Reading the default branch failed", CONTENTS),
       this.paginate(`${repoPath(target)}/git/matching-refs/tags/v?per_page=100`, await this.repositoryToken(target, CONTENTS), (b) => b as { ref: string }[], "Listing tags failed"),
       this.releaseWorkflow(target),
+      this.publicWorkflow(target),
     ]);
     return {
       defaultBranch: repo.default_branch,
@@ -530,6 +549,7 @@ export class GitHubClient {
       head: { sha: commit.sha, message: commit.commit.message.split("\n")[0]!, committedAt: commit.commit.committer?.date ?? null, url: commit.html_url ?? null },
       tags: refs.items.map((r) => r.ref.replace(/^refs\/tags\//, "")),
       workflow,
+      publicWorkflow,
     };
   }
 
@@ -667,14 +687,16 @@ function readWorkflow(yaml: string): WorkflowFile {
   try {
     doc = Bun.YAML.parse(yaml) as typeof doc;
   } catch {
-    return { dispatch: false, release: false, name: null };
+    return { dispatch: false, takesTag: false, release: false, name: null };
   }
   const on = doc?.on;
   const trigger = typeof on === "object" && on !== null && !Array.isArray(on) ? (on as Record<string, unknown>).workflow_dispatch : undefined;
   const inputs = (trigger as { inputs?: unknown } | null | undefined)?.inputs;
+  const takesTag = typeof inputs === "object" && inputs !== null && "tag" in inputs;
   return {
     dispatch: typeof on === "string" ? on === "workflow_dispatch" : Array.isArray(on) ? on.includes("workflow_dispatch") : typeof on === "object" && on !== null && "workflow_dispatch" in on,
-    release: typeof inputs === "object" && inputs !== null && "tag" in inputs && "sha" in inputs,
+    takesTag,
+    release: takesTag && "sha" in (inputs as object),
     name: typeof doc?.name === "string" ? doc.name : null,
   };
 }

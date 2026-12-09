@@ -42,6 +42,16 @@ const read = new Map();
 let awaited = { tag: "", until: 0, after: /** @type {number | null} */ (null) };
 let cutting = "";
 /**
+ * The version just sent to TestFlight Public testers, whose run is awaited until `until` as a cut's runs are. `after`
+ * is the failed run it replaces: still seeing that run is not the new one arriving.
+ */
+let promoted = { repository: "", tag: "", until: 0, after: /** @type {number | null} */ (null) };
+/** The promotion run the view shows for the latest release, if any. @param {any} v */
+const promotion = (v) => v?.public?.runs.find((/** @type {any} */ p) => p.tag === v.latest?.tag) ?? null;
+/** Whether the version just made public is still waiting for GitHub to list its run. @param {any} v */
+const awaitingPromotion = (v) =>
+  Date.now() < promoted.until && promoted.repository === split.selected && promoted.tag === v?.latest?.tag && (promotion(v)?.run.id ?? null) === promoted.after;
+/**
  * Whether the page is still waiting on the tag it cut: GitHub can take a moment to list a new tag and to start its
  * runs, and until both show, the view is still the release before it, whose finished runs must not end the wait.
  * @param {any} v
@@ -223,7 +233,7 @@ function renderDetail() {
     return [...hero("Latest release", v.latest ? externalLink(v.latest.url, v.latest.tag) : "None yet", sub, { off: !v.latest }), ...(error ? [el("p", error, "error small")] : [])];
   });
 
-  show($("d-facts"), [repository, Boolean(v), error, releaseStatus(v), v?.attempt?.run.id ?? v?.runs[0]?.id, v?.patch, v?.next?.patch, v?.head, v?.defaultBranch], () => {
+  show($("d-facts"), [repository, Boolean(v), error, releaseStatus(v), v?.attempt?.run.id ?? v?.runs[0]?.id, v?.patch, v?.next?.patch, v?.head, v?.defaultBranch, v?.public, awaitingPromotion(v)], () => {
     if (!v && error) return [];
     const { facts, fact } = factList();
     if (!v) {
@@ -241,6 +251,21 @@ function renderDetail() {
     fact("Release run", [run ? went : "—"]);
     const patch = !v.patch ? "Off" : v.patch.dueAt ? [el("code", v.next.patch), " ", relativeEl(v.patch.dueAt, true)] : `After ${plural(v.patch.afterDays, "day")}, from the first release`;
     fact("Automatic patch", [patch].flat(), v.patch ? "" : "muted");
+    // With a TestFlight Public workflow: how making the latest version public went, and the button while it has not
+    // been, or failed. The run's result is GitHub's; Apple's review verdict is in App Store Connect.
+    if (v.public && v.latest) {
+      const made = promotion(v);
+      const parts = /** @type {(Node | string)[]} */ ([el("code", v.latest.tag)]);
+      if (awaitingPromotion(v)) parts.push(" ", el("span", "Waiting for GitHub to start the run…", "muted"));
+      else if (made) {
+        const link = el("a");
+        link.href = runHref(repository, made.run.id);
+        link.append(badge(made.run.badge));
+        parts.push(" ", link);
+      }
+      if (!awaitingPromotion(v) && (!made || made.state === "failed")) parts.push(" ", button("Make public on TestFlight", "globe", () => makePublic(repository, v.latest.tag), "quiet"));
+      fact("Public on TestFlight", parts);
+    }
     fact(`Head of ${v.defaultBranch}`, [v.head.url ? externalLink(v.head.url, v.head.sha.slice(0, 7)) : el("code", v.head.sha.slice(0, 7)), ...(v.head.committedAt ? [" · ", relativeEl(v.head.committedAt)] : [])]);
     return [facts];
   });
@@ -322,7 +347,7 @@ async function readAll() {
   const due = repositories.filter((r) => r === split.selected || Date.now() - (read.get(r)?.at ?? 0) > ROW_FRESH_MS);
   await Promise.all(due.map(load));
   const v = view();
-  return Boolean(v && (v.runs.some((/** @type {any} */ r) => r.active) || v.attempt?.state === "running" || awaiting(v)));
+  return Boolean(v && (v.runs.some((/** @type {any} */ r) => r.active) || v.attempt?.state === "running" || awaiting(v) || promotion(v)?.run.active || awaitingPromotion(v)));
 }
 
 /** Cut the chosen version at `at`, one of the unreleased commits; the head when none is given. @param {any} [at] */
@@ -356,6 +381,21 @@ async function cut(at) {
     else notify(/** @type {Error} */ (err).message, true);
   } finally {
     cutting = "";
+    await refresh();
+  }
+}
+
+/** Send a shipped version's TestFlight build to public testers by starting the repository's TestFlight Public workflow. @param {string} repository @param {string} tag */
+async function makePublic(repository, tag) {
+  const facts = /** @type {[string, (Node | string)[]][]} */ ([["Repository", [repository]], ["Version", [el("code", tag)]]]);
+  const body = "Starts the TestFlight Public workflow, which sends this build to public testers. Apple's review verdict shows in App Store Connect, not here.";
+  if (!(await confirmAction({ title: `Make ${tag} public?`, facts, body, action: "Make public" }))) return;
+  const after = views[repository]?.latest?.tag === tag ? (promotion(views[repository])?.run.id ?? null) : null;
+  try {
+    await api("POST", "/api/releases/public", { repository, tag });
+    notify(`Started making ${tag} public on TestFlight in ${repository}`);
+    promoted = { repository, tag, until: Date.now() + AWAIT_RUNS_MS, after };
+  } finally {
     await refresh();
   }
 }

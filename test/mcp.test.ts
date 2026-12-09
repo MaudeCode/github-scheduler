@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { MINUTE, OPERATOR_TOKEN, REPOS, harness, type Harness } from "./harness";
+import { TESTFLIGHT_PUBLIC } from "../src/fake-github";
 
 let h: Harness;
 const clients: Client[] = [];
@@ -35,6 +36,7 @@ const TOOLS: Record<string, "read" | "destructive" | undefined> = {
   get_job_log: "read",
   get_release: "read",
   cut_release: undefined,
+  make_release_public: undefined,
   list_release_repositories: "read",
   add_release_repository: undefined,
 };
@@ -147,6 +149,18 @@ describe("the current protocol", () => {
     const { head, next } = (await tool(client, "get_release", { repository: REPOS[0] })).json();
     expect((await tool(client, "cut_release", { repository: REPOS[0], tag: next.minor, sha: head.sha })).json().release.tag).toBe("v1.1.0");
     expect((await tool(client, "get_release", { repository: REPOS[0] })).json().runs.map((r: { branch: string }) => r.branch)).toEqual(["v1.1.0"]);
+  });
+
+  test("make_release_public starts the TestFlight Public workflow for a version get_release shows, and get_release follows it", async () => {
+    h = harness();
+    h.fake.setRefs(REPOS[0], { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0"] });
+    h.fake.setWorkflows(REPOS[0], [TESTFLIGHT_PUBLIC]);
+    const client = await connect((await issue({ release: true })).secret);
+    await tool(client, "add_release_repository", { repository: REPOS[0] });
+    const { latest, public: promotion } = (await tool(client, "get_release", { repository: REPOS[0] })).json();
+    expect(promotion).toEqual({ workflow: "testflight-public.yml", runs: [] });
+    expect((await tool(client, "make_release_public", { repository: REPOS[0], tag: latest.tag })).json().promotion.tag).toBe("v1.0.0");
+    expect((await tool(client, "get_release", { repository: REPOS[0] })).json().public.runs).toMatchObject([{ tag: "v1.0.0", state: "queued" }]);
   });
 
   test("the release list tools put a repository on the Releases page with its automatic patch days", async () => {
