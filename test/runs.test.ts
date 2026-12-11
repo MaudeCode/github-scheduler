@@ -21,6 +21,24 @@ test("a cold runs list and detail share one read-only token per installation", a
   ]);
 });
 
+test("concurrent run readers share each upstream page and a later reader sees new data", async () => {
+  h = harness();
+  h.fake.pageSize = 1;
+  const repository = REPOS[0];
+  const run = h.fake.addRun({ repository, workflow: "ci.yml", event: "push", ref: "main", status: "in_progress", conclusion: null, createdAt: h.clock.t });
+  const detail = () => h.call("GET", `/api/runs/${run.id}?repository=${repository}`);
+  const [a, b, c, d, empty] = await Promise.all([runs(), runs(), detail(), detail(), runs("&branch=other")]);
+  expect(a.body.runs).toHaveLength(1);
+  expect(b.body).toEqual(a.body);
+  expect(empty.body.runs).toEqual([]);
+  expect(c.body.jobs).toHaveLength(2);
+  expect(d.body).toEqual(c.body);
+  const calls = (suffix: string) => h.fake.requests.filter((r) => r === `GET /repos/${repository}/actions/runs${suffix}`).length;
+  expect([calls(""), calls(`/${run.id}`), calls(`/${run.id}/jobs`)]).toEqual([2, 1, 2]);
+  h.fake.completeRun(run.id, "success");
+  expect((await detail()).body.run.active).toBe(false);
+});
+
 test("a broad runs refresh stays within GitHub's concurrent request limit", async () => {
   const repositories = Array.from({ length: 16 }, (_, i) => `example-org/repo-${i}`);
   h = harness({ repositories });

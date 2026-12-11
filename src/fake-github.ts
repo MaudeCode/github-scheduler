@@ -88,6 +88,14 @@ export class FakeGitHub {
   private activeRequests = 0;
   /** While true, log downloads hang until the client gives up. */
   holdLogs = false;
+  /** Delay a captured response independently of later requests, for out-of-order delivery. */
+  holdNext(path: string) {
+    const captured = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    this.held.set(path, { captured: captured.resolve, resume: resume.promise });
+    return { captured: captured.promise, release: resume.resolve };
+  }
+  private held = new Map<string, { captured(): void; resume: Promise<void> }>();
   /** Whether it was granted Contents: write as well, which creating tags needs. */
   contentsWriteGranted = true;
   /** When set, creating a tag ref is refused with this message, as a tag ruleset would. */
@@ -460,7 +468,15 @@ export class FakeGitHub {
     }
     this.activeRequests++;
     try {
-      return await this.handle(req);
+      const path = new URL(req.url).pathname;
+      const hold = this.held.get(path);
+      if (hold) this.held.delete(path);
+      const response = await this.handle(req);
+      if (hold) {
+        hold.captured();
+        await hold.resume;
+      }
+      return response;
     } finally {
       this.activeRequests--;
     }
@@ -656,7 +672,7 @@ export class FakeGitHub {
     if ((m = rest.match(/^actions\/runs\/(\d+)\/jobs$/)) && req.method === "GET") {
       const run = this.runs.find((r) => r.repository === repository && r.id === Number(m![1]));
       if (!run) return Response.json({ message: "Not Found" }, { status: 404 });
-      return Response.json({ total_count: 2, jobs: this.jobs(run) });
+      return this.page(url, this.jobs(run), (jobs) => ({ total_count: 2, jobs }));
     }
 
     if ((m = rest.match(/^actions\/jobs\/(\d+)(\/logs)?$/)) && req.method === "GET") {

@@ -39,6 +39,23 @@ test("a signed delivery is recorded, refreshes the all-repositories run list at 
   expect((await h.call("GET", "/api/webhook")).body).toMatchObject({ badge: { label: "Receiving" }, delivery: { at: new Date(h.clock.now()).toISOString(), event: "workflow_job", repository: REPOS[0] } });
 });
 
+test("a webhook supersedes any run list captured before its delivery", async () => {
+  h = harness();
+  const { secret } = (await h.call("POST", "/api/webhook")).body;
+  const hold = h.fake.holdNext(`/repos/${REPOS[0]}/actions/runs`);
+  const old = h.call("GET", "/api/runs");
+  try {
+    await hold.captured;
+    h.fake.addRun({ repository: REPOS[0], workflow: "ci.yml", event: "push", ref: "main", status: "in_progress", conclusion: null, createdAt: h.clock.now() });
+    expect((await deliver(secret, "workflow_job", job)).status).toBe(204);
+    expect((await h.call("GET", "/api/runs")).body.runs).toHaveLength(1);
+  } finally {
+    hold.release();
+    await old;
+  }
+  expect((await h.call("GET", "/api/runs")).body.runs).toHaveLength(1);
+});
+
 test("a delivery is refused with no secret, a wrong signature, or the secret a new one replaced", async () => {
   h = harness();
   expect((await deliver("anything", "workflow_job", job)).status).toBe(404);

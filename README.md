@@ -145,7 +145,7 @@ The repositories you can schedule are the ones the GitHub App is installed on. T
 
 Release and schedule discovery share a repository’s workflow directory for a minute and read each distinct workflow file once per process by its blob SHA.
 
-Scheduler shares in-flight token refreshes and limits GitHub API traffic to eight simultaneous requests across all callers. If GitHub throttles a request, queued calls honor the same backoff before reaching GitHub. The log records the affected endpoint, GitHub's request ID and the retry time.
+Scheduler shares in-flight token refreshes and identical repository JSON reads, including pages of jobs. Webhooks and writes detach older reads so later callers get fresh data. Scheduler limits GitHub API traffic to eight simultaneous requests across all callers. If GitHub throttles a request, queued calls honor the same backoff before reaching GitHub. The log records the affected endpoint, GitHub's request ID and the retry time.
 
 If you remove a repository from the installation, its schedules stay, but each dispatch is recorded as rejected with "GitHub App is not installed on owner/repo" and nothing is sent. If GitHub cannot be reached, the last loaded list keeps working; a freshly started service that has never loaded the list refuses new schedules with a 503 until it can.
 
@@ -338,7 +338,7 @@ Every list (Schedules, History, Runs, Releases) has a filter button beside its h
 
 The Runs page (`/runs`) follows workflow runs without leaving Scheduler: every workflow and event in every repository the GitHub App is installed on, newest first, not only the runs Scheduler dispatched. Its filter button narrows the list to one repository, to a status, or by search. Choose a run to see its status, event, branch or tag, commit and duration, and each job of its latest attempt with its steps. "Show log" loads a finished job's log, scrolled to its end. While anything shown is queued or in progress, the page reads it again every 10 seconds, and stops once everything has finished or the page is hidden. Running times (a run's, each job's and step's, and a running run's in the list) count up every second between reads. With the [webhook](#webhook) set up, a run or job starting or finishing shows at once instead of at the next read; GitHub sends no event per step, so steps still move on the 10-second read. Run links on History and the schedule detail open here; "Open on GitHub" is one click away. `?repository=&run=` keeps the choice in the URL.
 
-Runs, jobs and logs are read from GitHub on every request with the same Actions token that dispatches, so the App needs no extra permission. GitHub hands a log out as a redirect to short-lived storage; Scheduler fetches it without its token and streams it through a 512 KB tail buffer, so a long log costs no more memory than a short one. At most four logs download at once. GitHub's REST API has no log for a job still running.
+Concurrent requests for the same runs or jobs share a GitHub read while it is in progress. Logs are downloaded separately. These reads use Actions read access, so the App needs no extra permission. GitHub hands a log out as a redirect to short-lived storage; Scheduler fetches it without its token and streams it through a 512 KB tail buffer, so a long log costs no more memory than a short one. At most four logs download at once. GitHub's REST API has no log for a job still running.
 
 ## Webhook
 
