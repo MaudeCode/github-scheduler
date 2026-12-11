@@ -110,7 +110,7 @@ export class Scheduler {
   async tick(): Promise<void> {
     const now = this.now();
     const claimed: ClaimedAttempt[] = [];
-    for (const id of this.store.enabledScheduleIds()) {
+    for (const id of this.store.enabledScheduleIds(now)) {
       try {
         const claim = this.advance(id, now);
         if (claim) claimed.push(claim);
@@ -139,7 +139,7 @@ export class Scheduler {
   private advance(id: number, now: number): ClaimedAttempt | null {
     return this.store.locked(() => {
       const s = this.store.getSchedule(id);
-      if (!s?.enabled || s.cursorAt >= now) return null;
+      if (!s?.enabled || s.cursorAt >= now || (s.nextRunAt !== null && s.nextRunAt > now)) return null;
       const cron = parseCron(s.cron);
       const due: number[] = [];
       let total = 0;
