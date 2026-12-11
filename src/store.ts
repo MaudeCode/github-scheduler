@@ -218,6 +218,9 @@ const MIGRATIONS: (string | ((db: Database) => void))[] = [
    ALTER TABLE release_repositories ADD COLUMN patch_checked_at INTEGER;
    ALTER TABLE release_repositories ADD COLUMN patch_cut_tag TEXT;
    ALTER TABLE release_repositories ADD COLUMN patch_cut_at INTEGER;`,
+  // Read newest first across all schedules or within one, including equal-time manual and scheduled runs.
+  `CREATE INDEX IF NOT EXISTS occurrences_recent ON occurrences (scheduled_at DESC, id DESC);
+   CREATE INDEX IF NOT EXISTS occurrences_schedule_recent ON occurrences (schedule_id, scheduled_at DESC, id DESC);`,
 ];
 
 export type WebhookRow = { secret: string; createdAt: number; deliveredAt: number | null; event: string | null; repository: string | null };

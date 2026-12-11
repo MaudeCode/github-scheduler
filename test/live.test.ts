@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { MINUTE, OPERATOR_TOKEN, REPOS, harness, type Harness } from "./harness";
 
 let h: Harness;
@@ -52,6 +52,33 @@ test("/ arrives with schedules embedded and has no history", async () => {
   expect(names(first.schedules)).toEqual([s.name]);
   expect(first.occurrences).toBeUndefined();
   expect(page.text).not.toContain('id="history"');
+});
+
+test("global and single-schedule history read newest first without sorting the full history", async () => {
+  h = harness();
+  const a = await h.createSchedule({ name: "A" });
+  const b = await h.createSchedule({ name: "B" });
+  const { db } = h.app.store;
+  const at = h.clock.t;
+  db.exec(`WITH RECURSIVE times(t) AS (VALUES (1) UNION ALL SELECT t+1 FROM times WHERE t < 1000)
+    INSERT INTO occurrences(schedule_id, kind, scheduled_at, status, created_at)
+    SELECT s.id, 'scheduled', ${at} - t * 60000, 'skipped', ${at} FROM times CROSS JOIN schedules s`);
+  const first = h.app.store.insertOccurrence(a.id, "manual", at, "claimed", at);
+  const second = h.app.store.insertOccurrence(b.id, "manual", at, "claimed", at);
+
+  if (first === null || second === null) throw new Error("Expected two distinct occurrences");
+
+  // Explain the actual statements sent by the store, including the history limit and tie-breaker.
+  for (const schedule of [null, a.id]) {
+    const query = spyOn(db, "query");
+    const rows = h.app.store.listOccurrences({ scheduleIds: schedule ? [schedule] : undefined, limit: 500 });
+    const sql = query.mock.calls[0]![0];
+    query.mockRestore();
+    expect(rows).toHaveLength(500);
+    expect(rows.slice(0, schedule ? 1 : 2).map((row) => row.id)).toEqual(schedule ? [first] : [second, first]);
+    const plan = db.query("EXPLAIN QUERY PLAN " + sql).all(...(schedule ? [schedule, 500] : [500]));
+    expect(JSON.stringify(plan)).not.toContain("TEMP B-TREE");
+  }
 });
 
 describe("the /history filter", () => {

@@ -157,7 +157,8 @@ export type OccurrenceView = ReturnType<typeof occurrenceView>;
 
 export function occurrenceViews(store: Store, rows: OccurrenceRow[]): OccurrenceView[] {
   const attempts = store.attemptsFor(rows.map((o) => o.id));
-  return rows.map((o) => occurrenceView(o, attempts.filter((a) => a.occurrenceId === o.id)));
+  const byOccurrence = Map.groupBy(attempts, (a) => a.occurrenceId);
+  return rows.map((o) => occurrenceView(o, byOccurrence.get(o.id) ?? []));
 }
 
 export function scheduleView(store: Store, s: ScheduleRow) {
