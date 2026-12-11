@@ -77,6 +77,20 @@ try {
         assert.equal(reads.length, 1, "only the schedule write refreshes Schedules");
         await h.call("DELETE", `/api/tokens/${token.body.token.id}`);
         await h.call("PUT", `/api/schedules/${schedule.id}`, schedule);
+
+        // Removing the selected row elsewhere must fetch the new default even if it was read recently.
+        await live.setViewportSize({ width: 1440, height: 900 });
+        await live.goto(origin + "/releases?repository=acme-labs/site");
+        await live.locator("#cut-button:not([disabled])").waitFor();
+        await live.locator("#release-list a", { hasText: "v0.4.0" }).waitFor();
+        const fallback = live.waitForResponse(r => {
+          const url = new URL(r.url());
+          return url.pathname === "/api/releases" && url.searchParams.get("repository") === "acme-labs/cli";
+        });
+        await h.call("DELETE", "/api/release-repositories?repository=acme-labs/site");
+        await live.locator("#d-head", { hasText: "cli" }).waitFor();
+        assert.equal((await fallback).status(), 200);
+        await h.call("POST", "/api/release-repositories", { repository: "acme-labs/site" });
       } finally {
         await live.close();
       }
