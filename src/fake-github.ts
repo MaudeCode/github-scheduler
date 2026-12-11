@@ -116,6 +116,8 @@ export class FakeGitHub {
   readonly jobLogs = new Map<number, string>();
   /** Every request received, as "METHOD /path", in order. */
   readonly requests: string[] = [];
+  /** Data transferred by repository metadata and paginated reference reads, including empty 304 responses. */
+  readonly transfers: { path: string; status: number; bytes: number }[] = [];
   /** Blob SHAs read through /git/blobs, in order. */
   get blobRequests(): string[] {
     return this.requests.flatMap((r) => r.match(/\/git\/blobs\/([0-9a-f]+)$/)?.slice(1) ?? []);
@@ -475,6 +477,16 @@ export class FakeGitHub {
       if (hold) {
         hold.captured();
         await hold.resume;
+      }
+      if (req.method === "GET" && response.ok && /^\/repos\/[^/]+\/[^/]+(?:\/(?:branches|tags))?$/.test(path)) {
+        const body = await response.bytes();
+        const etag = `"${createHash("sha256").update(body).update(response.headers.get("link") ?? "").digest("hex")}"`;
+        const unchanged = req.headers.get("if-none-match") === etag;
+        this.transfers.push({ path, status: unchanged ? 304 : 200, bytes: unchanged ? 0 : body.byteLength });
+        if (unchanged) return new Response(null, { status: 304, headers: { etag } });
+        const headers = new Headers(response.headers);
+        headers.set("etag", etag);
+        return new Response(body, { headers });
       }
       return response;
     } finally {

@@ -60,6 +60,29 @@ test("without Contents: read, every active workflow is listed, refs fall back to
   expect(triggered.body.occurrence.latestAttempt.dispatch.state).toBe("accepted");
 });
 
+test("unchanged reference pages revalidate without bodies and retain pagination through a changed page", async () => {
+  h = harness();
+  h.fake.pageSize = 1;
+  const refs = (last: string) => h.fake.setRefs(REPOS[0], { defaultBranch: "main", branches: ["main", last], tags: ["v1"] });
+  const read = async () => (await h.call("GET", `/api/refs?repository=${REPOS[0]}`)).body;
+  refs("dev");
+  const first = await read();
+  expect(first.branches).toEqual(["main", "dev"]);
+  const cold = h.fake.transfers.splice(0);
+  expect(cold).toHaveLength(4);
+  expect(cold.every((r) => r.bytes > 0 && r.status === 200)).toBe(true);
+  h.clock.advance(MINUTE);
+  expect(await read()).toEqual(first);
+  const unchanged = h.fake.transfers.splice(0);
+  expect(unchanged).toHaveLength(4);
+  expect(unchanged.map((r) => r.bytes)).toEqual([0, 0, 0, 0]);
+  expect(unchanged.every((r) => r.status === 304)).toBe(true);
+  refs("preview");
+  h.clock.advance(MINUTE);
+  expect((await read()).branches).toEqual(["main", "preview"]);
+  expect(h.fake.transfers.filter((r) => r.status === 200)).toHaveLength(1);
+});
+
 test("refs list the default branch first, then branches and tags, and report truncation at the page cap", async () => {
   h = harness();
   h.fake.setRefs(REPOS[0], { defaultBranch: "main", branches: ["develop", "main", "release"], tags: ["v1.0.0", "v2.0.0"] });
