@@ -125,8 +125,6 @@ export class GitHubClient {
   private tokenRequests = new Map<string, Promise<string>>();
   private activeRequests = 0;
   private requestWaiters: Array<() => void> = [];
-  /** What each workflow file declares, by blob SHA. Content-addressed, so never stale. */
-  private workflowFiles = new Map<string, WorkflowFile>();
   private installed?: { repositories: Map<string, Installed>; loadedAt: number };
   private loading?: Promise<Map<string, Installed>>;
   /** Workflow and ref lists per repository, shared by concurrent callers. Failed loads are dropped. */
@@ -410,19 +408,27 @@ export class GitHubClient {
   }
 
   // ponytail: plain TTL; conditional requests (ETag, 304s are free) if listings ever need to be fresher.
-  private listing<T>(kind: string, repository: string, load: () => Promise<T>): Promise<T> {
+  private listing<T>(kind: string, repository: string, load: () => Promise<T>, ttl = LISTING_TTL_MS, loadedAt = this.opts.now()): Promise<T> {
     const key = `${kind}:${repository.toLowerCase()}`;
     const hit = this.listings.get(key);
-    if (hit && this.opts.now() - hit.loadedAt < LISTING_TTL_MS) return hit.value as Promise<T>;
+    if (hit && this.opts.now() - hit.loadedAt < ttl) return hit.value as Promise<T>;
     const value = load();
-    this.listings.set(key, { value, loadedAt: this.opts.now() });
+    this.listings.set(key, { value, loadedAt });
     value.catch(() => this.listings.get(key)?.value === value && this.listings.delete(key));
     return value;
   }
 
+  /** A result derived from a cached directory must expire with that directory. */
+  private workflowListing<T>(kind: string, repository: string, load: () => Promise<T>): Promise<T> {
+    const directory = this.listings.get(`workflow-directory:${repository.toLowerCase()}`);
+    const now = this.opts.now();
+    const since = directory && now - directory.loadedAt < LISTING_TTL_MS ? directory.loadedAt : now;
+    return this.listing(kind, repository, load, LISTING_TTL_MS, since);
+  }
+
   /** Active workflows; with Contents: read, only those with a workflow_dispatch trigger. */
   listWorkflows(repository: string): Promise<WorkflowList> {
-    return this.listing("workflows", repository, () => this.loadWorkflows(repository));
+    return this.workflowListing("workflows", repository, () => this.loadWorkflows(repository));
   }
 
   private async loadWorkflows(repository: string): Promise<WorkflowList> {
@@ -452,24 +458,24 @@ export class GitHubClient {
   }
 
   /** The files in .github/workflows on the default branch; none without the directory. Needs Contents: read. */
-  private async workflowDirectory(target: Installed): Promise<{ path: string; sha: string }[]> {
-    try {
-      const files = await this.get<{ path: string; sha: string; type: string }[]>(target, "/contents/.github/workflows", "Listing workflow files failed", CONTENTS);
-      return files.filter((f) => f.type === "file");
-    } catch (err) {
-      if (err instanceof GitHubError && err.status === 404) return [];
-      throw err;
-    }
+  private workflowDirectory(target: Installed): Promise<{ path: string; sha: string }[]> {
+    return this.listing("workflow-directory", target.fullName, async () => {
+      try {
+        const files = await this.get<{ path: string; sha: string; type: string }[]>(target, "/contents/.github/workflows", "Listing workflow files failed", CONTENTS);
+        return files.filter((f) => f.type === "file");
+      } catch (err) {
+        if (err instanceof GitHubError && err.status === 404) return [];
+        throw err;
+      }
+    });
   }
 
-  private async workflowFile(target: Installed, sha: string): Promise<WorkflowFile> {
-    let file = this.workflowFiles.get(sha);
-    if (!file) {
+  private workflowFile(target: Installed, sha: string): Promise<WorkflowFile> {
+    // Blob contents are immutable. Share pending reads too, dropping failures like any other listing.
+    return this.listing("workflow-blob", sha, async () => {
       const blob = await this.get<{ content: string }>(target, `/git/blobs/${sha}`, "Reading workflow file failed", CONTENTS);
-      file = readWorkflow(Buffer.from(blob.content, "base64").toString("utf8"));
-      this.workflowFiles.set(sha, file);
-    }
-    return file;
+      return readWorkflow(Buffer.from(blob.content, "base64").toString("utf8"));
+    }, Infinity);
   }
 
   /**
@@ -477,7 +483,7 @@ export class GitHubClient {
    * named Release, if it takes `tag` and `sha` by workflow_dispatch. Null when the repository releases by tag.
    */
   private releaseWorkflow(target: Installed): Promise<string | null> {
-    return this.listing("release-workflow", target.fullName, async () => {
+    return this.workflowListing("release-workflow", target.fullName, async () => {
       const files = await this.workflowDirectory(target);
       // One file is read: release.yml, or the workflow GitHub itself lists as active under the name Release. The
       // directory can hold anything a collaborator pushed, so it is never read through to find one.
@@ -493,7 +499,7 @@ export class GitHubClient {
    * if it takes `tag` by workflow_dispatch. Only that file is read. Null without one.
    */
   private publicWorkflow(target: Installed): Promise<string | null> {
-    return this.listing("public-workflow", target.fullName, async () => {
+    return this.workflowListing("public-workflow", target.fullName, async () => {
       const file = (await this.workflowDirectory(target)).find((f) => f.path === `.github/workflows/${PUBLIC_WORKFLOW}`);
       return file && (await this.workflowFile(target, file.sha)).takesTag ? PUBLIC_WORKFLOW : null;
     });

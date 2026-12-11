@@ -242,6 +242,27 @@ test("a version whose release run succeeded is not started again while its tag h
   expect([again.status, again.body.release.run.id, h.fake.dispatchRequests.length]).toEqual([200, shipped.id, 0]);
 });
 
+test("release and workflow discovery share one directory and each blob across the named fallback", async () => {
+  h = harness();
+  const publish = { ...TAG_LAST_RELEASE, path: ".github/workflows/publish.yml" };
+  h.fake.setWorkflows(repository, [publish, TESTFLIGHT_PUBLIC, { ...publish, name: "Copy", path: ".github/workflows/copy.yml" }]);
+  const result = await state();
+  expect(result.body).toMatchObject({ mode: "dispatch", public: { workflow: "testflight-public.yml" } });
+  expect(h.fake.requests.filter((r) => r === `GET /repos/${repository}/contents/.github/workflows`)).toHaveLength(1);
+  expect(h.fake.blobRequests).toHaveLength(2);
+});
+
+test("a later release lookup does not extend the directory freshness window", async () => {
+  h = harness();
+  h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
+  expect((await h.call("GET", `/api/workflows?repository=${repository}`)).status).toBe(200);
+  h.clock.advance(59_000);
+  expect((await state()).body.mode).toBe("dispatch");
+  h.fake.setWorkflows(repository, []);
+  h.clock.advance(1_000);
+  expect((await state()).body.mode).toBe("tag");
+});
+
 test("a repository releases by dispatch when release.yml, or else a workflow named Release, takes tag and sha", async () => {
   h = harness();
   const mode = async () => (await state()).body.mode;
