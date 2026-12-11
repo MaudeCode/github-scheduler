@@ -38,6 +38,31 @@ describe("dispatch", () => {
   });
 });
 
+test("an idle tick excludes future schedules and claims a run at its exact boundary", async () => {
+  h = harness({ start: "2026-11-02T02:59:59Z" });
+  const due = await h.createSchedule();
+  for (let i = 0; i < 20; i++) await h.createSchedule({ name: `Later ${i}`, cron: "0 4 * * *" });
+  const store = h.app.store;
+  const before = store.changes();
+  expect(store.enabledScheduleIds(h.clock.t)).toEqual([]);
+  await h.tick();
+  expect(store.changes()).toBe(before);
+
+  h.clock.advance(1_000);
+  expect(store.enabledScheduleIds(h.clock.t)).toEqual([due.id]);
+  await h.tick();
+  expect(h.fake.dispatchRequests).toHaveLength(1);
+  expect(store.enabledScheduleIds(h.clock.t)).toEqual([]);
+
+  // Repair a missing due time without replaying the occurrence.
+  store.advanceCursor(due.id, h.clock.t, null);
+  h.clock.advance(1_000);
+  expect(store.enabledScheduleIds(h.clock.t)).toEqual([due.id]);
+  await h.tick();
+  expect(store.getSchedule(due.id)?.nextRunAt).toBe(Date.parse("2026-11-03T03:00:00Z"));
+  expect(h.fake.dispatchRequests).toHaveLength(1);
+});
+
 describe("occurrence ownership", () => {
   test("duplicate and overlapping ticks across processes dispatch an occurrence once", async () => {
     h = harness({ start: "2026-11-02T02:55:00Z" });

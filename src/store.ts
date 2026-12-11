@@ -438,8 +438,9 @@ export class Store {
     return this.db.query(`${SCHEDULE_SELECT} ORDER BY s.name, s.id`).all().map((r) => schedule(r as Raw));
   }
 
-  enabledScheduleIds(): number[] {
-    return (this.db.query("SELECT id FROM schedules WHERE enabled = 1").all() as { id: number }[]).map((r) => r.id);
+  /** Include missing next times so advance can recompute them under the schedule lock. */
+  enabledScheduleIds(through: number): number[] {
+    return (this.db.query("SELECT id FROM schedules WHERE enabled = 1 AND (next_run_at IS NULL OR next_run_at <= ?)").all(through) as { id: number }[]).map((r) => r.id);
   }
 
   getSchedule(id: number): ScheduleRow | null {
