@@ -7,7 +7,7 @@ import { GitHubClient, GitHubError, LOG_LIMIT_BYTES, type WorkflowRun } from "./
 import { Logger } from "./log";
 import { createMcp } from "./mcp";
 import { CALLBACK_PATH, Oidc } from "./oidc";
-import { OUTCOMES, jobView, occurrenceViews, promotionRunTag, promotionView, releaseAttempt, releaseRunTag, runView, scheduleView, tokenView, webhookView, type Outcome } from "./projection";
+import { OUTCOMES, jobView, occurrenceViews, promotionRunTag, promotionView, releaseAttempt, releaseRunTag, runView, scheduleView, scheduleViews, tokenView, webhookView, type Outcome } from "./projection";
 import { TIME_ZONES, occurrences, parseCron, runsCloserThan } from "./cron";
 import { CowtailNotifier } from "./notify";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
@@ -668,7 +668,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     const all = store.listSchedules();
     return principal.kind === "token" ? all.filter((s) => canRead(principal.token, s)) : all;
   };
-  const schedulesView = (rows = store.listSchedules()) => rows.map((s) => scheduleView(store, s));
+  const schedulesView = (rows = store.listSchedules()) => scheduleViews(store, rows);
   /**
    * Dispatch history, newest first, of the given schedules (all of them when undefined), narrowed to a repository
    * and to how the dispatch turned out. An outcome is not a stored column, so that filter looks through the newest
