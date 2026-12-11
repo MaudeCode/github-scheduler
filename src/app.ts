@@ -193,7 +193,11 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   }
   const webhookSecret = store.getWebhook()?.secret;
   if (webhookSecret) log.addSecret(webhookSecret);
-  const github = new GitHubClient({ ...config.github, timeoutMs: config.dispatchTimeoutMs, now, log });
+  const recent = new Map<string, { expires: number; runs: Promise<WorkflowRun[]> }>();
+  const github = new GitHubClient({
+    ...config.github, timeoutMs: config.dispatchTimeoutMs, now, log,
+    onInvalidate: (repository) => recent.delete(repository.toLowerCase()),
+  });
   const scheduler = new Scheduler(store, github, now, log);
   const oidc = config.oidc && new Oidc(config.oidc, config.cookieSecure, now, log);
   const auth = new Auth(config.operatorToken, config.cookieSecure, now, store, config.sessionMs, oidc ? async (...args) => {
@@ -254,7 +258,6 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     }
   }
 
-  const recent = new Map<string, { at: number; runs: WorkflowRun[] }>();
   /** The run a release start named, as the cut's answer carries it. */
   type ReleaseRun = { id: number; htmlUrl: string | null };
   /** The release start in progress per repository, so starts queue behind one another. */
@@ -266,12 +269,20 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   /** A repository's newest runs for the all-repositories list, reused briefly so that list costs GitHub about one call per repository a minute. */
   // ponytail: a fixed TTL per repository; conditional requests (a 304 costs no rate limit) if the App covers many more repositories.
   async function recentRuns(repository: string): Promise<WorkflowRun[]> {
-    const kept = recent.get(repository);
-    const ttl = kept?.runs.some((r) => r.status !== "completed") ? ACTIVE_RUNS_MS : RECENT_RUNS_MS;
-    if (kept && now() - kept.at < ttl) return kept.runs;
-    const runs = await github.listRuns(repository, { limit: RUNS_PER_REPOSITORY });
-    recent.set(repository, { at: now(), runs });
-    return runs;
+    const key = repository.toLowerCase();
+    const kept = recent.get(key);
+    if (kept && now() < kept.expires) return kept.runs;
+    // A webhook can detach this entry while the read is pending. Never insert it again on completion.
+    const entry = { expires: Infinity, runs: github.listRuns(repository, { limit: RUNS_PER_REPOSITORY }) };
+    recent.set(key, entry);
+    try {
+      const runs = await entry.runs;
+      entry.expires = now() + (runs.some((r) => r.status !== "completed") ? ACTIVE_RUNS_MS : RECENT_RUNS_MS);
+      return runs;
+    } catch (err) {
+      if (recent.get(key) === entry) recent.delete(key);
+      throw err;
+    }
   }
 
   /** The newest runs across every repository this caller can reach. A repository GitHub would not answer for is named, not fatal. */
@@ -364,7 +375,6 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
    * Releases page whoever cut it, so what an agent releases is what the page shows.
    */
   function afterRelease(repository: string): void {
-    recent.delete(repository);
     store.addReleaseRepository(repository, now());
   }
 
@@ -374,6 +384,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
    * its tag-triggered workflow; one releasing by dispatch gets its release workflow started, which tags last.
    */
   async function cutRelease(principal: Principal, { repository, tag, sha }: ReleaseFields): Promise<Response> {
+    github.invalidateReads(repository);
     const [existing, state] = await Promise.all([
       fromGitHub("the tag", () => github.taggedCommit(repository, tag)),
       fromGitHub("the repository's releases", () => github.releaseState(repository)),
@@ -474,6 +485,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
    */
   async function makePublic(principal: Principal, { repository, tag }: { repository: string; tag: string }): Promise<Response> {
     if (!store.listReleaseRepositories().some((r) => r.toLowerCase() === repository.toLowerCase())) throw new HttpError(404, { error: `${repository} is not on the Releases page` });
+    github.invalidateReads(repository);
     const state = await fromGitHub("the repository's releases", () => github.releaseState(repository));
     const workflow = state.publicWorkflow;
     if (!workflow) throw new HttpError(422, { error: `${repository} has no TestFlight Public workflow (.github/workflows/testflight-public.yml taking a tag)` });
@@ -526,6 +538,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return turn;
 
     async function start() {
+      github.invalidateReads(repository);
       const runs = (await releaseRuns(repository, workflow)).filter((r) => o.runTag(r) === tag);
       const standing = o.standing(runs);
       const key = `${repository} ${workflow} ${tag}`;
@@ -827,7 +840,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     }
     const name = payload?.repository?.full_name;
     const repository = typeof name === "string" ? name : null;
-    if (repository) for (const r of recent.keys()) if (r.toLowerCase() === repository.toLowerCase()) recent.delete(r);
+    if (repository) github.invalidateReads(repository);
     store.recordDelivery(req.headers.get("x-github-event") ?? "unknown", repository, now());
     publish();
     return new Response(null, { status: 204 });

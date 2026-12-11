@@ -91,6 +91,7 @@ export type GitHubOptions = {
   privateKey: string;
   /** Signs release tags; null leaves them unsigned. */
   tagSigner: TagSigner | null;
+  onInvalidate(repository: string): void;
   timeoutMs: number;
   now: () => number;
   log: Logger;
@@ -188,6 +189,7 @@ export class GitHubClient {
       }
       return res;
     } finally {
+      if (method === "POST" && path.startsWith("/repos/")) this.invalidateReads(path.split("/").slice(2, 4).join("/"));
       const next = this.requestWaiters.shift();
       if (next) next();
       else this.activeRequests--;
@@ -258,15 +260,43 @@ export class GitHubClient {
     return this.installationToken(target.installation, permissions, repository);
   }
 
+  /** Only parsed JSON is shared. Each reader walks its own pagination links. */
+  private pendingReads = new Map<string, Promise<{ body: unknown; next: string | null }>>();
+
+  invalidateReads(repository: string): void {
+    const prefix = repository.toLowerCase() + "\n";
+    for (const key of this.pendingReads.keys()) if (key.startsWith(prefix)) this.pendingReads.delete(key);
+    this.opts.onInvalidate(repository);
+  }
+
+  private readPage(path: string, auth: string, what: string) {
+    const load = async () => {
+      const res = await this.request("GET", path, auth);
+      if (!res.ok) throw await this.fail(res, what);
+      return { body: await res.json(), next: nextPage(res.headers.get("link"), this.opts.apiUrl) };
+    };
+    const url = path.startsWith("http") ? path : this.opts.apiUrl + path;
+    const repository = new URL(url).pathname.match(/\/repos\/([^/]+\/[^/]+)/)?.[1];
+    if (!repository) return load();
+    // The credential distinguishes installations and permission scopes. This key lives only during the read.
+    const key = repository.toLowerCase() + "\n" + url + "\n" + auth;
+    const pending = this.pendingReads.get(key);
+    if (pending) return pending;
+    const value = load().finally(() => {
+      if (this.pendingReads.get(key) === value) this.pendingReads.delete(key);
+    });
+    this.pendingReads.set(key, value);
+    return value;
+  }
+
   /** Follows Link pagination, stopping after `maxPages`; `truncated` reports a stop with pages left. */
   private async paginate<T>(path: string, auth: string, pick: (body: unknown) => T[], what: string, maxPages = Infinity) {
     const items: T[] = [];
     let url: string | null = path;
     for (let pages = 0; url && pages < maxPages; pages++) {
-      const res = await this.request("GET", url, auth);
-      if (!res.ok) throw await this.fail(res, what);
-      items.push(...pick(await res.json()));
-      url = nextPage(res.headers.get("link"), this.opts.apiUrl);
+      const page = await this.readPage(url, auth, what);
+      items.push(...pick(page.body));
+      url = page.next;
     }
     return { items, truncated: url !== null };
   }
@@ -389,9 +419,7 @@ export class GitHubClient {
   private async get<T>(repository: string | Installed, path: string, what: string, permissions = ACTIONS_READ): Promise<T> {
     const target = typeof repository === "string" ? await this.installedOrThrow(repository) : repository;
     const token = await this.repositoryToken(target, permissions);
-    const res = await this.request("GET", `${repoPath(target)}${path}`, token);
-    if (!res.ok) throw await this.fail(res, what);
-    return (await res.json()) as T;
+    return (await this.readPage(`${repoPath(target)}${path}`, token, what)).body as T;
   }
 
   /**
@@ -565,7 +593,7 @@ export class GitHubClient {
     type Raw = { sha: string; html_url?: string; commit: { message: string; author?: { name?: string; date?: string } } };
     const body = await this.get<{ ahead_by: number; commits?: Raw[] }>(repository, path, "Comparing commits failed", CONTENTS);
     // ponytail: GitHub lists a comparison oldest first, 250 a page; past that the newest are on a later page and only the count is exact.
-    const commits = (body.ahead_by <= 250 ? (body.commits ?? []) : []).reverse();
+    const commits = (body.ahead_by <= 250 ? (body.commits ?? []) : []).toReversed();
     return {
       count: body.ahead_by,
       commits: commits.map((c) => ({ sha: c.sha, message: c.commit.message.split("\n")[0]!, body: c.commit.message, author: c.commit.author?.name ?? null, committedAt: c.commit.author?.date ?? null, url: c.html_url ?? null })),
