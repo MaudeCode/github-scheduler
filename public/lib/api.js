@@ -246,7 +246,7 @@ export function following(read) {
     try {
       active = await read(changes);
     } finally {
-      if (active) timer = setTimeout(() => !document.hidden && void refresh(), FOLLOW_MS);
+      if (active) timer = setTimeout(() => !document.hidden && void refresh([{ resource: "poll" }]), FOLLOW_MS);
     }
   };
 }
