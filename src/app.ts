@@ -629,21 +629,39 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
 
   scheduler.recover();
 
-  let ticking = false;
-  /** One scheduler pass. A pass still waiting on GitHub when the next is due is left to finish; the next is skipped. */
+  let dispatching: Promise<void> | undefined;
+  let maintenance: Promise<void> | undefined;
+
+  /** One dispatch pass and one bounded maintenance pass may run side by side. */
   async function tick(): Promise<void> {
-    if (ticking) return;
-    ticking = true;
+    if (dispatching) return;
     try {
-      await scheduler.tick();
+      dispatching = scheduler.dispatchDue();
+      await dispatching;
       lastTickAt = now();
-      await patchStale();
     } catch (err) {
       log.error("Scheduler tick failed", { error: err });
+      return;
     } finally {
-      ticking = false;
+      dispatching = undefined;
+      publish();
     }
-    publish();
+    if (maintenance) return;
+    try {
+      maintenance = scheduler.maintain().then(patchStale);
+      await maintenance;
+    } catch (err) {
+      log.error("Scheduler maintenance failed", { error: err });
+    } finally {
+      maintenance = undefined;
+      publish();
+    }
+  }
+
+  /** Once the timer stops, a finishing dispatch pass can still start maintenance. */
+  async function drain(): Promise<void> {
+    await dispatching?.catch(() => {});
+    await maintenance?.catch(() => {});
   }
 
   function scheduleOr404(scheduleId: number) {
@@ -1364,6 +1382,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   return {
     fetch,
     tick,
+    drain,
     store,
     /** Ends open event streams, which would otherwise keep the server from stopping. */
     endStreams: () => [...streams].forEach((s) => s.end()),

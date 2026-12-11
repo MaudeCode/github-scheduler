@@ -63,6 +63,53 @@ test("an idle tick excludes future schedules and claims a run at its exact bound
   expect(h.fake.dispatchRequests).toHaveLength(1);
 });
 
+test("a held workflow poll cannot delay or duplicate the next scheduled dispatch", async () => {
+  h = harness({ start: "2026-11-02T02:59:55Z" });
+  const schedule = await h.createSchedule();
+  const manual = await h.call("POST", `/api/schedules/${schedule.id}/trigger`);
+  const runId = manual.body.occurrence.latestAttempt.run.id;
+  const path = `/repos/${REPOS[0]}/actions/runs/${runId}`;
+  const hold = h.fake.holdNext(path);
+  const polling = h.tick();
+  try {
+    await hold.captured;
+    h.clock.advance(5_000);
+    await h.tick();
+    await h.tick();
+    expect(h.fake.dispatchRequests).toHaveLength(2);
+    expect(h.fake.requests.filter((r) => r === "GET " + path)).toHaveLength(1);
+    expect((await h.history(schedule.id)).map((o) => o.trigger)).toEqual(["scheduled", "manual"]);
+  } finally {
+    hold.release();
+    await polling;
+  }
+  expect((await h.history(schedule.id))[1].latestAttempt.workflow.status).toBe("queued");
+});
+
+test("a due dispatch takes the next free GitHub slot ahead of queued list reads", async () => {
+  const repositories = Array.from({ length: 10 }, (_, i) => `example-org/repo-${i}`);
+  h = harness({ repositories, start: "2026-11-02T02:59:55Z" });
+  const schedule = await h.createSchedule({ repository: repositories[0] });
+  await h.call("POST", `/api/schedules/${schedule.id}/trigger`); // warm dispatch credentials
+  h.fake.concurrencyLimit = 8;
+  const holds = repositories.slice(0, 8).map((repo) => h.fake.holdNext(`/repos/${repo}/actions/runs`));
+  const listing = h.call("GET", "/api/runs");
+  try {
+    await Promise.all(holds.map((hold) => hold.captured));
+    h.clock.advance(5_000);
+    const offset = h.fake.requests.length;
+    const due = h.tick();
+    // Let the credential cache hits settle before handing the slot back.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    holds[0]!.release();
+    await due;
+    expect(h.fake.requests[offset]).toBe(`POST /repos/${repositories[0]}/actions/workflows/nightly.yml/dispatches`);
+  } finally {
+    for (const hold of holds) hold.release();
+    expect((await listing).body.unavailable).toEqual([]);
+  }
+});
+
 describe("occurrence ownership", () => {
   test("duplicate and overlapping ticks across processes dispatch an occurrence once", async () => {
     h = harness({ start: "2026-11-02T02:55:00Z" });

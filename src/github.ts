@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createPrivateKey, sign, type KeyObject } from "node:crypto";
 import type { Logger } from "./log";
 import { signedTag, type TagSigner } from "./signing";
@@ -126,6 +127,9 @@ export class GitHubClient {
   private tokenRequests = new Map<string, Promise<string>>();
   private activeRequests = 0;
   private requestWaiters: Array<() => void> = [];
+  private dispatchWaiters: Array<() => void> = [];
+  private dispatchContext = new AsyncLocalStorage<boolean>();
+  private priorityStreak = 0;
   private installed?: { repositories: Map<string, Installed>; loadedAt: number };
   private loading?: Promise<Map<string, Installed>>;
   /** Workflow and ref lists per repository, shared by concurrent callers. Failed loads are dropped. */
@@ -151,7 +155,10 @@ export class GitHubClient {
   private async request(method: string, path: string, auth: string, body?: unknown): Promise<Response> {
     this.checkBlocked();
     if (this.activeRequests < MAX_CONCURRENT_REQUESTS) this.activeRequests++;
-    else await new Promise<void>((resume) => this.requestWaiters.push(resume));
+    else {
+      const queue = this.dispatchContext.getStore() ? this.dispatchWaiters : this.requestWaiters;
+      await new Promise<void>((resume) => queue.push(resume));
+    }
     try {
       // A request ahead of this one can have hit the limit while this one was queued.
       this.checkBlocked();
@@ -176,7 +183,7 @@ export class GitHubClient {
           this.opts.log.warn("GitHub rate limit received", {
             method, path: new URL(url).pathname, status: res.status,
             requestId: res.headers.get("x-github-request-id"), remaining: res.headers.get("x-ratelimit-remaining"),
-            retryAt: new Date(retryAt).toISOString(), activeRequests: this.activeRequests, queuedRequests: this.requestWaiters.length,
+            retryAt: new Date(retryAt).toISOString(), activeRequests: this.activeRequests, queuedRequests: this.requestWaiters.length + this.dispatchWaiters.length,
           });
           throw new GitHubError(`Rate limited by GitHub: ${message}`, res.status, retryAt);
         }
@@ -190,7 +197,10 @@ export class GitHubClient {
       return res;
     } finally {
       if (method === "POST" && path.startsWith("/repos/")) this.invalidateReads(path.split("/").slice(2, 4).join("/"));
-      const next = this.requestWaiters.shift();
+      // Give a waiting read a turn after three priority handoffs, even under sustained dispatch load.
+      const priority = this.dispatchWaiters.length > 0 && (!this.requestWaiters.length || this.priorityStreak < 3);
+      this.priorityStreak = priority && this.requestWaiters.length ? this.priorityStreak + 1 : 0;
+      const next = (priority ? this.dispatchWaiters : this.requestWaiters).shift();
       if (next) next();
       else this.activeRequests--;
     }
@@ -352,7 +362,12 @@ export class GitHubClient {
    * Send one workflow_dispatch. Never retries: the caller persists the outcome.
    * Anything after the request may have reached GitHub without a definite answer is `unknown`.
    */
-  async dispatch(req: DispatchRequest): Promise<AttemptOutcome> {
+  dispatch(req: DispatchRequest): Promise<AttemptOutcome> {
+    // Discovery and credential requests on the dispatch path need the same priority as the final POST.
+    return this.dispatchContext.run(true, () => this.sendDispatch(req));
+  }
+
+  private async sendDispatch(req: DispatchRequest): Promise<AttemptOutcome> {
     let token: string;
     let path: string;
     try {

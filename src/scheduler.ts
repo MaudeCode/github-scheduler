@@ -107,7 +107,7 @@ export class Scheduler {
     return { occurrenceId: claim.occurrenceId };
   }
 
-  async tick(): Promise<void> {
+  async dispatchDue(): Promise<void> {
     const now = this.now();
     const claimed: ClaimedAttempt[] = [];
     for (const id of this.store.enabledScheduleIds(now)) {
@@ -128,6 +128,9 @@ export class Scheduler {
       if (claim) claimed.push(claim);
     }
     await Promise.all(claimed.map((c) => this.send(c)));
+  }
+
+  async maintain(): Promise<void> {
     await this.reconcileUnlinked();
     await this.pollRuns();
   }
