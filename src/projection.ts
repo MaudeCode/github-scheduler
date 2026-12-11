@@ -161,8 +161,21 @@ export function occurrenceViews(store: Store, rows: OccurrenceRow[]): Occurrence
   return rows.map((o) => occurrenceView(o, byOccurrence.get(o.id) ?? []));
 }
 
+export function scheduleViews(store: Store, rows: ScheduleRow[]) {
+  const latest = new Map<number, OccurrenceView>();
+  // Bound the parameters in attemptsFor, using the same maximum as a history page.
+  for (let i = 0; i < rows.length; i += 500) {
+    const occurrences = store.latestOccurrences(rows.slice(i, i + 500).map((s) => s.id));
+    for (const view of occurrenceViews(store, occurrences)) latest.set(view.scheduleId, view);
+  }
+  return rows.map((s) => projectSchedule(s, latest.get(s.id) ?? null));
+}
+
 export function scheduleView(store: Store, s: ScheduleRow) {
-  const [last] = occurrenceViews(store, store.listOccurrences({ scheduleIds: [s.id], limit: 1 }));
+  return scheduleViews(store, [s])[0]!;
+}
+
+function projectSchedule(s: ScheduleRow, last: OccurrenceView | null) {
   return {
     id: s.id,
     name: s.name,
@@ -176,7 +189,7 @@ export function scheduleView(store: Store, s: ScheduleRow) {
     state: s.enabled ? { label: "Active", tone: "ok" as Tone } : { label: "Paused", tone: "neutral" as Tone },
     nextRunAt: iso(s.nextRunAt),
     nextRunLocal: s.nextRunAt === null ? null : formatLocal(s.nextRunAt, s.timezone),
-    lastOccurrence: last ?? null,
+    lastOccurrence: last,
     createdByToken: s.createdByToken,
     createdAt: iso(s.createdAt),
     updatedAt: iso(s.updatedAt),

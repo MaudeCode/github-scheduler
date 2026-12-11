@@ -654,6 +654,17 @@ export class Store {
     if (s) this.tell({ scheduleId, schedule: s.name, repository: s.repository, workflow: s.workflow, type: "missed", occurrenceId: newest, count: total });
   }
 
+  /** Use the per-schedule time index to seek one row per visible schedule, even for long histories. */
+  latestOccurrences(scheduleIds: number[]): OccurrenceRow[] {
+    return this.db
+      .query(
+        `SELECT ${OCCURRENCE_COLUMNS} FROM schedules s JOIN occurrences o ON o.id = (
+           SELECT id FROM occurrences WHERE schedule_id = s.id ORDER BY scheduled_at DESC, id DESC LIMIT 1
+         ) WHERE s.id IN (SELECT value FROM json_each(?))`,
+      )
+      .all(JSON.stringify(scheduleIds)) as OccurrenceRow[];
+  }
+
   listOccurrences(opts: { scheduleIds?: number[]; limit: number }): OccurrenceRow[] {
     const where = opts.scheduleIds ? `WHERE o.schedule_id IN (${opts.scheduleIds.map(() => "?").join(",")})` : "";
     return this.db

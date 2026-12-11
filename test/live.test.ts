@@ -81,6 +81,45 @@ test("global and single-schedule history read newest first without sorting the f
   }
 });
 
+test("one and 100 populated schedules take the same number of reads for the API and first paint", async () => {
+  h = harness();
+  const store = h.app.store;
+  const at = h.clock.t;
+  const seed = await h.createSchedule({ name: "A" });
+  const populate = (id: number) => {
+    store.insertOccurrence(id, "scheduled", at, "skipped", at);
+    const current = store.insertOccurrence(id, "manual", at, "claimed", at)!;
+    store.beginAttempt(current, at);
+  };
+  populate(seed.id);
+  const read = async (path: string) => {
+    const query = spyOn(store.db, "query");
+    try {
+      const response = await h.call("GET", path);
+      expect(response.status).toBe(200);
+      const schedules = (response.body ?? firstView(response.text)).schedules;
+      return { schedules, reads: query.mock.calls.length };
+    } finally {
+      query.mockRestore();
+    }
+  };
+  const paths = ["/api/schedules", "/", "/history"];
+  const baseline = [];
+  for (const path of paths) baseline.push((await read(path)).reads);
+  for (let i = 1; i < 100; i++) populate(store.insertSchedule({ ...seed, name: `B${i}` }, at, null, at, null));
+  const detail = (await h.call("GET", `/api/schedules/${seed.id}`)).body.schedule;
+  expect(detail.lastOccurrence).toMatchObject({ trigger: "manual", latestAttempt: { dispatch: { state: "pending" } } });
+  const actual = [];
+  for (const path of paths) {
+    const { schedules, reads } = await read(path);
+    expect(schedules).toHaveLength(100);
+    expect(schedules[0]).toEqual(detail);
+    expect(new Set(schedules.map((s: any) => s.lastOccurrence.latestAttempt.id)).size).toBe(100);
+    actual.push(reads);
+  }
+  expect(actual).toEqual(baseline);
+});
+
 describe("the /history filter", () => {
   async function twoSchedules() {
     h = harness();
