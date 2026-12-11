@@ -94,6 +94,19 @@ try {
       } finally {
         await live.close();
       }
+      // The count stays exact even when the comparison is too large to list.
+      {
+        const repository = "acme-labs/docs";
+        await h.call("POST", "/api/release-repositories", { repository });
+        await page.goto(origin + "/releases?repository=" + repository);
+        const block = page.locator("#d-commits");
+        await block.getByText("Unreleased · 251", { exact: true }).waitFor();
+        const compare = block.getByRole("link", { name: "Compare on GitHub" });
+        assert.equal(await compare.getAttribute("href"), (await h.call("GET", "/api/releases?repository=" + repository)).body.compareUrl);
+        assert.doesNotMatch(await block.innerText(), /Nothing since/);
+        assert.match(await block.innerText(), /too many commits/i);
+        await h.call("DELETE", "/api/release-repositories?repository=" + repository);
+      }
       await checkDuo(context, origin, sizes, out, engine);
       for (const [width, height] of sizes) {
         await page.setViewportSize({ width, height });

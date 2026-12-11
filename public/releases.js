@@ -301,7 +301,7 @@ function renderDetail() {
     const title = v.latest ? (v.unreleased ? `Unreleased · ${v.unreleased}` : "Unreleased") : `Head of ${v.defaultBranch}`;
     return [
       ...block(title, aside).children,
-      ...(commits.length ? [rows] : [el("p", `Nothing since ${v.latest.tag}`, "muted small")]),
+      ...(commits.length ? [rows] : [el("p", v.unreleased ? "Too many commits to list here." : `Nothing since ${v.latest.tag}`, "muted small")]),
       ...(v.latest && more > 0 && commits.length ? [el("p", `and ${plural(more, "older commit")}`, "muted small")] : []),
     ];
   });

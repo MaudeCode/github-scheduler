@@ -163,13 +163,13 @@ export class FakeGitHub {
    *   TestFlight failed, so it is offered again.
    * - `acme-labs/site`: commits but no release yet, and a run on a branch with a very long name.
    * Commits follow Conventional Commits, and each release is dated when its run was, by its tagged commit.
-   * - `acme-labs/docs`: nothing but the first commit and no runs.
+   * - `acme-labs/docs`: a comparison beyond the 250-commit limit, and no runs.
    * - `acme-labs/cli`: releases tag last, by dispatching its release workflow; v0.4.0 shipped, and the run for v0.5.0
    *   failed, so v0.5.0 is offered again. A commit has landed since, so two are unreleased and the failed one's is not the head.
    *   v0.4.0 has not been made public on TestFlight yet.
    */
   private seedDemo(): void {
-    const [api, web, mobile, site, , cli] = DEMO_REPOSITORIES as [string, string, string, string, string, string];
+    const [api, web, mobile, site, docs, cli] = DEMO_REPOSITORIES as [string, string, string, string, string, string];
     const ago = (minutes: number) => this.now() - minutes * 60_000;
     const done = (repository: string, workflow: string, event: string, ref: string, conclusion: string, minutes: number) =>
       this.addRun({ repository, workflow, event, ref, status: "completed", conclusion, createdAt: ago(minutes) });
@@ -182,6 +182,9 @@ export class FakeGitHub {
 
     /** The head so far was committed `minutes` ago, so a release tagged there is that old. */
     const headAt = (repository: string, minutes: number) => (this.head(repository).date = ago(minutes));
+    this.setRefs(docs, { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0"] });
+    for (let i = 1; i <= 251; i++) this.commit(docs, `docs: revise chapter ${i}`);
+
     headAt(api, 2 * 24 * 60);
     this.setRefs(api, { defaultBranch: "main", branches: ["main", "develop"], tags: ["v1.3.0", "v1.4.0"] });
     done(api, "release.yml", "push", "v1.4.0", "success", 2 * 24 * 60);
@@ -585,7 +588,7 @@ export class FakeGitHub {
         const [base, tip] = [resolve(m[1]!), resolve(m[2]!)];
         if (base < 0 || tip < 0) return notFound();
         const ahead = all.slice(base + 1, tip + 1).map((c) => ({ sha: c.sha, html_url: `${this.web}/${repository}/commit/${c.sha}`, commit: { message: c.message, author: { name: "Ada", date: new Date(c.date).toISOString() } } }));
-        return Response.json({ ahead_by: Math.max(tip - base, 0), behind_by: Math.max(base - tip, 0), commits: ahead });
+        return Response.json({ ahead_by: Math.max(tip - base, 0), behind_by: Math.max(base - tip, 0), commits: ahead.slice(-250) });
       }
       if ((m = rest.match(/^git\/matching-refs\/tags\/(.*)$/)) && req.method === "GET") {
         const listed = (t: string) => this.now() >= (this.tagListedAt.get(`${repository}/${t}`) ?? 0);
