@@ -85,12 +85,44 @@ export function paintKept(paint, forget) {
   }
 }
 
-/** Reload the lists whenever the server reports a change, and after every (re)connect to catch up on missed ones. */
+/** @typedef {{ resource: string, repository?: string, id?: number }} Change */
+let revision = "";
+let pageName = "";
+
+/** @param {Change} change */
+function relevant({ resource, repository }) {
+  if (resource === "attempts" || resource === "schedules") return pageName === "schedules" || pageName === "history";
+  if (resource === "runs") {
+    if (pageName === "releases") return true;
+    const selected = new URLSearchParams(location.search).get("repository");
+    return pageName === "runs" && (!selected || !repository || selected.toLowerCase() === repository.toLowerCase());
+  }
+  return pageName === resource;
+}
+
+/** A missed event or a new server process requires a full read. */
 function listen() {
   if (events || document.hidden) return;
-  const stream = (events = new EventSource("/api/events"));
+  const stream = (events = new EventSource("/api/events?scoped=1"));
   stream.addEventListener("open", () => void refresh());
-  stream.addEventListener("change", () => void refresh());
+  stream.addEventListener("sync", (event) => {
+    if (events !== stream) return;
+    const current = JSON.parse(/** @type {MessageEvent} */ (event).data).revision;
+    if (revision !== current) void refresh();
+    revision = current;
+  });
+  stream.addEventListener("change", (event) => {
+    if (events !== stream) return;
+    const data = JSON.parse(/** @type {MessageEvent} */ (event).data);
+    if (!Array.isArray(data.changes) || data.previous !== revision) {
+      revision = data.revision;
+      void refresh();
+      return;
+    }
+    revision = data.revision;
+    const changes = data.changes.filter(relevant);
+    if (changes.length) void refresh(changes);
+  });
   stream.addEventListener("error", () => {
     // The browser retries a dropped stream by itself. It gives up on an error response
     // (signed out, or the proxy's 503 during a rollout): refresh() shows why, then listen again.
@@ -123,22 +155,26 @@ addEventListener("pageshow", () => {
   departure = new AbortController();
 });
 
-/** @type {() => Promise<void>} */
+/** @type {(changes?: Change[]) => Promise<void>} */
 let loadPage;
 
 let refreshing = /** @type {Promise<void> | null} */ (null);
 
+/** A full read subsumes queued changes. Otherwise retain every affected resource until the next read. */
 let refreshAgain = false;
+/** @type {Map<string, Change>} */
+const queued = new Map();
 
 let refreshError = "";
 
-/** Reload the page's lists; calls during a reload run once after it. An error stays shown until a later reload succeeds. */
-export async function refresh() {
+/** Reload the page's lists; calls during a reload run once after it. An error stays shown until a later reload succeeds. @param {Change[]} [changes] */
+export async function refresh(changes) {
   if (refreshing) {
-    refreshAgain = true;
+    if (!changes) refreshAgain = true;
+    else if (!refreshAgain) for (const change of changes) queued.set(JSON.stringify(change), change);
     return;
   }
-  refreshing = loadPage().then(
+  refreshing = loadPage(changes).then(
     () => {
       if (refreshError && $("status").textContent === refreshError) notify("");
       refreshError = "";
@@ -150,22 +186,26 @@ export async function refresh() {
   );
   await refreshing;
   refreshing = null;
-  if (refreshAgain) {
+  if (refreshAgain || queued.size) {
+    const next = refreshAgain ? undefined : [...queued.values()];
     refreshAgain = false;
-    void refresh();
+    queued.clear();
+    void refresh(next);
   }
 }
 
 /**
  * Fill in the shared shell and keep the page live with its own load function. Returns the data the
  * page arrived with, so its first paint needs no request.
- * @param {() => Promise<void>} load
+ * @param {(changes?: Change[]) => Promise<void>} load
  * @returns {any}
  */
 export function start(load) {
   loadPage = load;
   startRail();
   const first = JSON.parse(/** @type {HTMLElement} */ ($("first-view")).textContent ?? "{}");
+  revision = first.revision;
+  pageName = first.page;
   // A profile picture that will not load gives way to the person's initials.
   const picture = /** @type {HTMLImageElement | null} */ (document.querySelector(".avatar img"));
   const lost = () => picture?.replaceWith(picture.dataset.initials ?? "");
@@ -195,16 +235,16 @@ const FOLLOW_MS = 10_000;
 /**
  * A page load that keeps following GitHub: while `read` resolves true, the page reloads every 10 seconds.
  * A failed read keeps the last answer, so a GitHub hiccup only delays the next reload.
- * @param {() => Promise<boolean>} read
+ * @param {(changes?: Change[]) => Promise<boolean>} read
  */
 export function following(read) {
   /** @type {ReturnType<typeof setTimeout> | undefined} */
   let timer;
   let active = false;
-  return async () => {
+  return async (/** @type {Change[] | undefined} */ changes = undefined) => {
     clearTimeout(timer);
     try {
-      active = await read();
+      active = await read(changes);
     } finally {
       if (active) timer = setTimeout(() => !document.hidden && void refresh(), FOLLOW_MS);
     }

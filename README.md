@@ -204,7 +204,7 @@ All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's ses
 | `POST /api/schedules/:id/trigger` | Dispatch now; returns the occurrence with its attempt. An API token can get `429` from its [trigger limit](#api-tokens). |
 | `DELETE /api/schedules/:id` | Delete the schedule and its history. |
 | `GET /api/occurrences?scheduleId=&repository=&outcome=&limit=` | History, newest first (default 100, max 500), optionally of one schedule, of the schedules in one repository, and with one `outcome`: `attention` (rejected, missed, unknown, or the workflow failed), `pending` (still going) or `ok`. Each occurrence carries its `repository` and `outcome`. An outcome filter looks through the newest 500 dispatches. |
-| `GET /api/events` | Server-sent events: a `change` event after anything is written (an API write, a scheduler tick that changed state, or a [webhook delivery](#webhook)). The UI reloads its lists on each one. |
+| `GET /api/events` | Server-sent events: a `change` event after anything is written (an API write, a scheduler tick that changed state, or a [webhook delivery](#webhook)). The operator UI requests `?scoped=1` for a `sync` event with the current revision and JSON changes with `previous`, `revision` and `changes`. Each entry names a resource and may specify its repository or record ID. Pages reload relevant data and catch up after a revision gap. API tokens and default streams keep receiving numeric changes without identifiers. |
 | `POST /api/attempts/:id/reconcile` | Look for the run of an unknown or unlinked accepted attempt. |
 | `POST /api/attempts/:id/resolve` | Body `{"outcome":"not_dispatched"}` or `{"outcome":"dispatched","runId":123}`. |
 | `GET /api/runs?repository=&workflow=&branch=&event=&limit=` | Recent [workflow runs](#following-runs) of every workflow in the repository, newest first (default 30, max 100). `workflow` is a file name or ID. With no `repository`: the newest runs across every repository the caller can reach (default 50, max 100; the other filters do not apply), with `unavailable` naming any repository GitHub did not answer for. Each repository's list is then reused for a minute, or 8 seconds while a run there is in progress. Every run carries its `repository`. |
@@ -342,7 +342,7 @@ Concurrent requests for the same runs or jobs share a GitHub read while it is in
 
 ## Webhook
 
-Without it, open pages learn of GitHub's changes by reading again every 10 seconds. With it, the GitHub App tells Scheduler the moment a workflow run or job is queued, starts, waits for approval or finishes, and every open page reads GitHub again at once: the Runs page, and the Releases page following a release. A delivery also drops the cached runs of its repository, so the list across all repositories is current too.
+Without it, open pages learn of GitHub's changes by reading again every 10 seconds. With it, the GitHub App tells Scheduler the moment a workflow run or job is queued, starts, waits for approval or finishes, and the Runs and Releases pages can refresh the affected repository without reloading unrelated pages. A delivery also drops the cached runs of its repository, so the list across all repositories is current too.
 
 Set it up from **Settings → Webhook** (`/webhook`):
 

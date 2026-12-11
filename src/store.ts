@@ -259,13 +259,17 @@ function attempt(raw: Raw): AttemptRow {
   return { ...(raw as AttemptRow), request: JSON.parse(raw.request as string) };
 }
 
+export type Change = { resource: string; repository?: string; id?: number };
+
 /** SQLite persistence. Every state transition that guards against duplicate dispatch is a single guarded write. */
+
 export class Store {
   readonly db: Database;
   /** Hears each outcome once, after its write commits. A throwing listener never fails the write. */
   onOutcome?: (outcome: StoreOutcome) => void;
   /** Outcomes told inside a transaction, heard once the outermost one commits. */
   private heldOutcomes: StoreOutcome[] = [];
+  private tokenUsed = false;
 
   constructor(path: string) {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
@@ -276,6 +280,34 @@ export class Store {
       for (const migration of MIGRATIONS.slice(user_version)) typeof migration === "string" ? this.db.exec(migration) : migration(this.db);
       this.db.exec(`PRAGMA user_version = ${MIGRATIONS.length}`);
     });
+    // Connection-local invalidations commit and roll back with their writes, including MCP and scheduler writes.
+    this.db.exec("CREATE TEMP TABLE dirty(resource TEXT, repository TEXT, id INTEGER)");
+    const track = (table: string, operations: string[], resource: string, repository = "NULL", id = "NULL", when = "") => {
+      for (const operation of operations) {
+        const name = operation.split(" ")[0];
+        this.db.exec(`CREATE TEMP TRIGGER dirty_${table}_${resource}_${name} AFTER ${operation} ON main.${table}
+          ${when} BEGIN INSERT INTO dirty VALUES ('${resource}', ${repository}, ${id}); END`);
+      }
+    };
+    track("schedules", ["INSERT", "UPDATE"], "schedules", "NULL", "NEW.id");
+    track("schedules", ["DELETE"], "schedules", "NULL", "OLD.id");
+    track("occurrences", ["INSERT", "UPDATE"], "attempts", "NULL", "NEW.schedule_id");
+    track("attempts", ["INSERT", "UPDATE OF state, run_id, workflow_status, workflow_conclusion"], "attempts", "NULL",
+      "(SELECT schedule_id FROM occurrences WHERE id = NEW.occurrence_id)");
+    track("attempts", ["UPDATE OF state, run_id"], "runs", "json_extract(NEW.request, '$.repository')", "NULL", "WHEN NEW.state = 'accepted'");
+    track("api_tokens", ["INSERT", "UPDATE OF name, revoked_at, token_hash, permissions, repositories, limits"], "tokens");
+    track("api_tokens", ["UPDATE OF name, revoked_at"], "schedules");
+    track("release_repositories", ["INSERT", "UPDATE OF repository, patch_after_days, patch_cut_at"], "releases", "NEW.repository");
+    track("release_repositories", ["DELETE"], "releases", "OLD.repository");
+    track("webhook", ["INSERT", "UPDATE"], "webhook");
+  }
+
+  takeChanges(): Change[] {
+    const rows = this.db.query("SELECT DISTINCT resource, repository, id FROM dirty").all() as Change[];
+    if (rows.length) this.db.run("DELETE FROM dirty");
+    if (this.tokenUsed && !rows.some((row) => row.resource === "tokens")) rows.push({ resource: "tokens" });
+    this.tokenUsed = false;
+    return rows.map(({ resource, repository, id }) => ({ resource, ...(repository && { repository }), ...(id && { id }) }));
   }
 
   close(): void {
@@ -432,7 +464,9 @@ export class Store {
 
   /** Record a use, unless one was recorded within the interval. */
   touchToken(id: number, now: number, minIntervalMs: number): void {
-    this.db.query("UPDATE api_tokens SET last_used_at = ? WHERE id = ? AND (last_used_at IS NULL OR last_used_at <= ?)").run(now, id, now - minIntervalMs);
+    // Ordinary reads keep the single throttled write. Coalesce that signal in memory until the next tick.
+    const result = this.db.query("UPDATE api_tokens SET last_used_at = ? WHERE id = ? AND (last_used_at IS NULL OR last_used_at <= ?)").run(now, id, now - minIntervalMs);
+    if (result.changes) this.tokenUsed = true;
   }
 
   // Schedules
