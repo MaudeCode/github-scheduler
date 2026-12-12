@@ -252,6 +252,41 @@ test.each(["/", "/history", "/tokens"])("the scripts %s loads are served, includ
   expect(imported.headers.get("content-type")).toBe("text/javascript");
 });
 
+test("operator streams carry scoped changes and a restart-safe revision, token streams stay opaque", async () => {
+  h = harness();
+  const created = await h.call("POST", "/api/tokens", { name: "agent", permissions: { read: "own" }, repositories: [REPOS[1]] });
+  const initial = firstView((await h.call("GET", "/")).text);
+  const open = async (secret: string) => (await h.app.fetch(new Request("http://scheduler.test/api/events?scoped=1", {
+    headers: { authorization: `Bearer ${secret}` },
+  }))).body!.getReader();
+  reader = await open(OPERATOR_TOKEN);
+  const parse = (chunk: string) => JSON.parse(chunk.split("data: ")[1]!);
+  const greeting = await next();
+  expect(greeting).toContain("event: sync");
+  expect(parse(greeting).revision).toBe(initial.revision);
+  const restricted = await open(created.body.secret);
+  try {
+    expect(decoder.decode((await restricted.read()).value)).toBe("retry: 3000\n\n");
+    await h.tick();
+    expect(parse(await next()).changes).toEqual([{ resource: "tokens" }]);
+    await restricted.read();
+    const s = await h.createSchedule();
+    const event = parse(await next());
+    expect(event.previous).not.toBe(initial.revision);
+    expect(event.changes).toContainEqual({ resource: "schedules", id: s.id });
+    expect(decoder.decode((await restricted.read()).value)).toMatch(/^event: change\ndata: [0-9]+\n\n$/);
+    await h.call("POST", `/api/schedules/${s.id}/trigger`);
+    const triggered = parse(await next());
+    expect(triggered.previous).toBe(event.revision);
+    expect(triggered.changes).toContainEqual({ resource: "attempts", id: s.id });
+    expect(triggered.changes).toContainEqual({ resource: "runs", repository: REPOS[0] });
+    h.restart();
+    expect(firstView((await h.call("GET", "/")).text).revision).not.toBe(initial.revision);
+  } finally {
+    await restricted.cancel();
+  }
+});
+
 test("an open event stream is told about API writes and scheduler ticks that change something, and nothing else", async () => {
   h = harness({ start: "2026-11-02T12:00:30Z" });
   const res = await h.app.fetch(new Request("http://scheduler.test/api/events", { headers: { authorization: `Bearer ${OPERATOR_TOKEN}` } }));

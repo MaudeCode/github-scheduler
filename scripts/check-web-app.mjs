@@ -43,7 +43,7 @@ try {
       const cutOff = /due to access control checks/;
       page.on("pageerror", error => cutOff.test(error.message) || errors.push(`${new URL(page.url()).pathname}: ${error.message}`));
       // Hold the real event stream pending: return must refresh even before it reconnects.
-      await page.route("**/api/events", () => {});
+      await page.route("**/api/events*", () => {});
       await page.goto(origin);
       await page.locator("#token").fill(OPERATOR_TOKEN);
       await Promise.all([page.waitForURL(origin + "/"), page.getByRole("button", { name: "Sign in", exact: true }).click()]);
@@ -55,6 +55,44 @@ try {
       for (const path of paths.slice()) {
         await page.goto(origin + path);
         for (const sub of await page.locator(".subnav a").evaluateAll(links => links.map(a => a.getAttribute("href")))) if (!paths.includes(sub)) paths.push(sub);
+      }
+      // A second tab uses the real stream. A schedule change is a delivery barrier for the preceding token write.
+      const live = await context.newPage();
+      try {
+        const connected = live.waitForResponse(r => new URL(r.url()).pathname === "/api/events");
+        await live.goto(origin + "/");
+        await connected;
+        const initial = `Connected ${engine}`;
+        await h.call("PUT", `/api/schedules/${schedule.id}`, { ...schedule, name: initial });
+        await live.getByRole("link").filter({ hasText: initial }).waitFor();
+        const reads = [];
+        live.on("request", request => {
+          if (new URL(request.url()).pathname === "/api/schedules") reads.push(request.url());
+        });
+        const token = await h.call("POST", "/api/tokens", { name: `Live ${engine}`, repositories: null });
+        assert.equal(token.status, 201);
+        const name = `Live schedule ${engine}`;
+        await h.call("PUT", `/api/schedules/${schedule.id}`, { ...schedule, name });
+        await live.getByRole("link").filter({ hasText: name }).waitFor();
+        assert.equal(reads.length, 1, "only the schedule write refreshes Schedules");
+        await h.call("DELETE", `/api/tokens/${token.body.token.id}`);
+        await h.call("PUT", `/api/schedules/${schedule.id}`, schedule);
+
+        // Removing the selected row elsewhere must fetch the new default even if it was read recently.
+        await live.setViewportSize({ width: 1440, height: 900 });
+        await live.goto(origin + "/releases?repository=acme-labs/site");
+        await live.locator("#cut-button:not([disabled])").waitFor();
+        await live.locator("#release-list a", { hasText: "v0.4.0" }).waitFor();
+        const fallback = live.waitForResponse(r => {
+          const url = new URL(r.url());
+          return url.pathname === "/api/releases" && url.searchParams.get("repository") === "acme-labs/cli";
+        });
+        await h.call("DELETE", "/api/release-repositories?repository=acme-labs/site");
+        await live.locator("#d-head", { hasText: "cli" }).waitFor();
+        assert.equal((await fallback).status(), 200);
+        await h.call("POST", "/api/release-repositories", { repository: "acme-labs/site" });
+      } finally {
+        await live.close();
       }
       await checkDuo(context, origin, sizes, out, engine);
       for (const [width, height] of sizes) {

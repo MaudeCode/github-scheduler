@@ -120,12 +120,17 @@ const split = splitPage({
   back: "Back to releases",
   render,
   changed() {
-    awaited = { tag: "", until: 0, after: null };
-    resetForm();
-    $("e-tag").textContent = "";
+    resetSelection();
     void refresh();
   },
 });
+
+function resetSelection() {
+  awaited = { tag: "", until: 0, after: null };
+  offeredRetry = "";
+  resetForm();
+  $("e-tag").textContent = "";
+}
 
 const view = () => (split.selected ? views[split.selected] : null);
 /** Only what this visit has read is cut from: a kept answer may name an old head. */
@@ -339,12 +344,20 @@ async function load(repository) {
   render();
 }
 
-/** Read the chosen repository, and any row not read lately. True while the chosen one's runs can still change, or a new tag's runs are awaited. */
-async function readAll() {
-  ({ repositories } = await api("GET", "/api/release-repositories"));
-  settle();
-  split.render();
-  const due = repositories.filter((r) => r === split.selected || Date.now() - (read.get(r)?.at ?? 0) > ROW_FRESH_MS);
+/** Read the chosen repository, and any row not read lately. True while the chosen one's runs can still change, or a new tag's runs are awaited.
+ * @param {import("./lib/api.js").Change[]} [changes] */
+async function readAll(changes) {
+  const previous = split.selected;
+  if (!changes || changes.some((c) => c.resource === "releases")) {
+    ({ repositories } = await api("GET", "/api/release-repositories"));
+    if (settle()) resetSelection();
+    split.render();
+  }
+  const due = repositories.filter((r) => {
+    if (r === split.selected && r !== previous) return true;
+    if (changes && !changes.some((c) => !c.repository || sameName(c.repository, r))) return false;
+    return r === split.selected || Date.now() - (read.get(r)?.at ?? 0) > ROW_FRESH_MS;
+  });
   await Promise.all(due.map(load));
   const v = view();
   return Boolean(v && (v.runs.some((/** @type {any} */ r) => r.active) || v.attempt?.state === "running" || awaiting(v) || promotion(v)?.run.active || awaitingPromotion(v)));

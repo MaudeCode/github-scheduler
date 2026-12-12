@@ -11,7 +11,7 @@ import { OUTCOMES, jobView, occurrenceViews, promotionRunTag, promotionView, rel
 import { TIME_ZONES, occurrences, parseCron, runsCloserThan } from "./cron";
 import { CowtailNotifier } from "./notify";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
-import { Store, type Permissions, type ScheduleFields, type ScheduleRow, type TokenRow } from "./store";
+import { Store, type Change, type Permissions, type ScheduleFields, type ScheduleRow, type TokenRow } from "./store";
 import { compareVersions, latestRelease, nextReleases, parseVersion, suggestRelease, validatePatchAfterDays, validatePromotion, validateRelease, validateSchedule, validateTiming, validateToken, workflowReference, type ReleaseFields, type Validation } from "./validation";
 
 const PUBLIC_DIR = join(import.meta.dir, "..", "public");
@@ -376,6 +376,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
    */
   function afterRelease(repository: string): void {
     store.addReleaseRepository(repository, now());
+    publish([{ resource: "runs", repository }]);
   }
 
   /**
@@ -505,6 +506,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     });
     const promotion = { repository, tag, run: started.run };
     if (!started.created) return json({ promotion });
+    publish([{ resource: "runs", repository }]);
     log.info("TestFlight Public workflow started", { repository, tag, workflow, by: who(principal) });
     return json({ promotion }, 202);
   }
@@ -767,15 +769,22 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return `<aside class="side"><a class="brand" href="/">${BRAND_ICON}<h1>${TITLE}</h1></a><nav aria-label="Pages">${links.join("")}</nav><div class="session" title="${escapeHtml(session.label)}"><span class="avatar">${avatar}</span><span class="who"><b>${escapeHtml(session.name)}</b><span>${escapeHtml(session.detail)}</span></span>${SIGN_OUT}<span id="version">${VERSION}</span>${SIDE_TOGGLE}</div></aside>`;
   }
 
-  // Live updates: every open page holds an event stream and reloads its lists when the database changed.
-  const streams = new Set<{ tokenId: number | null; change(): void; end(): void }>();
-  let revision = store.changes();
-  /** Tell open pages when anything was written since the last call. */
-  function publish(): void {
-    const changes = store.changes();
-    if (changes === revision) return;
-    revision = changes;
-    for (const s of streams) s.change();
+  // Only an operator opting into scoped changes receives record identifiers. Other clients keep the numeric event.
+  type Stream = { tokenId: number | null; change(scoped: string | null): void; end(): void };
+  const streams = new Set<Stream>();
+  const instance = randomBytes(12).toString("hex");
+  store.takeChanges();
+  let writes = store.changes();
+  let sequence = 0;
+  let revision = `${instance}:0`;
+  function publish(extra: Change[] = []): void {
+    if (store.changes() === writes && !extra.length) return;
+    const changes = [...store.takeChanges(), ...extra];
+    writes = store.changes();
+    const previous = revision;
+    if (changes.length) revision = `${instance}:${++sequence}`;
+    const scoped = changes.length ? JSON.stringify({ previous, revision, changes }) : null;
+    for (const stream of streams) stream.change(scoped);
   }
 
   /** A stream outlives the request that authorized it, so changing a token ends its streams; a client that reconnects is judged anew. */
@@ -784,7 +793,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   }
 
   function events(req: Request, principal: Principal): Response {
-    let stream: { tokenId: number | null; change(): void; end(): void };
+    const scoped = principal.kind === "operator" && new URL(req.url).searchParams.get("scoped") === "1";
+    let stream: Stream;
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
         const send = (text: string) => {
@@ -797,7 +807,9 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         const heartbeat = setInterval(() => send(": ping\n\n"), HEARTBEAT_MS);
         stream = {
           tokenId: principal.kind === "token" ? principal.token.id : null,
-          change: () => send(`event: change\ndata: ${revision}\n\n`),
+          change: (data) => {
+            if (!scoped || data) send(`event: change\ndata: ${scoped ? data : writes}\n\n`);
+          },
           end: () => {
             clearInterval(heartbeat);
             if (!streams.delete(stream)) return;
@@ -810,7 +822,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         };
         streams.add(stream);
         req.signal.addEventListener("abort", () => stream.end());
-        send("retry: 3000\n\n");
+        send("retry: 3000\n\n" + (scoped ? `event: sync\ndata: ${JSON.stringify({ revision })}\n\n` : ""));
       },
       cancel: () => stream.end(),
     });
@@ -832,7 +844,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       log.warn("Webhook delivery rejected", { reason: "signature", delivery: req.headers.get("x-github-delivery") });
       return json({ error: "Invalid signature" }, 401);
     }
-    let payload: { repository?: { full_name?: unknown } };
+    let payload: { repository?: { full_name?: unknown }; workflow_run?: { id?: number }; workflow_job?: { run_id?: number } };
     try {
       payload = JSON.parse(body);
     } catch {
@@ -841,8 +853,12 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     const name = payload?.repository?.full_name;
     const repository = typeof name === "string" ? name : null;
     if (repository) github.invalidateReads(repository);
-    store.recordDelivery(req.headers.get("x-github-event") ?? "unknown", repository, now());
-    publish();
+    const event = req.headers.get("x-github-event") ?? "unknown";
+    store.recordDelivery(event, repository, now());
+    const runId = payload?.workflow_run?.id ?? payload?.workflow_job?.run_id;
+    publish(repository && (event === "workflow_run" || event === "workflow_job")
+      ? [{ resource: "runs", repository, ...(Number.isSafeInteger(runId) && { id: runId }) }]
+      : []);
     return new Response(null, { status: 204 });
   }
 
@@ -1264,7 +1280,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         return page("login");
       }
       const identity = auth.identity(req) ?? { method: "token" };
-      const firstView = { session: sessionView(identity), version: config.version, ...signedInPage.data(url) };
+      const firstView = { session: sessionView(identity), version: config.version, revision, page: signedInPage.name, ...signedInPage.data(url) };
       const res = await page(signedInPage.name, 200, undefined, firstView, header(path, firstView.session));
       // Existing OIDC sessions acquire the recovery hint without another sign-in after an upgrade.
       if (identity.method === "oidc" && !auth.prefersSso(req)) res.headers.append("Set-Cookie", auth.ssoCookie(true));
