@@ -9,7 +9,7 @@ import { api, refresh, start } from "./lib/api.js";
 import { CRON_SHAPES, describeCron, groupRepositories, repositoryName, repositoryOwner, sameName, when } from "./lib/format.js";
 import { block, detailHead, factList, hero } from "./ui/detail.js";
 import { formDialog } from "./ui/dialog.js";
-import { $, badge, button, el, relativeEl, showCount, untilEl } from "./ui/elements.js";
+import { $, badge, button, el, relativeEl, show, showCount, untilEl } from "./ui/elements.js";
 import { notify } from "./ui/notify.js";
 import { dispatchItem } from "./ui/timeline.js";
 
@@ -237,7 +237,9 @@ const filters = listFilters({
 const split = splitPage({ param: "schedule", back: "Back to schedules", render: renderPanes, params: () => filters.params() });
 /** The schedule shown in the detail pane. */
 const chosen = () => schedules.find((s) => String(s.id) === split.selected);
-let detailLoad = 0;
+/** Refresh only the mounted schedule. Full refreshes also recheck its upcoming times after suspension.
+ * @type {((full: boolean) => void) | undefined} */
+let reloadDetail;
 
 /** @param {any} s */
 function scheduleActions(s) {
@@ -309,21 +311,24 @@ function renderList() {
 
 function renderPanes() {
   renderList();
-  void renderDetail();
+  renderDetail();
 }
 
-async function renderDetail() {
+function renderDetail() {
   const pane = $("detail");
   const s = chosen();
-  const load = ++detailLoad;
-  if (!s) {
-    document.title = "GitHub Scheduler";
-    pane.className = "detail-pane idle";
-    pane.replaceChildren(el("p", schedules.length ? "Choose a schedule" : ""));
-    return;
-  }
-  pane.className = "detail-pane";
-  document.title = `${s.name} · GitHub Scheduler`;
+  document.title = s ? `${s.name} · GitHub Scheduler` : "GitHub Scheduler";
+  pane.className = s ? "detail-pane" : "detail-pane idle";
+  // Attempts update the timeline independently. A local filter that retains the choice changes neither.
+  const { lastOccurrence, ...fields } = s ?? {};
+  show(pane, s ? fields : [null, Boolean(schedules.length)], () => {
+    reloadDetail = undefined;
+    return s ? buildDetail(s) : [el("p", schedules.length ? "Choose a schedule" : "")];
+  });
+}
+
+/** @param {any} s */
+function buildDetail(s) {
   const head = detailHead(s.name, `${s.repository} · ${s.workflow} @ ${s.ref}`, ...scheduleActions(s));
   const heroEl = el("div", undefined, "hero");
   heroEl.append(
@@ -358,31 +363,56 @@ async function renderDetail() {
   const recent = block("Recent dispatches", all);
   const timeline = el("ol", undefined, "timeline compact");
   timeline.append(...skeletonItems(3));
-  recent.append(timeline);
+  const empty = el("p", "No dispatches yet", "muted small");
+  empty.hidden = true;
+  recent.append(timeline, empty);
 
-  // What happened last comes before what is set: whether it ran is what a person opens a schedule to see.
-  pane.replaceChildren(head, heroEl, recent, ...(s.enabled ? [upcoming] : []), block("Details", undefined, facts));
+  let previewRead = 0;
+  let historyRead = 0;
+  let validUntil = 0;
+  async function preview() {
+    const version = ++previewRead;
+    validUntil = Infinity;
+    try {
+      const { next } = await api("GET", `/api/cron-preview?${new URLSearchParams({ cron: s.cron, timezone: s.timezone })}`);
+      if (version !== previewRead || reloadDetail !== reload) return;
+      validUntil = next.length ? Date.parse(next[0]) : Infinity;
+      show(upcomingList, next, () => {
+        const format = new Intl.DateTimeFormat(undefined, { timeZone: s.timezone, weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+        return next.map((/** @type {string} */ t) => {
+          const li = el("li");
+          li.append(el("span", format.format(new Date(t))), relativeEl(t, true));
+          return li;
+        });
+      });
+    } catch (err) {
+      if (version !== previewRead || reloadDetail !== reload) return;
+      validUntil = 0;
+      show(upcomingList, String(err), () => [el("li", /** @type {Error} */ (err).message, "error")]);
+    }
+  }
 
-  const [next, history] = await Promise.allSettled([
-    s.enabled ? api("GET", `/api/cron-preview?${new URLSearchParams({ cron: s.cron, timezone: s.timezone })}`) : Promise.resolve({ next: [] }),
-    api("GET", `/api/occurrences?scheduleId=${s.id}&limit=8`),
-  ]);
-  if (load !== detailLoad) return; // Another schedule was chosen while loading.
-  if (next.status === "fulfilled") {
-    const format = new Intl.DateTimeFormat(undefined, { timeZone: s.timezone, weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-    upcomingList.replaceChildren(
-      ...next.value.next.map((/** @type {string} */ t) => {
-        const li = el("li");
-        li.append(el("span", format.format(new Date(t))), relativeEl(t, true));
-        return li;
-      }),
-    );
-  } else upcomingList.replaceChildren(el("li", next.reason.message, "error"));
-  if (history.status === "fulfilled") {
-    const { occurrences } = history.value;
-    timeline.replaceChildren(...occurrences.map((/** @type {any} */ o) => dispatchItem(o, { compact: true })));
-    if (!occurrences.length) recent.append(el("p", "No dispatches yet", "muted small"));
-  } else timeline.replaceChildren(el("li", history.reason.message, "error"));
+  async function history() {
+    const version = ++historyRead;
+    try {
+      const { occurrences } = await api("GET", `/api/occurrences?scheduleId=${s.id}&limit=8`);
+      if (version !== historyRead || reloadDetail !== reload) return;
+      empty.hidden = occurrences.length > 0;
+      show(timeline, occurrences, () => occurrences.map((/** @type {any} */ o) => dispatchItem(o, { compact: true })));
+    } catch (err) {
+      if (version !== historyRead || reloadDetail !== reload) return;
+      empty.hidden = true;
+      show(timeline, String(err), () => [el("li", /** @type {Error} */ (err).message, "error")]);
+    }
+  }
+
+  function reload(/** @type {boolean} */ full) {
+    if (s.enabled && (full || Date.now() >= validUntil)) void preview();
+    void history();
+  }
+  reloadDetail = reload;
+  reload(true);
+  return [head, heroEl, recent, ...(s.enabled ? [upcoming] : []), block("Details", undefined, facts)];
 }
 
 function renderSchedules() {
@@ -392,9 +422,15 @@ function renderSchedules() {
   split.render();
 }
 
-async function load() {
+/** @param {import("./lib/api.js").Change[]} [changes] */
+async function load(changes) {
   ({ schedules } = await api("GET", "/api/schedules"));
+  const previous = reloadDetail;
   renderSchedules();
+  if (reloadDetail && previous === reloadDetail) {
+    if (!changes) reloadDetail(true);
+    else if (changes.some((c) => c.resource === "attempts" && (!c.id || c.id === chosen()?.id))) reloadDetail(false);
+  }
 }
 
 /** @param {any} [s] */
