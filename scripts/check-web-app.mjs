@@ -262,6 +262,18 @@ try {
         await h.call("PUT", "/api/release-repositories?repository=example-org/web", { patchAfterDays: null });
         await batch.close();
       }
+      // A removed schedule uses the server's unfiltered first paint. Local search must retain a failed read.
+      await page.goto(origin + "/history?schedule=999999");
+      await page.waitForFunction(() => !location.search.includes("schedule="));
+      const obsolete = await page.locator("#history .timeline li").count();
+      await page.goto(origin + "/history");
+      await page.route("**/api/occurrences?*", route => route.fulfill({ status: 502, json: { error: "History interrupted" } }), { times: 1 });
+      await page.locator(".page-head .waiting").click();
+      await page.locator("#history .error").waitFor();
+      await page.locator("#history-filter-button").click();
+      await page.locator("#history-q").fill("nightly");
+      assert.deepEqual([obsolete > 0, await page.locator("#history .error").count()], [true, 1], "history never leaves a non-pending filter on skeletons");
+      await page.keyboard.press("Escape");
       // The count stays exact even when the comparison is too large to list.
       {
         const repository = "acme-labs/docs";
@@ -402,8 +414,16 @@ try {
             assert.equal(tall, 0, `${engine} ${width}: a dispatch's row is taller than two lines`);
             // The count of dispatches waiting for review is the way to them.
             const every = await page.locator("#history .timeline li").count();
+            const historyReads = [];
+            const observeHistory = req => {
+              const path = new URL(req.url()).pathname;
+              if (["/api/schedules", "/api/occurrences"].includes(path)) historyReads.push(path);
+            };
+            page.on("request", observeHistory);
             await page.locator(".page-head .waiting").click();
             await page.waitForFunction((all) => { const n = document.querySelectorAll("#history .timeline li").length; return n > 0 && n < all; }, every);
+            page.off("request", observeHistory);
+            assert.deepEqual(historyReads, ["/api/occurrences"], "filtering uses the current schedule choices");
             assert.equal(new URL(page.url()).searchParams.get("outcome"), "attention", `${engine} ${width}: the review count filters the history`);
             await page.locator(".filter-chips .chip").click();
             await page.waitForFunction((all) => document.querySelectorAll("#history .timeline li").length === all, every);
