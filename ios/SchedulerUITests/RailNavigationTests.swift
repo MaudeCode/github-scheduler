@@ -1,6 +1,29 @@
 import XCTest
+import UIKit
 
 final class RailNavigationTests: XCTestCase {
+    @MainActor
+    func testReviewBadgesKeepTheSelectedController() throws {
+        let rail = UITabBarController()
+        let schedules = Destination(path: "/", name: "Schedules", symbol: "calendar", badge: nil)
+        func history(_ count: Int) -> Destination {
+            Destination(path: "/history", name: "History", symbol: "clock", badge: count)
+        }
+        var tabs = [schedules, history(0)]
+        rail.updateDestinations(tabs, previous: nil) { _ in UIViewController() }
+        rail.selectedIndex = 1
+        let selected = try XCTUnwrap(rail.selectedViewController)
+        for count in [2, 1, 0] {
+            let next = [schedules, history(count)]
+            rail.updateDestinations(next, previous: tabs) { _ in UIViewController() }
+            XCTAssertTrue(rail.selectedViewController === selected, "A count change replaced the selected controller")
+            XCTAssertEqual(selected.tabBarItem.badgeValue, count > 0 ? String(count) : nil)
+            tabs = next
+        }
+        rail.updateDestinations([schedules], previous: tabs) { _ in UIViewController() }
+        XCTAssertEqual(rail.viewControllers?.count, 1)
+    }
+
     @MainActor
     func testRetryAndSystemSignInReturnToTheSchedulingTools() {
         continueAfterFailure = false

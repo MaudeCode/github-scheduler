@@ -30,13 +30,6 @@ final class SchedulerScene: UIResponder, UIWindowSceneDelegate {
     }
 }
 
-private struct Destination: Decodable, Equatable {
-    let path: String
-    let name: String
-    let symbol: String?
-    let badge: Int?
-}
-
 private struct RailState: Decodable, Equatable {
     let tabs: [Destination]
     let actions: [Destination]
@@ -202,13 +195,7 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
               let next = try? JSONDecoder().decode(RailState.self, from: data) else { return }
         guard !next.tabs.isEmpty else { return }
         guard rail != next else { return }
-        if rail?.tabs != next.tabs {
-            setViewControllers(next.tabs.map { page($0) }, animated: false)
-            setTabBarHidden(false, animated: false)
-        }
-        for (tab, controller) in zip(next.tabs, viewControllers ?? []) {
-            controller.tabBarItem.badgeValue = tab.badge.flatMap { $0 > 0 ? String($0) : nil }
-        }
+        updateDestinations(next.tabs, previous: rail?.tabs) { page($0) }
         rail = next
         let index = next.tabs.firstIndex { $0.path == next.tab } ?? 0
         if selectedIndex != index { selectedIndex = index }
