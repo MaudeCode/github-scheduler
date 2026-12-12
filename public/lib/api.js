@@ -58,6 +58,13 @@ export async function historyPage(values, limit, choices, changes) {
   return schedule === values.schedule && repository === values.repository && outcome === values.outcome ? occurrences : null;
 }
 
+/** Start the chosen detail alongside the list, then follow the selection the new list actually kept.
+ * @param {string | null} initial @param {(id: string, replacement: boolean) => Promise<void>} read */
+export function selectedRead(initial, read) {
+  const pending = initial ? read(initial, false) : null;
+  return (/** @type {string | null} */ current) => current === initial ? pending : current ? read(current, true) : null;
+}
+
 /** A choice this browser made earlier, such as the repository a page was on. Null when there is none, or the browser keeps nothing. @param {string} key @returns {any} */
 export function recall(key) {
   try {

@@ -2,7 +2,7 @@
 // Workflow runs of one repository, and the chosen run's jobs, steps and logs, read from GitHub through /api.
 import { installedRepositories, repositoryChoices, repositoryLink } from "./ui/repositories.js";
 import { listFilters } from "./ui/filters.js";
-import { api, following, keepAnswer, paintKept, recallAnswer, refresh, start } from "./lib/api.js";
+import { api, following, selectedRead, keepAnswer, paintKept, recallAnswer, refresh, start } from "./lib/api.js";
 import { plural, when } from "./lib/format.js";
 import { block, detailHead, factList } from "./ui/detail.js";
 import { $, badge, bone, button, durationEl, el, githubLink, relativeEl, show, toneDot } from "./ui/elements.js";
@@ -65,14 +65,14 @@ const split = splitPage({
   render,
   changed(id) {
     known(id);
-    logs.clear();
-    opened.clear();
     void refresh([{ resource: "selection" }]);
   },
 });
 
 /** Show what is already known of a run: what was read this visit, else its line in the list. Only its jobs then have to be read. @param {string | null} id */
 function known(id) {
+  logs.clear();
+  opened.clear();
   const listed = runs?.find((r) => String(r.id) === id);
   detail = (id !== null && seen.get(id)) || (listed ? { run: listed, jobs: null } : null);
 }
@@ -199,11 +199,11 @@ function settle() {
 async function read(changes) {
   const listed = repository;
   const current = () => listed === repository;
-  const one = async (/** @type {string} */ id) => {
+  const one = async (/** @type {string} */ id, replacement = false) => {
     const from = home(id);
     if (!from) return;
     // A named delivery for another run affects the list, not the jobs already on screen.
-    if (detail && "run" in detail && detail.jobs && String(detail.run.id) === id && changes?.every((c) =>
+    if (!replacement && detail && "run" in detail && detail.jobs && String(detail.run.id) === id && changes?.every((c) =>
       c.resource === "runs" && ((c.id && String(c.id) !== id) || (c.repository && c.repository.toLowerCase() !== from.toLowerCase()))
     )) return;
     const next = await api("GET", `/api/runs/${id}?${new URLSearchParams({ repository: from })}`).catch((err) => ({ error: err.message }));
@@ -212,7 +212,8 @@ async function read(changes) {
     if (id === split.selected) detail = next;
   };
   const selectionOnly = listCurrent && changes?.every((c) => c.resource === "selection");
-  const chosen = split.selected && home(split.selected) ? one(split.selected) : null;
+  const initial = split.selected;
+  const chosen = selectedRead(initial && home(initial) ? initial : null, one);
   if (!selectionOnly) {
     // A failure for a repository the page has since left is not this page's news; that happens when the remembered
     // repository is gone and the fresh list picks another.
@@ -223,10 +224,12 @@ async function read(changes) {
     keepAnswer(KEPT, { repository, runs });
     listCurrent = true;
   }
+  // A manual change already queued its own read. An automatic fallback does not.
+  const moved = initial !== split.selected;
   settle();
   // The list is ready before a run's jobs are.
   split.render();
-  await (chosen ?? (split.selected ? one(split.selected) : null));
+  if (!moved) await chosen(split.selected);
   if (!current()) return false;
   split.render();
   return Boolean(runs?.some((/** @type {any} */ r) => r.active)) || Boolean(detail && "run" in detail && detail.run.active);
