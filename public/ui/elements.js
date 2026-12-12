@@ -171,13 +171,13 @@ export async function copyValue(input) {
   }
 }
 
-/** An icon-only button. @param {string} label its accessible name and tooltip @param {string} icon a symbol in icons.svg @param {() => Promise<void>} action @param {string} [className] */
+/** A button with an icon, or a visible label for version-specific actions. @param {string} label its accessible name and tooltip @param {string | null} icon a symbol in icons.svg, or null to show the label @param {() => Promise<void>} action @param {string} [className] */
 export function button(label, icon, action, className = "") {
-  const b = el("button", undefined, `icon ${className}`);
+  const b = el("button", undefined, icon ? `icon ${className}` : className);
   b.type = "button";
   b.title = label;
   b.setAttribute("aria-label", label);
-  b.append(svgIcon(icon));
+  b.append(icon ? svgIcon(icon) : label);
   b.addEventListener("click", async () => {
     b.disabled = true;
     try {

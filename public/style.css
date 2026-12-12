@@ -307,6 +307,7 @@ button.icon.active { color: var(--accent-text); background: var(--accent-soft); 
 .facts dt, .facts dd { display: flex; align-items: center; flex-wrap: wrap; gap: 0 var(--space-2); min-height: calc(var(--row) - 6px); margin: 0; padding: 3px 0; }
 .facts dt { align-self: start; color: var(--fg-muted); white-space: nowrap; }
 .facts dd { min-width: 0; overflow-wrap: anywhere; }
+.facts .submit-build { max-width: 100%; white-space: normal; line-height: 1.3; }
 .facts dd .sub { margin: 0; }
 .facts .wide dt { grid-column: 1 / -1; min-height: 0; padding-bottom: 0; }
 .facts .wide dd { grid-column: 1 / -1; display: block; padding-top: 2px; }

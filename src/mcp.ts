@@ -112,7 +112,7 @@ const TOOLS: Record<string, Tool> = {
   get_run: { route: "GET /api/runs/:id", description: "One workflow run with its jobs and their steps. Needs the runs permission.", ...inRepository },
   get_release: {
     route: "GET /api/releases",
-    description: "The default branch's head, the latest vX.Y.Z release tag, how many commits are unreleased, suggested next tags, and the latest release's runs. mode says how the repository releases: \"tag\" (the tag starts its workflow) or \"dispatch\" (its release workflow is started and tags last). For dispatch, attempt is the newest release run for a later version that is running or failed ({tag, state, run}), or null. rebuild.available indicates whether to offer a new TestFlight build of rebuild.tag at head.sha. public is null unless the repository has a TestFlight Public workflow (testflight-public.yml taking tag); then it is {workflow, runs}, where runs holds the latest release's newest TestFlight Public run as {tag, state, run}, state being queued, running, succeeded or failed, and is empty when that version has not been made public. Needs the release permission.",
+    description: "The default branch's head, the latest vX.Y.Z release tag, how many commits are unreleased, suggested next tags, and the latest release's runs. mode says how the repository releases: \"tag\" (the tag starts its workflow) or \"dispatch\" (its release workflow is started and tags last). For dispatch, attempt is the newest release run for a later version that is running or failed ({tag, state, run}), or null. rebuild.available indicates whether to offer a new TestFlight build of rebuild.tag at head.sha. public is null unless the repository has a TestFlight Public workflow (testflight-public.yml taking tag); then it is {workflow, runs}, where runs holds the latest release's newest TestFlight Public run as {tag, state, run}, state being queued, running, succeeded or failed, and is empty when no matching submission run was found. Success describes the workflow, not Apple approval. Needs the release permission.",
     ...repositoryOnly,
   },
   cut_release: {
@@ -127,7 +127,7 @@ const TOOLS: Record<string, Tool> = {
   },
   make_release_public: {
     route: "POST /api/releases/public",
-    description: "Make a shipped version's TestFlight build public by starting the repository's TestFlight Public workflow with its tag, on the default branch. tag must be an existing vX.Y.Z release tag, and the repository must be on the Releases page with public set in get_release. Safe to retry: while that version's run is queued or running, it is returned and nothing starts; after it finished, calling again starts a new run. The run's result is GitHub's, not Apple's review verdict. Needs the release permission.",
+    description: "Submit a shipped TestFlight build for external review by starting the repository's TestFlight Public workflow with its tag, on the default branch. tag must be an existing vX.Y.Z release tag, and the repository must be on the Releases page with public set in get_release. Safe to retry: while that version's run is queued or running, it is returned and nothing starts; after it finished, calling again starts a new run. The run's result is GitHub's, not Apple's review verdict. Needs the release permission.",
     properties: {
       repository: REPOSITORY,
       tag: { type: "string", description: "The shipped version to make public, such as v1.2.3" },

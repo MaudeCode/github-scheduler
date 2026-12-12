@@ -523,6 +523,10 @@ try {
             await page.locator("#release-list a", { hasText: "api" }).click();
             await page.locator("#d-runs h3", { hasText: /Runs for v1\.[45]/ }).waitFor();
             await page.locator("#d-runs a").first().waitFor();
+            if (engine === "chromium") {
+              const submission = page.locator("#d-facts div").filter({ has: page.getByText("Submission run", { exact: true }) });
+              assert.equal(await submission.getByRole("link", { name: "Success" }).count(), 1, "success belongs to the workflow, not Apple approval");
+            }
             // The bump the commits call for is the choice. In the demo world one of api's two unreleased commits is a
             // feature; by the time WebKit looks, Chromium has released them.
             const suggested = (await page.locator("#h-suggested", { hasText: "suggested" }).textContent()) ?? "";
@@ -547,6 +551,14 @@ try {
             assert.equal(await page.locator("#cut-form code[data-tag]:visible, form code[data-tag]:visible").filter({ hasText: /^v0\.5\.0$/ }).count(), 1, `${engine} ${width}: the failed version is offered once`);
             assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${engine} ${width} /releases: retry overflows`);
             await page.screenshot({ path: `${out}/${engine}-${width}-release-retry.png`, fullPage: true });
+            // The shipped build is a submission target, even when the next release failed.
+            const testing = page.locator("#d-facts div").filter({ has: page.getByText("Public testing", { exact: true }) });
+            assert.equal(await testing.count(), 1, "an internal build must not be presented as public");
+            await testing.getByRole("button", { name: "Submit v0.4.0 for review", exact: true }).click();
+            await page.locator("#ask h2", { hasText: "Submit v0.4.0 for Beta App Review?" }).waitFor();
+            await atRest();
+            await page.screenshot({ path: `${out}/${engine}-${width}-submission.png` });
+            await page.locator("#ask .actions button", { hasText: "Cancel" }).click();
             await page.getByRole("button", { name: "Publish new build", exact: true }).click();
             await page.locator("#ask h2", { hasText: "Publish another build of v0.4.0?" }).waitFor();
             const buildHead = (await h.call("GET", "/api/releases?repository=acme-labs/cli")).body.head.sha;
