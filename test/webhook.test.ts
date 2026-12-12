@@ -1,6 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { createHmac } from "node:crypto";
-import { OPERATOR_TOKEN, REPOS, harness, type Harness } from "./harness";
+import { deliver as sendDelivery, OPERATOR_TOKEN, REPOS, harness, type Harness } from "./harness";
 
 let h: Harness;
 let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
@@ -10,14 +9,18 @@ afterEach(async () => {
   h?.cleanup();
 });
 
-/** A delivery as GitHub sends one: the JSON body, signed with `secret`. */
-function deliver(secret: string, event: string, payload: unknown) {
-  const body = JSON.stringify(payload);
-  const signature = `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
-  return h.app.fetch(
-    new Request("http://scheduler.test/webhooks/github", { method: "POST", body, headers: { "content-type": "application/json", "x-github-event": event, "x-hub-signature-256": signature } }),
-  );
-}
+const deliver = (secret: string, event: string, payload: unknown) => sendDelivery(h, secret, event, payload);
+
+test("scoped webhook changes identify the affected run, not its job", async () => {
+  h = harness();
+  const { secret } = (await h.call("POST", "/api/webhook")).body;
+  const stream = await h.app.fetch(new Request("http://scheduler.test/api/events?scoped=1", { headers: { authorization: `Bearer ${OPERATOR_TOKEN}` } }));
+  reader = stream.body!.getReader();
+  await reader.read();
+  await deliver(secret, "workflow_job", { repository: { full_name: REPOS[0] }, workflow_job: { id: 101, run_id: 42 } });
+  const frame = new TextDecoder().decode((await reader.read()).value);
+  expect(JSON.parse(frame.split("data: ")[1]!).changes).toContainEqual({ resource: "runs", repository: REPOS[0], id: 42 });
+});
 
 const job = { action: "in_progress", repository: { full_name: REPOS[0] }, workflow_job: { id: 1, status: "in_progress" } };
 

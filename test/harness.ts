@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -111,4 +112,13 @@ export function harness(opts: { start?: string; realTime?: boolean; repositories
       rmSync(dir, { recursive: true, force: true });
     },
   };
+}
+
+/** A delivery as GitHub sends one: the JSON body, signed with `secret`. */
+export function deliver(h: Harness, secret: string, event: string, payload: unknown) {
+  const body = JSON.stringify(payload);
+  const signature = `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
+  return h.app.fetch(
+    new Request("http://scheduler.test/webhooks/github", { method: "POST", body, headers: { "content-type": "application/json", "x-github-event": event, "x-hub-signature-256": signature } }),
+  );
 }

@@ -202,6 +202,10 @@ async function read(changes) {
   const one = async (/** @type {string} */ id) => {
     const from = home(id);
     if (!from) return;
+    // A named delivery for another run affects the list, not the jobs already on screen.
+    if (detail && "run" in detail && detail.jobs && String(detail.run.id) === id && changes?.every((c) =>
+      c.resource === "runs" && ((c.id && String(c.id) !== id) || (c.repository && c.repository.toLowerCase() !== from.toLowerCase()))
+    )) return;
     const next = await api("GET", `/api/runs/${id}?${new URLSearchParams({ repository: from })}`).catch((err) => ({ error: err.message }));
     if (!current()) return;
     if ("run" in next) seen.set(id, next);
