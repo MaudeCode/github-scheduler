@@ -84,14 +84,73 @@ export function durationEl(from, to = null, className) {
  * waits for the next change to move.
  */
 export function tick() {
-  setInterval(() => {
-    for (const node of document.querySelectorAll("[data-since]")) node.textContent = duration(/** @type {HTMLElement} */ (node).dataset.since ?? null);
-  }, 1000);
-  setInterval(() => {
+  /** @type {Set<HTMLElement>} */
+  const running = new Set();
+  /** @type {ReturnType<typeof setInterval> | undefined} */
+  let seconds;
+  /** @type {ReturnType<typeof setInterval> | undefined} */
+  let minutes;
+
+  function followDurations() {
+    if (running.size && seconds === undefined) seconds = setInterval(updateDurations, 1000);
+  }
+
+  function updateDurations() {
+    for (const node of running) {
+      if (!node.isConnected || !node.dataset.since) running.delete(node);
+      else node.textContent = duration(node.dataset.since);
+    }
+    if (!running.size) {
+      clearInterval(seconds);
+      seconds = undefined;
+    }
+  }
+
+  function updateRelative() {
     for (const node of document.querySelectorAll("[data-rel]")) node.textContent = relative(/** @type {HTMLElement} */ (node).dataset.rel ?? null, "upcoming" in /** @type {HTMLElement} */ (node).dataset);
     for (const node of document.querySelectorAll("[data-ago]")) node.textContent = ago(/** @type {HTMLElement} */ (node).dataset.ago ?? "");
     for (const node of document.querySelectorAll("[data-until]")) node.textContent = until(/** @type {HTMLElement} */ (node).dataset.until ?? "");
-  }, 60_000);
+  }
+
+  /** @param {ParentNode} root */
+  function collect(root) {
+    for (const node of root.querySelectorAll("[data-since]")) running.add(/** @type {HTMLElement} */ (node));
+  }
+
+  /** @type {MutationObserver | undefined} */
+  let observer;
+  function stop() {
+    observer?.disconnect();
+    observer = undefined;
+    clearInterval(seconds);
+    clearInterval(minutes);
+    seconds = minutes = undefined;
+    running.clear();
+  }
+
+  function resume() {
+    if (document.hidden || observer) return;
+    collect(document);
+    updateDurations();
+    followDurations();
+    updateRelative();
+    minutes = setInterval(updateRelative, 60_000);
+    observer = new MutationObserver(records => {
+      for (const record of records) {
+        for (const node of record.addedNodes) {
+          if (!(node instanceof HTMLElement)) continue;
+          if (node.dataset.since) running.add(node);
+          if (node.childElementCount) collect(node);
+        }
+      }
+      followDurations();
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+  }
+  window.addEventListener("pagehide", stop);
+  window.addEventListener("pageshow", resume);
+  document.addEventListener("visibilitychange", () => document.hidden ? stop() : resume());
+  resume();
 }
 
 /**
