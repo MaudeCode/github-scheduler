@@ -52,10 +52,9 @@ export function startRail() {
   }
   let sent = "";
   let observedURL = "";
-  let frame = 0;
+  let scheduled = false;
   const publish = () => {
-    if (frame) cancelAnimationFrame(frame);
-    frame = 0;
+    scheduled = false;
     observedURL = location.href;
     const next = state();
     const json = JSON.stringify(next);
@@ -140,7 +139,10 @@ export function startRail() {
   };
   publish();
   function schedule() {
-    if (!frame) frame = requestAnimationFrame(publish);
+    if (scheduled) return;
+    scheduled = true;
+    // Rail actions must be current before the next input task, even between frames.
+    queueMicrotask(() => { if (scheduled) publish(); });
   }
   /** Only controls, tab badges, open panels and changes to the active filter sheet affect the rail.
    * @param {MutationRecord} mutation */
@@ -169,7 +171,7 @@ export function startRail() {
     childList: true, subtree: true, attributes: true,
     attributeFilter: ["open", "class", "href", "disabled", "data-filter-count", "data-rail-tool", "title", "data-label"],
   });
-  document.addEventListener("toggle", schedule, true);
+  document.addEventListener("toggle", publish, true);
   addEventListener("resize", schedule);
   addEventListener("pageshow", () => { sent = ""; publish(); restoreScroll(); });
 }
