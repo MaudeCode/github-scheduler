@@ -2,7 +2,7 @@
 // Workflow runs of one repository, and the chosen run's jobs, steps and logs, read from GitHub through /api.
 import { installedRepositories, repositoryChoices, repositoryLink } from "./ui/repositories.js";
 import { listFilters } from "./ui/filters.js";
-import { api, following, selectedRead, keepAnswer, paintKept, recallAnswer, refresh, start } from "./lib/api.js";
+import { readGroup, following, selectedRead, keepAnswer, paintKept, recallAnswer, refresh, start } from "./lib/api.js";
 import { plural, when } from "./lib/format.js";
 import { block, detailHead, factList } from "./ui/detail.js";
 import { $, badge, bone, button, durationEl, el, githubLink, relativeEl, show, toneDot } from "./ui/elements.js";
@@ -12,6 +12,8 @@ import { splitPage } from "./ui/split.js";
 
 /** The last list each visit showed, so the next one paints at once. */
 const KEPT = "runs.view";
+const listReads = readGroup();
+const detailReads = readGroup();
 
 /** The repository whose runs are listed; "" lists the newest across every repository. */
 let repository = "";
@@ -72,6 +74,7 @@ const split = splitPage({
 
 /** Show what is already known of a run: what was read this visit, else its line in the list. Only its jobs then have to be read. @param {string | null} id */
 function known(id) {
+  detailReads.cancel();
   retryReason = "";
   logs.clear();
   opened.clear();
@@ -122,7 +125,9 @@ function jobSection(job) {
       logs.has(job.id)
         ? button("Hide log", "file-text", async () => (logs.delete(job.id), renderDetail()), "quiet active")
         : button("Show log", "file-text", async () => {
-            const pre = el("pre", await api("GET", `/api/jobs/${job.id}/log?${new URLSearchParams({ repository: home(split.selected) ?? "" })}`), "log");
+            const text = await detailReads.get(`/api/jobs/${job.id}/log?${new URLSearchParams({ repository: home(split.selected) ?? "" })}`);
+            if (text === null) return;
+            const pre = el("pre", text, "log");
             pre.tabIndex = 0;
             pre.setAttribute("aria-label", `Log of ${job.name}`);
             logs.set(job.id, pre);
@@ -221,9 +226,9 @@ async function read(changes) {
     if (!replacement && detail && "run" in detail && detail.jobs && String(detail.run.id) === id && changes?.every((c) =>
       c.resource === "runs" && ((c.id && String(c.id) !== id) || (c.repository && c.repository.toLowerCase() !== from.toLowerCase()))
     )) return;
-    const next = await api("GET", `/api/runs/${id}?${new URLSearchParams({ repository: from })}`)
+    const next = await detailReads.get(`/api/runs/${id}?${new URLSearchParams({ repository: from })}`)
       .catch((err) => ({ error: err.message, retryable: err.retryable }));
-    if (!current() || id !== split.selected) return;
+    if (!next || !current() || id !== split.selected) return;
     retryReason = "";
     if ("run" in next) {
       seen.set(id, next);
@@ -246,7 +251,7 @@ async function read(changes) {
   if (!selectionOnly) {
     // A failure for a repository the page has since left is not this page's news; that happens when the remembered
     // repository is gone and the fresh list picks another.
-    const list = await api("GET", `/api/runs${listed ? `?${new URLSearchParams({ repository: listed })}` : ""}`).catch((err) => (current() ? Promise.reject(err) : null));
+    const list = await listReads.get(`/api/runs${listed ? `?${new URLSearchParams({ repository: listed })}` : ""}`).catch((err) => (current() ? Promise.reject(err) : null));
     if (!list || !current()) return false; // Another repository was chosen while loading; that choice reloads.
     runs = list.runs;
     unavailable = list.unavailable ?? [];
@@ -266,6 +271,8 @@ async function read(changes) {
 
 /** @param {string} value "" for every repository */
 function setRepository(value) {
+  listReads.cancel();
+  detailReads.cancel();
   repository = value;
   listCurrent = false;
   unavailable = [];

@@ -5,7 +5,7 @@ import { listFilters } from "./ui/filters.js";
 import { splitPage } from "./ui/split.js";
 import { Combobox } from "./ui/combobox.js";
 import { updateRows, pickItem, skeletonItems } from "./ui/list.js";
-import { api, refresh, start } from "./lib/api.js";
+import { api, readGroup, refresh, start } from "./lib/api.js";
 import { CRON_SHAPES, describeCron, groupRepositories, repositoryName, repositoryOwner, sameName, when } from "./lib/format.js";
 import { block, detailHead, factList, hero } from "./ui/detail.js";
 import { formDialog } from "./ui/dialog.js";
@@ -70,10 +70,13 @@ const workflowPicker = new Combobox("workflow", () => {
   if (!name.value.trim()) name.value = workflowPicker.input.value;
 });
 const refPicker = new Combobox("ref");
+const editorReads = readGroup();
+const detailReads = readGroup();
 let repositoryLoad = 0;
 
 /** Fill the workflow and ref pickers for the selected repository, keeping the given values. @param {string} workflow @param {string} ref */
 async function loadRepositoryOptions(workflow, ref) {
+  editorReads.cancel();
   const load = ++repositoryLoad;
   const repository = /** @type {HTMLSelectElement} */ ($("f-repository")).value;
   for (const f of ["workflow", "ref"]) $(`e-${f}`).textContent = $(`h-${f}`).textContent = "";
@@ -85,7 +88,7 @@ async function loadRepositoryOptions(workflow, ref) {
   const query = `?repository=${encodeURIComponent(repository)}`;
   workflowPicker.disable("Loading workflows…");
   refPicker.disable("Loading branches and tags…");
-  const [workflows, refs] = await Promise.allSettled([api("GET", `/api/workflows${query}`), api("GET", `/api/refs${query}`)]);
+  const [workflows, refs] = await Promise.allSettled([editorReads.get(`/api/workflows${query}`), editorReads.get(`/api/refs${query}`)]);
   if (load !== repositoryLoad) return; // The repository changed while loading.
 
   if (workflows.status === "fulfilled") {
@@ -321,6 +324,7 @@ function renderDetail() {
   // Attempts update the timeline independently. A local filter that retains the choice changes neither.
   const { lastOccurrence, ...fields } = s ?? {};
   show(pane, s ? fields : [null, Boolean(schedules.length)], () => {
+    detailReads.cancel();
     reloadDetail = undefined;
     return s ? buildDetail(s) : [el("p", schedules.length ? "Choose a schedule" : "")];
   });
@@ -373,7 +377,9 @@ function buildDetail(s) {
     const version = ++previewRead;
     validUntil = Infinity;
     try {
-      const { next } = await api("GET", `/api/cron-preview?${new URLSearchParams({ cron: s.cron, timezone: s.timezone })}`);
+      const result = await detailReads.get(`/api/cron-preview?${new URLSearchParams({ cron: s.cron, timezone: s.timezone })}`);
+      if (!result) return;
+      const { next } = result;
       if (version !== previewRead || reloadDetail !== reload) return;
       validUntil = next.length ? Date.parse(next[0]) : Infinity;
       show(upcomingList, next, () => {
@@ -394,7 +400,9 @@ function buildDetail(s) {
   async function history() {
     const version = ++historyRead;
     try {
-      const { occurrences } = await api("GET", `/api/occurrences?scheduleId=${s.id}&limit=8`);
+      const result = await detailReads.get(`/api/occurrences?scheduleId=${s.id}&limit=8`);
+      if (!result) return;
+      const { occurrences } = result;
       if (version !== historyRead || reloadDetail !== reload) return;
       empty.hidden = occurrences.length > 0;
       show(timeline, occurrences, () => occurrences.map((/** @type {any} */ o) => dispatchItem(o, { compact: true })));
