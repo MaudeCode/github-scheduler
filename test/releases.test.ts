@@ -3,7 +3,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig } from "../src/config";
-import { TAG_LAST_RELEASE, TESTFLIGHT_PUBLIC } from "../src/fake-github";
+import { REBUILD_RELEASE, TAG_LAST_RELEASE, TESTFLIGHT_PUBLIC } from "../src/fake-github";
 import type { WorkflowRun } from "../src/github";
 import { promotionRunTag, releaseRunTag } from "../src/projection";
 import { tagPayload } from "../src/signing";
@@ -345,6 +345,44 @@ async function publishable() {
 }
 const makePublic = (tag: string, headers?: Record<string, string>) => h.call("POST", "/api/releases/public", { repository, tag }, headers);
 const promotion = async () => (await state()).body.public;
+
+test("a rebuild advances the public candidate only after success and leaves the release tag alone", async () => {
+  h = harness();
+  const tag = "v1.0.0";
+  h.fake.setRefs(repository, { defaultBranch: "main", branches: ["main"], tags: [tag] });
+  const original = h.fake.taggedCommit(repository, tag);
+  const sha = h.fake.commit(repository, "Fix launch");
+  h.fake.setWorkflows(repository, [REBUILD_RELEASE, TESTFLIGHT_PUBLIC]);
+  await h.call("POST", "/api/release-repositories", { repository });
+  const publicRun = await makePublic(tag);
+  h.fake.completeRun(publicRun.body.promotion.run.id);
+  const rebuild = () => h.call("POST", "/api/releases/rebuild", { repository, tag, sha });
+  expect((await state()).body.rebuild.available).toBe(true);
+  const result = await rebuild();
+  expect(result.status).toBe(202);
+  expect(h.fake.dispatchRequests.at(-1)).toEqual({ repository, workflow: "release.yml", ref: "main", inputs: { tag, sha, rebuild: "true" } });
+  expect((await rebuild()).status).toBe(200);
+  expect((await state()).body.runs[0].active).toBe(true);
+  expect((await promotion()).runs[0].state).toBe("succeeded");
+  h.fake.completeRun(result.body.release.run.id);
+  const rebuilt = (await state()).body;
+  expect(rebuilt.public.runs).toEqual([]);
+  expect(rebuilt.rebuild.available).toBe(false);
+  expect(h.fake.taggedCommit(repository, tag)).toBe(original);
+  expect((await rebuild()).status).toBe(200);
+  expect(h.fake.dispatchRequests).toHaveLength(2);
+  h.fake.commit(repository, "Another correction");
+  expect((await rebuild()).status).toBe(409);
+});
+
+test("a rebuild requires release permission and an opted-in workflow", async () => {
+  await publishable();
+  const { latest, head } = (await state()).body;
+  const request = { repository, tag: latest.tag, sha: head.sha };
+  expect((await h.call("POST", "/api/releases/rebuild", request, await tokenFor("reader", { runs: true }))).status).toBe(403);
+  expect((await h.call("POST", "/api/releases/rebuild", request)).status).toBe(422);
+  expect(h.fake.dispatchRequests).toHaveLength(0);
+});
 
 test("following a promotion leaves idle release runs alone", async () => {
   await publishable();

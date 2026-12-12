@@ -42,24 +42,28 @@ const read = new Map();
 const loading = new Map();
 /** The tag just cut, whose runs are awaited until `until`, and the tag being cut right now. */
 /** `after` is the failed attempt a retry replaces: still seeing that run is not the new one arriving. */
-let awaited = { tag: "", until: 0, after: /** @type {number | null} */ (null) };
+let awaited = { tag: "", rebuild: false, until: 0, after: /** @type {number | null} */ (null) };
 let cutting = "";
 /**
  * The version just sent to TestFlight Public testers, whose run is awaited until `until` as a cut's runs are. `after`
  * is the failed run it replaces: still seeing that run is not the new one arriving.
  */
 let promoted = { repository: "", tag: "", until: 0, after: /** @type {number | null} */ (null) };
+/** The version eligible for public testing. @param {any} v */
+const publicTag = (v) => v?.rebuild?.publicTag ?? v?.latest?.tag;
 /** The promotion run the view shows for the latest release, if any. @param {any} v */
-const promotion = (v) => v?.public?.runs.find((/** @type {any} */ p) => p.tag === v.latest?.tag) ?? null;
+const promotion = (v) => v?.public?.runs.find((/** @type {any} */ p) => p.tag === publicTag(v)) ?? null;
 /** Whether the version just made public is still waiting for GitHub to list its run. @param {any} v */
 const awaitingPromotion = (v) =>
-  Date.now() < promoted.until && promoted.repository === split.selected && promoted.tag === v?.latest?.tag && (promotion(v)?.run.id ?? null) === promoted.after;
+  Date.now() < promoted.until && promoted.repository === split.selected && promoted.tag === publicTag(v) && (promotion(v)?.run.id ?? null) === promoted.after;
 /**
  * Whether the page is still waiting on the tag it cut: GitHub can take a moment to list a new tag and to start its
  * runs, and until both show, the view is still the release before it, whose finished runs must not end the wait.
  * @param {any} v
  */
-const awaiting = (v) => Date.now() < awaited.until && (v?.attempt?.tag !== awaited.tag || v.attempt.run.id === awaited.after) && (v?.latest?.tag !== awaited.tag || !v.runs.length);
+const awaiting = (v) => Date.now() < awaited.until && (awaited.rebuild
+  ? (v?.rebuild?.run?.id ?? null) === awaited.after
+  : (v?.attempt?.tag !== awaited.tag || v.attempt.run.id === awaited.after) && (v?.latest?.tag !== awaited.tag || !v.runs.length));
 
 /** How a repository's release stands: a tag-last attempt running or failed, else its latest release run. @param {any} v */
 const releaseStatus = (v) => v?.attempt?.badge ?? v?.runs[0]?.badge;
@@ -129,7 +133,7 @@ const split = splitPage({
 });
 
 function resetSelection() {
-  awaited = { tag: "", until: 0, after: null };
+  awaited = { tag: "", rebuild: false, until: 0, after: null };
   offeredRetry = "";
   resetForm();
   $("e-tag").textContent = "";
@@ -251,7 +255,7 @@ function renderDetail() {
     return [...hero("Latest release", v.latest ? externalLink(v.latest.url, v.latest.tag) : "None yet", sub, { off: !v.latest }), ...(error ? [el("p", error, "error small")] : [])];
   });
 
-  show($("d-facts"), [repository, Boolean(v), error, releaseStatus(v), v?.attempt?.run.id ?? v?.runs[0]?.id, v?.patch, v?.next?.patch, v?.head, v?.defaultBranch, v?.public, awaitingPromotion(v)], () => {
+  show($("d-facts"), [repository, Boolean(v), error, releaseStatus(v), v?.attempt?.run.id ?? v?.runs[0]?.id, v?.patch, v?.next?.patch, v?.head, v?.defaultBranch, v?.public, v?.rebuild, fresh(), awaiting(v), awaitingPromotion(v)], () => {
     if (!v && error) return [];
     const { facts, fact } = factList();
     if (!v) {
@@ -261,27 +265,35 @@ function renderDetail() {
     }
     // How the latest release went, or a tag-last version on its way or failed; the badge opens that run.
     const run = v.attempt?.run ?? v.runs[0];
-    const went = el("a");
-    if (run) {
-      went.href = runHref(repository, run.id);
-      went.append(badge(releaseStatus(v)));
-    }
-    fact("Release run", [run ? went : "—"]);
+    /** @param {any} item */
+    const runLink = (item, status = item.badge) => {
+      const link = el("a");
+      link.href = runHref(repository, item.id);
+      link.append(badge(status));
+      return link;
+    };
+    fact("Release run", [run ? runLink(run, releaseStatus(v)) : "—"]);
     const patch = !v.patch ? "Off" : v.patch.dueAt ? [el("code", v.next.patch), " ", relativeEl(v.patch.dueAt, true)] : `After ${plural(v.patch.afterDays, "day")}, from the first release`;
     fact("Automatic patch", [patch].flat(), v.patch ? "" : "muted");
     // With a TestFlight Public workflow: how making the latest version public went, and the button while it has not
     // been, or failed. The run's result is GitHub's; Apple's review verdict is in App Store Connect.
+    if (v.rebuild && v.latest) {
+      const parts = /** @type {(Node | string)[]} */ ([el("code", v.rebuild.tag)]);
+      const build = v.rebuild.run;
+      if (build) parts.push(" ", runLink(build));
+      if (v.rebuild.available && !awaiting(v)) {
+        const publish = button("Publish new build", "refresh-cw", () => cut(undefined, true), "quiet");
+        publish.disabled = !fresh();
+        parts.push(" ", publish);
+      }
+      fact("TestFlight build", parts);
+    }
     if (v.public && v.latest) {
       const made = promotion(v);
-      const parts = /** @type {(Node | string)[]} */ ([el("code", v.latest.tag)]);
+      const parts = /** @type {(Node | string)[]} */ ([el("code", publicTag(v))]);
       if (awaitingPromotion(v)) parts.push(" ", el("span", "Waiting for GitHub to start the run…", "muted"));
-      else if (made) {
-        const link = el("a");
-        link.href = runHref(repository, made.run.id);
-        link.append(badge(made.run.badge));
-        parts.push(" ", link);
-      }
-      if (!awaitingPromotion(v) && (!made || made.state === "failed")) parts.push(" ", button("Make public on TestFlight", "globe", () => makePublic(repository, v.latest.tag), "quiet"));
+      else if (made) parts.push(" ", runLink(made.run));
+      if (!v.rebuild?.run?.active && !awaiting(v) && !awaitingPromotion(v) && (!made || made.state === "failed")) parts.push(" ", button("Make public on TestFlight", "globe", () => makePublic(repository, publicTag(v)), "quiet"));
       fact("Public on TestFlight", parts);
     }
     fact(`Head of ${v.defaultBranch}`, [v.head.url ? externalLink(v.head.url, v.head.sha.slice(0, 7)) : el("code", v.head.sha.slice(0, 7)), ...(v.head.committedAt ? [" · ", relativeEl(v.head.committedAt)] : [])]);
@@ -347,7 +359,7 @@ function render() {
 /** Which run lists still need following for the selected release. @param {any} v */
 function progressOf(v) {
   if (!v) return "";
-  const releasing = v.runs.some((/** @type {any} */ r) => r.active) || v.attempt?.state === "running" || awaiting(v);
+  const releasing = v.rebuild?.run?.active || v.runs.some((/** @type {any} */ r) => r.active) || v.attempt?.state === "running" || awaiting(v);
   const promoting = promotion(v)?.run.active || awaitingPromotion(v);
   return releasing && promoting ? "1" : promoting ? "public" : releasing ? "release" : "";
 }
@@ -420,10 +432,10 @@ async function readAll(changes) {
 }
 
 /** Cut the chosen version at `at`, one of the unreleased commits; the head when none is given. @param {any} [at] */
-async function cut(at) {
+async function cut(at, rebuild = false) {
   $("e-tag").textContent = "";
-  const tag = chosenTag();
   const v = view();
+  const tag = rebuild ? v?.rebuild?.tag : chosenTag();
   const repository = split.selected;
   if (!v || !repository || cutting || !fresh()) return;
   if (!tag) {
@@ -435,14 +447,15 @@ async function cut(at) {
   commit.append(el("code", at.sha.slice(0, 7)), ` on ${v.defaultBranch}`, el("span", at.message, "sub"));
   const facts = /** @type {[string, (Node | string)[]][]} */ ([["Repository", [repository]], ["Commit", [commit]]]);
   const dispatch = v.mode === "dispatch";
-  const body = dispatch ? "Starts the release workflow. The tag is created when it succeeds." : "Starts the release workflow. The tag can't be moved afterwards.";
-  if (!(await confirmAction({ title: `Cut ${tag}?`, facts, body, action: `Cut ${tag}` }))) return;
+  const body = rebuild ? "Uploads a new TestFlight build and updates the release notes. The tag stays in place. Public testing is separate." : dispatch ? "Starts the release workflow. The tag is created when it succeeds." : "Starts the release workflow. The tag can't be moved afterwards.";
+  const action = rebuild ? "Publish new build" : `Cut ${tag}`;
+  if (!(await confirmAction({ title: rebuild ? `Publish another build of ${tag}?` : `${action}?`, facts, body, action }))) return;
   cutting = tag;
   syncForm();
   try {
-    const { release } = await api("POST", "/api/releases", { repository, tag, sha: at.sha });
-    notify(dispatch ? `Started the release of ${release.tag} in ${repository}` : `Tagged ${release.tag} in ${repository}`);
-    awaited = { tag: release.tag, until: Date.now() + AWAIT_RUNS_MS, after: v.attempt?.tag === release.tag ? v.attempt.run.id : null };
+    const { release } = await api("POST", rebuild ? "/api/releases/rebuild" : "/api/releases", { repository, tag, sha: at.sha });
+    notify(rebuild ? `Started a new TestFlight build of ${tag} in ${repository}` : dispatch ? `Started the release of ${release.tag} in ${repository}` : `Tagged ${release.tag} in ${repository}`);
+    awaited = { tag: release.tag, rebuild, until: Date.now() + AWAIT_RUNS_MS, after: rebuild ? (v.rebuild.run?.id ?? null) : v.attempt?.tag === release.tag ? v.attempt.run.id : null };
     resetForm();
   } catch (err) {
     const fields = /** @type {any} */ (err).data?.fields;
@@ -459,7 +472,7 @@ async function makePublic(repository, tag) {
   const facts = /** @type {[string, (Node | string)[]][]} */ ([["Repository", [repository]], ["Version", [el("code", tag)]]]);
   const body = "Starts the TestFlight Public workflow, which sends this build to public testers. Apple's review verdict shows in App Store Connect, not here.";
   if (!(await confirmAction({ title: `Make ${tag} public?`, facts, body, action: "Make public" }))) return;
-  const after = views[repository]?.latest?.tag === tag ? (promotion(views[repository])?.run.id ?? null) : null;
+  const after = publicTag(views[repository]) === tag ? (promotion(views[repository])?.run.id ?? null) : null;
   try {
     await api("POST", "/api/releases/public", { repository, tag });
     notify(`Started making ${tag} public on TestFlight in ${repository}`);

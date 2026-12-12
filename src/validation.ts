@@ -168,11 +168,11 @@ export function compareVersions(a: Version, b: Version): number {
 }
 
 /** The highest release tag among `tags`, or null. */
-export function latestRelease(tags: string[]): string | null {
+export function latestRelease(tags: string[], stableOnly = false): string | null {
   let best: { tag: string; v: Version } | null = null;
   for (const tag of tags) {
     const v = parseVersion(tag);
-    if (v && (!best || compareVersions(v, best.v) > 0)) best = { tag, v };
+    if (v && (!stableOnly || !v.pre.length) && (!best || compareVersions(v, best.v) > 0)) best = { tag, v };
   }
   return best?.tag ?? null;
 }

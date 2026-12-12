@@ -47,6 +47,11 @@ export const TAG_LAST_RELEASE: FakeWorkflow = {
   path: ".github/workflows/release.yml",
   content: "name: Release\nrun-name: Release ${{ inputs.tag }}\non:\n  workflow_dispatch:\n    inputs:\n      tag: { required: true, type: string }\n      sha: { required: true, type: string }\n",
 };
+export const REBUILD_RELEASE: FakeWorkflow = {
+  ...TAG_LAST_RELEASE,
+  content: TAG_LAST_RELEASE.content!.replace("run-name: Release", "run-name: ${{ inputs.rebuild && 'Rebuild' || 'Release' }}") +
+    "      rebuild: { type: boolean, default: false }\n",
+};
 /** The workflow that makes a shipped TestFlight build public, by the same contract: dispatched with the version's tag. */
 export const TESTFLIGHT_PUBLIC: FakeWorkflow = {
   name: "TestFlight Public",
@@ -221,7 +226,7 @@ export class FakeGitHub {
     // A branch name longer than a list row, as dependency bots make them.
     done(site, "ci.yml", "pull_request", "fast-update/ghcr.io-example-org-github-scheduler-1.x", "success", 25);
 
-    this.setWorkflows(cli, [DEMO_WORKFLOWS[0]!, TAG_LAST_RELEASE, DEMO_WORKFLOWS[2]!, TESTFLIGHT_PUBLIC]);
+    this.setWorkflows(cli, [DEMO_WORKFLOWS[0]!, REBUILD_RELEASE, DEMO_WORKFLOWS[2]!, TESTFLIGHT_PUBLIC]);
     headAt(cli, 3 * 24 * 60);
     this.setRefs(cli, { defaultBranch: "main", branches: ["main"], tags: ["v0.4.0"] });
     const release = (tag: string, conclusion: string, minutes: number) =>
@@ -364,7 +369,7 @@ export class FakeGitHub {
   private runName(run: FakeRun): string | null {
     const content = this.workflowOf(run)?.content;
     const name = content ? (Bun.YAML.parse(content) as { "run-name"?: unknown } | null)?.["run-name"] : undefined;
-    return typeof name === "string" ? name.replace(/\$\{\{\s*inputs\.(\w+)\s*\}\}/g, (_, key: string) => String(run.inputs[key] ?? "")) : null;
+    return typeof name === "string" ? name.replace("${{ inputs.rebuild && 'Rebuild' || 'Release' }}", String(run.inputs.rebuild) === "true" ? "Rebuild" : "Release").replace(/\$\{\{\s*inputs\.(\w+)\s*\}\}/g, (_, key: string) => String(run.inputs[key] ?? "")) : null;
   }
 
   private reposOf(installation: number): string[] {

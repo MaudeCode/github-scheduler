@@ -7,7 +7,7 @@ import { GitHubClient, GitHubError, LOG_LIMIT_BYTES, type WorkflowRun } from "./
 import { Logger } from "./log";
 import { createMcp } from "./mcp";
 import { CALLBACK_PATH, Oidc } from "./oidc";
-import { OUTCOMES, jobView, occurrenceViews, promotionRunTag, promotionView, releaseAttempt, releaseRunTag, runView, scheduleView, scheduleViews, tokenView, webhookView, type Outcome } from "./projection";
+import { OUTCOMES, jobView, occurrenceViews, promotionRunTag, promotionView, rebuildRunTag, releaseAttempt, releaseRunTag, runView, scheduleView, scheduleViews, tokenView, webhookView, type Outcome } from "./projection";
 import { TIME_ZONES, occurrences, parseCron, runsCloserThan } from "./cron";
 import { CowtailNotifier } from "./notify";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
@@ -146,6 +146,7 @@ export const TOKEN_ROUTES = new Set([
   "GET releases",
   "POST releases",
   "POST releases/public",
+  "POST releases/rebuild",
   "GET release-repositories",
   "POST release-repositories",
 ]);
@@ -331,7 +332,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   // reads can opt into reuse. The ordinary API, release decisions and automatic patch checks stay fresh.
   async function releaseSnapshot(repository: string) {
     const { tags, ...state } = await fromGitHub("the repository's releases", () => github.releaseState(repository));
-    return { state, latest: latestRelease(tags) };
+    return { state, latest: latestRelease(tags), stable: state.rebuild ? latestRelease(tags, true) : null };
   }
 
   async function compareRelease(repository: string, { state, latest }: Awaited<ReturnType<typeof releaseSnapshot>>) {
@@ -377,7 +378,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
 
   async function readRelease(repository: string, entry: ReleaseInputs, progress: string | null) {
     const snapshot = await entry.snapshot;
-    const { state, latest } = snapshot;
+    const { state, latest, stable } = snapshot;
     const [comparison, runs, released, promotions] = await Promise.all([
       entry.comparison ??= compareRelease(repository, snapshot),
       progress === "public" && entry.runs ? entry.runs : state.workflow
@@ -393,8 +394,20 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       entry.runs = runs;
       entry.promotions = promotions;
     }
+    const builds = stable ? runs.filter((r) => rebuildRunTag(r) === stable) : null;
+    const processed = builds?.find((r) => r.conclusion === "success");
+    // Public review belongs to a specific build. An older promotion cannot cover a replacement.
+    const currentPromotions = processed ? promotions.filter((r) => promotionRunTag(r) !== stable || r.id > processed.id) : promotions;
+    const publicTag = processed ? stable : latest;
     const patchAfterDays = store.patchAfterDays(repository);
     const view = {
+      rebuild: builds && {
+        tag: stable,
+        publicTag,
+        available: (stable !== latest || Boolean(comparison.unreleased)) && processed?.headSha !== state.head.sha &&
+          !runs.some((r) => r.status !== "completed") && !promotions.some((r) => r.status !== "completed"),
+        run: builds[0] ? runView(builds[0], repository) : null,
+      },
       repository,
       mode: state.workflow ? ("dispatch" as const) : ("tag" as const),
       attempt,
@@ -406,17 +419,18 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       // The operator's automatic patch release: the days allowed without one, and when the next is due. A repository
       // with no release yet has nothing to patch, so none is due.
       patch: patchAfterDays && { afterDays: patchAfterDays, dueAt: released === null ? null : new Date(released + patchAfterDays * DAY).toISOString() },
-      runs: (state.workflow ? runs.filter((r) => latest !== null && releaseRunTag(r) === latest) : runs).map((r) => runView(r, repository)),
+      runs: (state.workflow ? runs.filter((r) => latest !== null && (releaseRunTag(r) === latest || rebuildRunTag(r) === latest)) : runs).map((r) => runView(r, repository)),
       // Making the shipped version's TestFlight build public, when the repository has the workflow for it: the newest
       // run for the version the page shows.
       public: state.publicWorkflow && {
         workflow: state.publicWorkflow,
-        runs: [latest && promotionView(promotions, latest, repository)].filter((p) => p !== null),
+        runs: [publicTag && promotionView(currentPromotions, publicTag, repository)].filter((p) => p !== null),
       },
     };
     if (releaseInputs.get(repository) === entry) {
       const active = entry.active = new Map<number, "release" | "public">();
       for (const run of view.runs) if (run.active) active.set(run.id, "release");
+      if (view.rebuild?.run?.active) active.set(view.rebuild.run.id, "release");
       if (attempt?.run.active) active.set(attempt.run.id, "release");
       if (view.public) for (const p of view.public.runs) if (p && p.run.active) active.set(p.run.id, "public");
       remember("release", repository, view);
@@ -439,13 +453,19 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
    * Safe to retry: a tag already at that commit is the same release. Versions only go up. A repository releasing by tag gets the tag, which starts
    * its tag-triggered workflow; one releasing by dispatch gets its release workflow started, which tags last.
    */
-  async function cutRelease(principal: Principal, { repository, tag, sha }: ReleaseFields): Promise<Response> {
+  async function cutRelease(principal: Principal, { repository, tag, sha }: ReleaseFields, rebuild = false): Promise<Response> {
     github.invalidateReads(repository);
     const [existing, state] = await Promise.all([
       fromGitHub("the tag", () => github.taggedCommit(repository, tag)),
       fromGitHub("the repository's releases", () => github.releaseState(repository)),
     ]);
     const release = { repository, tag, sha, tagUrl: `${state.htmlUrl}/releases/tag/${encodeURIComponent(tag)}` };
+    if (rebuild) {
+      if (!state.workflow || !state.rebuild) throw new HttpError(422, { error: "The release workflow does not support TestFlight rebuilds" });
+      if (!existing || tag !== latestRelease(state.tags, true)) throw new HttpError(422, { error: "Choose the latest stable release" });
+      if (sha !== state.head.sha || sha === existing) throw new HttpError(409, { error: "Refresh and select a newer default branch head" });
+      return dispatchRelease(principal, release, state.workflow, state.defaultBranch, true);
+    }
     const alreadyAt = (commit: string) => new HttpError(409, { error: `${tag} already exists at ${commit.slice(0, 7)}`, fields: { tag: `${tag} already exists` } });
     if (existing !== null) {
       if (existing === sha) return json({ release });
@@ -511,18 +531,18 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
    * Start a dispatch repository's release workflow with the version and commit; the workflow creates the tag when it
    * succeeds. While that version's run is queued or running, cutting it again returns that run and starts nothing.
    */
-  async function dispatchRelease(principal: Principal, release: ReleaseFields & { tagUrl: string }, workflow: string, branch: string): Promise<Response> {
+  async function dispatchRelease(principal: Principal, release: ReleaseFields & { tagUrl: string }, workflow: string, branch: string, rebuild = false): Promise<Response> {
     const { repository, tag, sha } = release;
     const started = await dispatchOnce({
       repository,
       workflow,
       branch,
       tag,
-      inputs: { tag, sha },
+      inputs: rebuild ? { tag, sha, rebuild: "true" } : { tag, sha },
       sha,
-      runTag: releaseRunTag,
+      runTag: rebuild ? rebuildRunTag : releaseRunTag,
       // A run still going, or one that succeeded and whose tag is about to show. Only a failure is retried.
-      standing: (runs) => runs.find((r) => r.status !== "completed") ?? runs.find((r) => r.conclusion === "success"),
+      standing: (runs) => runs.find((r) => r.status !== "completed") ?? runs.find((r) => r.conclusion === "success" && (!rebuild || r.headSha === sha)),
       what: "a release workflow",
       again: "Cutting it again",
     });
@@ -598,7 +618,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       github.invalidateReads(repository);
       const runs = (await releaseRuns(repository, workflow)).filter((r) => o.runTag(r) === tag);
       const standing = o.standing(runs);
-      const key = `${repository} ${workflow} ${tag}`;
+      const key = `${repository} ${workflow} ${tag} ${o.inputs.rebuild ?? ""}`;
       const started = startedReleases.get(key);
       // A run is on the branch's head whatever commit it releases, so the commit is the one this process started it
       // for: the run GitHub named, or, when its answer was lost, the one that was not listed before the start. A run
@@ -1120,14 +1140,15 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       }
     }
 
-    if (resource === "releases" && parts.length === 1 && (method === "GET" || method === "POST")) {
+    const rebuild = rawId === "rebuild" && parts.length === 2 && method === "POST";
+    if (resource === "releases" && (rebuild || (parts.length === 1 && (method === "GET" || method === "POST")))) {
       if (method === "GET") return json(await releaseView(await repositoryFor(principal, "release", url), url.searchParams.get("progress")));
       authorize(principal, "release");
       const body = await readJson(req);
       const repository = await bodyRepository(principal, body);
       const v = validateRelease(body, () => repository);
       if (!v.ok) return json({ error: "Invalid release", fields: v.errors }, 400);
-      return cutRelease(principal, v.value);
+      return cutRelease(principal, v.value, rebuild);
     }
 
     if (resource === "releases" && rawId === "public" && parts.length === 2 && method === "POST") {

@@ -220,6 +220,7 @@ All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's ses
 | `PUT /api/release-repositories?repository=` | Set its [automatic patch release](#automatic-patch-releases). Body `{patchAfterDays}`: whole days from 1 to 3650, or `null` for off. Returns `{repository, patchAfterDays}`; `404` when it is not on the list. Operator only. |
 | `DELETE /api/release-repositories?repository=` | Take one off. Returns the list. Operator only. |
 | `POST /api/releases` | Cut a release. Body `{repository, tag, sha}`: `sha` must be the current head, and `tag` a version after the latest. `201` with `{release: {repository, tag, sha, tagUrl}}`; a retry of a release that exists returns `200`. For a dispatch repository it starts the release workflow instead: `202` with the `release` and its `run` (`id`, `htmlUrl`, or `null` when GitHub did not say), or `200` with the run already going for that version. |
+| `POST /api/releases/rebuild` | Publish another TestFlight build using `{repository, tag, sha}` with release permission. Returns the release and run, or rejects an unsupported workflow or stale head. |
 | `POST /api/releases/public` | [Make a shipped version public on TestFlight](#making-a-release-public-on-testflight). Body `{repository, tag}`: the repository must be on the Releases page and have the TestFlight Public workflow, and `tag` an existing `vX.Y.Z` release tag of it; otherwise `422` (`404` when it is not on the page). `202` with `{promotion: {repository, tag, run}}` (`run` is `{id, htmlUrl}`, or `null` when GitHub did not say), or `200` with the run already queued or running for that version. An API token needs `release`. |
 | `GET /api/tokens` | Unrevoked API tokens. Operator only, like every `/api/tokens` route. |
 | `POST /api/tokens` | Issue a token. Returns `{token, secret}`. |
@@ -328,6 +329,7 @@ Lowering a limit doesn't change existing schedules, which keep running. It appli
 | `get_job_log(id, repository)` | `GET /api/jobs/:id/log` |
 | `get_release(repository)` | `GET /api/releases` |
 | `cut_release(repository, tag, sha)` | `POST /api/releases` |
+| `rebuild_release(repository, tag, sha)` | `POST /api/releases/rebuild` |
 | `make_release_public(repository, tag)` | `POST /api/releases/public` |
 | `list_release_repositories` | `GET /api/release-repositories` |
 | `add_release_repository(repository, patchAfterDays?)` | `POST /api/release-repositories` |
@@ -385,6 +387,12 @@ The page chooses a bump from the commits since the latest release, read as [Conv
 A repository can instead follow the tag-last contract (`RELEASES.md` in the public `MaudeCode/.github` repository): its release workflow is dispatched with the version and commit, and creates the tag itself as its last step, so a release that fails leaves no tag and the same version is released again. Scheduler tells the two kinds apart from the default branch's workflow files, with nothing to configure: a repository releases by dispatch when `.github/workflows/release.yml` has a `workflow_dispatch` trigger with inputs `tag` and `sha`, or, when there is no `release.yml`, when a workflow whose `name` is `Release` does. Any other repository releases by tag as above.
 
 For such a repository the version checks apply (a version tag, after the latest), and the commit is the head or any commit since the latest release: on the page, each unreleased commit has a "Release" button beside it. The release stays on that commit whatever is merged afterwards, and the workflow's preflight is what refuses a commit that cannot be released. Scheduler then dispatches the release workflow on the default branch with inputs `{tag, sha}`, with the same `actions: write` token schedules use. It never creates the tag. A version's runs are the release workflow's runs titled exactly `Release <tag>`, which the contract's `run-name` gives them. While one of them is queued or running, cutting that version again returns it and starts nothing; after it failed, cutting it again starts a new run. The page shows a version in progress or failed with its run, and offers a failed version first ("Retry"), beside the usual next versions.
+
+### Publish new build
+
+A dispatch release workflow opts in with a boolean `rebuild` input defaulting to false. The Releases page offers **Publish new build** for the latest stable release with a newer default branch head. Confirm the version and commit before upload. The workflow receives the existing tag, the full head SHA and `rebuild=true`. It checks Apple still accepts builds and records the processed build without moving the tag. Public testing is separate.
+
+`get_release` reports `rebuild.tag`, `rebuild.available` and the latest `rebuild.run` for supported stable releases. Runs titled `Rebuild <tag>` appear alongside ordinary release runs. An active run or a successful rebuild of the same commit is reused. Once a replacement succeeds, the previous build's promotion no longer counts. `rebuild.publicTag` identifies the version offered for public testing, including when a newer prerelease exists.
 
 ### Making a release public on TestFlight
 
