@@ -142,6 +142,25 @@ try {
       } finally {
         await live.close();
       }
+      // Filtering a list while its selected schedule stays visible leaves the detail intact.
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(origin + "/?schedule=" + schedule.id);
+      await page.locator("#detail .timeline .row, #detail .timeline li:not(.skeleton)").first().waitFor();
+      const detailReads = [];
+      const watchDetail = request => {
+        const path = new URL(request.url()).pathname;
+        if (path === "/api/cron-preview" || path === "/api/occurrences") detailReads.push(path);
+      };
+      page.on("request", watchDetail);
+      await page.locator("#detail h2").first().evaluate(node => node.dataset.kept = "1");
+      await page.locator("#schedule-filter-button").click();
+      await page.locator("#schedule-q").fill("Talaria");
+      await page.locator("#schedule-q").fill("Talaria Nightly");
+      await page.keyboard.press("Escape");
+      await page.locator("#schedule-list a").first().waitFor();
+      page.off("request", watchDetail);
+      assert.equal(await page.locator('#detail h2[data-kept="1"]').count(), 1, "filtering preserves the selected detail");
+      assert.deepEqual(detailReads, [], "local filtering needs no preview or history reads");
       // The count stays exact even when the comparison is too large to list.
       {
         const repository = "acme-labs/docs";
