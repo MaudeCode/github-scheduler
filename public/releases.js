@@ -38,6 +38,8 @@ let inventoryAt = 0;
 let views = recallAnswer(KEPT) ?? {};
 /** When this visit read each repository, or why it couldn't. @type {Map<string, { at: number, error?: string }>} */
 const read = new Map();
+/** Only the most recent request for a still-listed repository may commit. @type {Map<string, symbol>} */
+const loading = new Map();
 /** The tag just cut, whose runs are awaited until `until`, and the tag being cut right now. */
 /** `after` is the failed attempt a retry replaces: still seeing that run is not the new one arriving. */
 let awaited = { tag: "", until: 0, after: /** @type {number | null} */ (null) };
@@ -342,13 +344,21 @@ function progressOf(v) {
 
 /** Read one repository's release state and show it. @param {string} repository */
 async function load(repository, progress = "") {
+  const request = Symbol();
+  loading.set(repository, request);
+  const current = () => loading.get(repository) === request && repositories.includes(repository);
   try {
     const query = new URLSearchParams({ repository });
     if (progress) query.set("progress", progress);
-    views[repository] = await api("GET", `/api/releases?${query}`);
+    const result = await api("GET", `/api/releases?${query}`);
+    if (!current()) return;
+    views[repository] = result;
     read.set(repository, { at: Date.now() });
   } catch (err) {
+    if (!current()) return;
     read.set(repository, { at: Date.now(), error: /** @type {Error} */ (err).message });
+  } finally {
+    if (loading.get(repository) === request) loading.delete(repository);
   }
   // Only listed repositories are kept, so a removed one doesn't linger.
   keepAnswer(KEPT, Object.fromEntries(repositories.filter((r) => views[r]).map((r) => [r, views[r]])));
@@ -363,18 +373,32 @@ async function readAll(changes) {
   if (!changes || changes.some((c) => c.resource === "releases") || (poll && Date.now() - inventoryAt >= ROW_FRESH_MS)) {
     ({ repositories } = await api("GET", "/api/release-repositories"));
     inventoryAt = Date.now();
+    const listed = new Set(repositories);
+    for (const r of [...Object.keys(views), ...loading.keys(), ...read.keys()]) {
+      if (listed.has(r)) continue;
+      delete views[r];
+      loading.delete(r);
+      read.delete(r);
+    }
     if (settle()) resetSelection();
     split.render();
   }
   const due = repositories.filter((r) => {
     if (r === split.selected && r !== previous) return true;
-    if (changes && !changes.some((c) => !c.repository || sameName(c.repository, r))) return false;
-    return r === split.selected || Date.now() - (read.get(r)?.at ?? 0) > ROW_FRESH_MS;
+    // A targeted invalidation supersedes the normal row lifetime, including in list-only mode.
+    if (changes?.some((c) => c.repository && sameName(c.repository, r))) return true;
+    if (changes && !changes.some((c) => !c.repository)) return false;
+    return r === split.selected || Boolean(read.get(r)?.error) || Date.now() - (read.get(r)?.at ?? 0) > ROW_FRESH_MS;
   });
   // A just-cut tag must become visible before progress reads can reuse its snapshot.
   const progress = poll && previous === split.selected && fresh() && !awaiting(view()) ? progressOf(view()) : "";
   await Promise.all(due.map((r) => load(r, r === split.selected ? progress : "")));
-  return Boolean(progressOf(view()));
+  if (settle()) {
+    resetSelection();
+    split.render();
+    if (split.selected && !due.includes(split.selected)) await load(split.selected);
+  }
+  return Boolean(progressOf(view())) || repositories.some((r) => read.get(r)?.error);
 }
 
 /** Cut the chosen version at `at`, one of the unreleased commits; the head when none is given. @param {any} [at] */
