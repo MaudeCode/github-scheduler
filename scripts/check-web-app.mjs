@@ -94,6 +94,19 @@ try {
       } finally {
         await live.close();
       }
+      // The count stays exact even when the comparison is too large to list.
+      {
+        const repository = "acme-labs/docs";
+        await h.call("POST", "/api/release-repositories", { repository });
+        await page.goto(origin + "/releases?repository=" + repository);
+        const block = page.locator("#d-commits");
+        await block.getByText("Unreleased · 251", { exact: true }).waitFor();
+        const compare = block.getByRole("link", { name: "Compare on GitHub" });
+        assert.equal(await compare.getAttribute("href"), (await h.call("GET", "/api/releases?repository=" + repository)).body.compareUrl);
+        assert.doesNotMatch(await block.innerText(), /Nothing since/);
+        assert.match(await block.innerText(), /too many commits/i);
+        await h.call("DELETE", "/api/release-repositories?repository=" + repository);
+      }
       await checkDuo(context, origin, sizes, out, engine);
       for (const [width, height] of sizes) {
         await page.setViewportSize({ width, height });
@@ -523,21 +536,25 @@ try {
         await page.locator("#d-runs h3", { hasText: "v0.5.0 failed" }).waitFor({ timeout: 25_000 });
         console.log(`${engine}: a repository is added, a release is cut from the page and its run is followed, and a failed tag-last version is started again`);
       }
-      await page.goto(origin + "/");
       {
         // A page in the background gives up its event stream, so tabs behind the front one hold no connection
         // (a browser allows a site six over HTTP/1.1), and takes one again when it is shown.
         let streams = 0;
-        const count = request => void (new URL(request.url()).pathname === "/api/events" && streams++);
+        const isStream = request => new URL(request.url()).pathname === "/api/events";
+        const count = request => void (isStream(request) && streams++);
         page.on("request", count);
+        // Navigation can finish before the initial EventSource request reaches Playwright.
+        await Promise.all([page.waitForRequest(isStream), page.goto(origin + "/")]);
+        assert.equal(streams, 1, `${engine}: opening the page starts one stream`);
+        const reopened = page.waitForRequest(isStream, { timeout: 1_000 });
         await page.evaluate(() => {
           for (const hidden of [true, false]) {
             Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
             document.dispatchEvent(new Event("visibilitychange"));
           }
         });
-        for (let i = 0; i < 20 && !streams; i++) await page.waitForTimeout(50);
-        assert.equal(streams, 1, `${engine}: a page shown again opens a new event stream, having closed its old one`);
+        await reopened;
+        assert.equal(streams, 2, `${engine}: a page shown again opens a new event stream, having closed its old one`);
         page.off("request", count);
       }
       await page.locator("#new-schedule").click();
