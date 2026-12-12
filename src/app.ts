@@ -1322,7 +1322,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       const code = (err as { code?: unknown }).code;
       log.warn("OIDC provider unavailable", { error: typeof code === "string" ? code : (err as Error).name });
       const res = await page("login", 502, "Pocket ID is unavailable. Sign in with the operator token.");
-      if (options.silent) res.headers.append("Set-Cookie", auth.ssoCookie(false));
+      // Ends automatic sign-in here, so the next page shows this choice instead of trying again.
+      res.headers.append("Set-Cookie", auth.ssoCookie(false));
       return res;
     }
   }
@@ -1350,6 +1351,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       const keep = file !== path && RELEASE.test(config.version);
       return new Response(Bun.file(join(PUBLIC_DIR, file.slice(1))), { headers: { "Content-Type": type, "Cache-Control": keep ? "public, max-age=31536000, immutable" : "no-cache" } });
     }
+    // The manual-login URL: both ways to sign in, without starting single sign-on.
+    if (method === "GET" && path === "/login") return page("login");
     if (method === "POST" && path === "/login") {
       const form = await req.formData().catch(() => null);
       const token = form?.get("token");
@@ -1380,9 +1383,11 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     if (method === "GET" && path === CALLBACK_PATH && oidc) {
       const result = await oidc.complete(req);
       if (!result.ok) {
+        // A silent attempt gets one interactive sign-in; that attempt is never silent, so it cannot lead to another.
+        if (result.interactive !== undefined) return beginOidc({ returnTo: result.interactive });
         const res = await page("login", result.status, result.message);
         res.headers.append("Set-Cookie", oidc.clearLoginCookie());
-        if (result.silent) res.headers.append("Set-Cookie", auth.ssoCookie(false));
+        res.headers.append("Set-Cookie", auth.ssoCookie(false));
         return res;
       }
       if (result.nativeChallenge) {
@@ -1409,14 +1414,15 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     if (signedInPage) {
       // An API token can't load a page, only the operator can.
       if ((await auth.authenticate(req))?.kind !== "operator") {
-        if (oidc && auth.prefersSso(req) && !req.headers.get("user-agent")?.includes("SchedulerDuo/")) return beginOidc({ silent: true, returnTo: url.pathname + url.search });
+        // Single sign-on starts by itself unless this browser chose manual login; the phone app signs in natively.
+        if (oidc && auth.signInChoice(req) !== "manual" && !req.headers.get("user-agent")?.includes("SchedulerDuo/")) return beginOidc({ silent: true, returnTo: url.pathname + url.search });
         return page("login");
       }
       const identity = auth.identity(req) ?? { method: "token" };
       const firstView = { session: sessionView(identity), version: config.version, revision, page: signedInPage.name, ...signedInPage.data(url) };
       const res = await page(signedInPage.name, 200, undefined, firstView, header(path, firstView.session));
       // Existing OIDC sessions acquire the recovery hint without another sign-in after an upgrade.
-      if (identity.method === "oidc" && !auth.prefersSso(req)) res.headers.append("Set-Cookie", auth.ssoCookie(true));
+      if (identity.method === "oidc" && auth.signInChoice(req) !== "sso") res.headers.append("Set-Cookie", auth.ssoCookie(true));
       return res;
     }
     if (path === "/mcp") {

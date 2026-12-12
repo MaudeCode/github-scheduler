@@ -45,7 +45,8 @@ try {
       page.on("pageerror", error => cutOff.test(error.message) || errors.push(`${new URL(page.url()).pathname}: ${error.message}`));
       // Hold the real event stream pending: return must refresh even before it reconnects.
       await page.route("**/api/events*", () => {});
-      await page.goto(origin);
+      // With Pocket ID configured a fresh browser goes to the provider; the manual-login URL keeps the operator token.
+      await page.goto(origin + "/login");
       await page.locator("#token").fill(OPERATOR_TOKEN);
       await Promise.all([page.waitForURL(origin + "/"), page.getByRole("button", { name: "Sign in", exact: true }).click()]);
       // Every page in the navigation is checked, and every page under a section's tabs, so a new page is covered the day it is added.
@@ -894,11 +895,21 @@ try {
         await page.screenshot({ path: `${out}/${engine}-${width}-sso-restored.png` });
       }
       idp.autoApproveAs = undefined;
+      // A fresh browser whose provider session ended: the silent check asks for login, and one interactive sign-in returns to the page.
+      idp.signInAs = { sub: "user-ada", name: "Ada", groups: ["admins"] };
+      await page.goto("about:blank");
+      await context.clearCookies();
+      await page.goto(origin + "/runs?repository=example-org%2Fapi");
+      await page.locator("#first-view").waitFor({ state: "attached" });
+      assert.equal(page.url(), origin + "/runs?repository=example-org%2Fapi", "A fresh visit must sign in and return to the requested page");
+      await page.screenshot({ path: `${out}/${engine}-sso-fresh-visit.png` });
+      idp.signInAs = undefined;
+      // The provider session has ended and the person cancels the interactive sign-in.
       await page.goto("about:blank");
       await context.clearCookies({ name: "gs_session" });
       await page.goto(origin + "/history");
       await page.locator('form[action="/login"]').waitFor();
-      assert(!(await context.cookies(origin)).some(cookie => cookie.name === "gs_sso"), "Provider denial must clear automatic recovery");
+      assert.equal((await context.cookies(origin)).find(cookie => cookie.name === "gs_sso")?.value, "0", "A cancelled sign-in must stop automatic sign-in");
       await page.reload();
       await page.locator('form[action="/login"]').waitFor();
       assert.equal(new URL(page.url()).origin, origin, "Provider denial must not loop back to the provider");
@@ -917,7 +928,7 @@ try {
       await page.goto(origin + "/");
       await page.locator('form[action="/login"]').waitFor();
       assert.deepEqual(errors, [], "No browser errors during SSO recovery");
-      console.log(`${engine}: active provider restores the page; expired provider and explicit logout stay signed out`);
+      console.log(`${engine}: a fresh visit signs in through the provider; an active provider restores the page; a cancelled sign-in and explicit logout stay signed out`);
     } catch (error) {
       if (page) {
         await page.screenshot({ path: `${out}/${engine}-failed.png` }).catch(() => {});

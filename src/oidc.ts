@@ -14,7 +14,8 @@ type Pending = { state: string; nonce: string; verifier: string; createdAt: numb
 
 export type OidcResult =
   | { ok: true; identity: Extract<Identity, { method: "oidc" }>; returnTo: string; provider?: ProviderSession; nativeChallenge?: string }
-  | { ok: false; status: 401 | 403; message: string; silent: boolean };
+  /** `interactive` is where a silent sign-in the provider answered with login_required should return after one interactive sign-in. */
+  | { ok: false; status: 401 | 403; message: string; interactive?: string };
 
 /**
  * OpenID Connect sign-in (authorization code with PKCE) through openid-client, which owns
@@ -126,7 +127,7 @@ export class Oidc {
     if (id) this.pending.delete(id);
     const fail = (reason: string, status: 401 | 403 = 401, message = "Sign-in failed. Start again."): OidcResult => {
       this.log.warn("Sign-in", { method: "oidc", outcome: "rejected", reason });
-      return { ok: false, status, message, silent: pending?.silent ?? false };
+      return { ok: false, status, message };
     };
     if (!pending) return fail("missing or used login state");
     if (this.now() - pending.createdAt > LOGIN_TTL_MS) return fail("login state expired", 401, "Sign-in expired. Start again.");
@@ -156,6 +157,10 @@ export class Oidc {
         };
       }
     } catch (err) {
+      if (pending.silent && err instanceof client.AuthorizationResponseError && err.error === "login_required") {
+        this.log.info("Sign-in", { method: "oidc", outcome: "login required" });
+        return { ok: false, status: 401, message: "Sign-in failed. Start again.", interactive: pending.returnTo };
+      }
       // Error codes only: messages and causes can echo provider responses.
       const code = (err as { code?: unknown }).code;
       return fail(typeof code === "string" ? code : (err as Error).name || "error");
@@ -165,7 +170,7 @@ export class Oidc {
     const groups = Array.isArray(claims.groups) ? claims.groups.filter((g): g is string => typeof g === "string") : [];
     if (!groups.some((g) => this.settings.allowedGroups.includes(g))) {
       this.log.warn("Sign-in", { method: "oidc", outcome: "not allowed", subject: claims.sub });
-      return { ok: false, status: 403, message: "Your account is not allowed to use GitHub Scheduler.", silent: pending.silent };
+      return { ok: false, status: 403, message: "Your account is not allowed to use GitHub Scheduler." };
     }
     const label = [claims.name, claims.preferred_username, claims.email].find((v): v is string => typeof v === "string" && v.length > 0);
     this.log.info("Sign-in", { method: "oidc", outcome: "accepted", subject: claims.sub });
