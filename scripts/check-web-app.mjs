@@ -119,6 +119,18 @@ try {
         await live.goto(origin + "/releases?repository=acme-labs/site");
         await live.locator("#cut-button:not([disabled])").waitFor();
         await live.locator("#release-list a", { hasText: "v0.4.0" }).waitFor();
+        const releasesRead = [];
+        live.on("request", request => {
+          const url = new URL(request.url());
+          if (url.pathname === "/api/releases") releasesRead.push(url.searchParams.get("repository"));
+        });
+        const patch = patchAfterDays => h.call("PUT", "/api/release-repositories?repository=acme-labs/cli", { patchAfterDays });
+        const marker = live.locator('#release-list .mark[title="Automatic patch after 35 days"]');
+        await patch(35);
+        await marker.waitFor();
+        assert.deepEqual(releasesRead, ["acme-labs/cli"], "only the changed background row loads");
+        await patch(null);
+        await marker.waitFor({ state: "detached" });
         const fallback = live.waitForResponse(r => {
           const url = new URL(r.url());
           return url.pathname === "/api/releases" && url.searchParams.get("repository") === "acme-labs/cli";

@@ -346,7 +346,7 @@ Concurrent requests for the same runs or jobs share a GitHub read while it is in
 
 ## Webhook
 
-Without it, open pages learn of GitHub's changes by reading again every 10 seconds. With it, the GitHub App tells Scheduler the moment a workflow run or job is queued, starts, waits for approval or finishes, and the Runs and Releases pages can refresh the affected repository without reloading unrelated pages. A delivery also drops the cached runs of its repository, so the list across all repositories is current too.
+Without it, open pages learn of GitHub's changes by reading again every 10 seconds. With it, the GitHub App tells Scheduler the moment a workflow run or job is queued, starts, waits for approval or finishes, and the Runs and Releases pages can refresh the affected repository without reloading unrelated pages. A delivery refreshes the affected release row even when it is unselected or the phone is showing only the list. A delivery also drops the cached runs of its repository, so the list across all repositories is current too.
 
 Set it up from **Settings → Webhook** (`/webhook`):
 
