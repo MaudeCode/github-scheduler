@@ -107,6 +107,23 @@ try {
         assert.match(await block.innerText(), /too many commits/i);
         await h.call("DELETE", "/api/release-repositories?repository=" + repository);
       }
+      // Changing detail inside a current list should never fetch that list again.
+      await page.setViewportSize({ width: 382, height: 580 });
+      await Promise.all([page.waitForResponse(r => new URL(r.url()).pathname === "/api/runs"), page.goto(origin + "/runs?repository=example-org/api")]);
+      const row = page.locator("#run-list a", { hasText: "CI on main" }).first();
+      const runPath = "/api/runs/" + new URL(await row.getAttribute("href"), origin).searchParams.get("run");
+      const runReads = [];
+      const record = r => {
+        const path = new URL(r.url()).pathname;
+        if (path.startsWith("/api/runs")) runReads.push(path);
+      };
+      page.on("request", record);
+      await row.click();
+      await page.locator("#detail .job").first().waitFor();
+      await page.getByRole("button", { name: "Back to runs", exact: true }).click();
+      await row.waitFor();
+      page.off("request", record);
+      assert.deepEqual(runReads, [runPath], "only the selected run is requested on the round trip");
       await checkDuo(context, origin, sizes, out, engine);
       for (const [width, height] of sizes) {
         await page.setViewportSize({ width, height });

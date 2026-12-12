@@ -19,6 +19,8 @@ let repository = "";
 let unavailable = [];
 /** The listed runs; null until a read, or the list kept from the last visit, says what they are. @type {any[] | null} */
 let runs = null;
+// A kept first paint cannot substitute for this visit's list read.
+let listCurrent = false;
 /** The chosen run, or why it could not be read. Its jobs are null until they arrive. @type {{ run: any, jobs: any[] | null } | { error: string } | null} */
 let detail = null;
 /** Runs read this visit, so choosing one again shows its jobs at once while they are read again. @type {Map<string, { run: any, jobs: any[] }>} */
@@ -65,7 +67,7 @@ const split = splitPage({
     known(id);
     logs.clear();
     opened.clear();
-    void refresh();
+    void refresh([{ resource: "selection" }]);
   },
 });
 
@@ -192,8 +194,9 @@ function settle() {
   if (runs && split.settle(filtered().map((r) => r.id), !repository)) known(split.selected);
 }
 
-/** Read the list again, and the chosen run. True while anything shown can still change. */
-async function read() {
+/** Read the list again, and the chosen run. True while anything shown can still change.
+ * @param {import("./lib/api.js").Change[]} [changes] */
+async function read(changes) {
   const listed = repository;
   const current = () => listed === repository;
   const one = async (/** @type {string} */ id) => {
@@ -204,26 +207,31 @@ async function read() {
     if ("run" in next) seen.set(id, next);
     if (id === split.selected) detail = next;
   };
+  const selectionOnly = listCurrent && changes?.every((c) => c.resource === "selection");
   const chosen = split.selected && home(split.selected) ? one(split.selected) : null;
-  // A failure for a repository the page has since left is not this page's news; that happens when the remembered
-  // repository is gone and the fresh list picks another.
-  const list = await api("GET", `/api/runs${listed ? `?${new URLSearchParams({ repository: listed })}` : ""}`).catch((err) => (current() ? Promise.reject(err) : null));
-  if (!list || !current()) return false; // Another repository was chosen while loading; that choice reloads.
-  runs = list.runs;
-  unavailable = list.unavailable ?? [];
-  keepAnswer(KEPT, { repository, runs });
+  if (!selectionOnly) {
+    // A failure for a repository the page has since left is not this page's news; that happens when the remembered
+    // repository is gone and the fresh list picks another.
+    const list = await api("GET", `/api/runs${listed ? `?${new URLSearchParams({ repository: listed })}` : ""}`).catch((err) => (current() ? Promise.reject(err) : null));
+    if (!list || !current()) return false; // Another repository was chosen while loading; that choice reloads.
+    runs = list.runs;
+    unavailable = list.unavailable ?? [];
+    keepAnswer(KEPT, { repository, runs });
+    listCurrent = true;
+  }
   settle();
   // The list is ready before a run's jobs are.
   split.render();
   await (chosen ?? (split.selected ? one(split.selected) : null));
   if (!current()) return false;
   split.render();
-  return list.runs.some((/** @type {any} */ r) => r.active) || Boolean(detail && "run" in detail && detail.run.active);
+  return Boolean(runs?.some((/** @type {any} */ r) => r.active)) || Boolean(detail && "run" in detail && detail.run.active);
 }
 
 /** @param {string} value "" for every repository */
 function setRepository(value) {
   repository = value;
+  listCurrent = false;
   unavailable = [];
   // What the server last told anyone comes with the page; otherwise what this browser kept.
   const kept = [first.known, recallAnswer(KEPT)].find((k) => k && (k.repository ?? "") === value);
