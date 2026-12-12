@@ -56,6 +56,55 @@ test("a webhook supersedes any run list captured before its delivery", async () 
   expect((await h.call("GET", "/api/runs")).body.runs).toHaveLength(1);
 });
 
+test("a delivery updates the linked workflow in History and Schedules before its next poll", async () => {
+  h = harness();
+  const { secret } = (await h.call("POST", "/api/webhook")).body;
+  const schedule = await h.createSchedule();
+  const result = await h.call("POST", `/api/schedules/${schedule.id}/trigger`);
+  const id = result.body.occurrence.latestAttempt.run.id;
+  const change = { ...job, action: "completed", workflow_job: { run_id: id, status: "completed" } };
+  await deliver(secret, "workflow_job", { ...change, repository: { full_name: REPOS[1] } });
+  await h.app.drain();
+  expect((await h.history())[0].latestAttempt.workflow.status).toBeNull();
+  await deliver(secret, "workflow_job", change);
+  await h.app.drain();
+  expect((await h.history())[0].latestAttempt.workflow.status).toBe("queued");
+
+  h.fake.completeRun(id, "failure");
+  const done = { repository: job.repository, workflow_run: { id } };
+  await deliver(secret, "workflow_run", done);
+  await h.app.drain();
+  const latest = (await h.call("GET", "/api/schedules")).body.schedules[0].lastOccurrence;
+  expect(latest.latestAttempt.workflow).toMatchObject({ status: "completed", conclusion: "failure" });
+  expect((await h.history())[0].outcome).toBe("attention");
+  const before = h.fake.requests.length;
+  await deliver(secret, "workflow_job", change);
+  await h.app.drain();
+  expect(h.fake.requests).toHaveLength(before);
+  expect(h.fake.dispatchRequests).toHaveLength(1);
+});
+
+test("a signed burst is acknowledged before GitHub replies and drains one final status read", async () => {
+  h = harness();
+  const { secret } = (await h.call("POST", "/api/webhook")).body;
+  const s = await h.createSchedule();
+  const id = (await h.call("POST", `/api/schedules/${s.id}/trigger`)).body.occurrence.latestAttempt.run.id;
+  const path = `/repos/${REPOS[0]}/actions/runs/${id}`;
+  const hold = h.fake.holdNext(path);
+  const send = () => deliver(secret, "workflow_run", { repository: job.repository, workflow_run: { id } });
+  try {
+    expect((await send()).status).toBe(204);
+    await hold.captured;
+    h.fake.completeRun(id, "success");
+    await Promise.all(Array.from({ length: 6 }, send));
+  } finally {
+    hold.release();
+    await h.app.drain();
+  }
+  expect(h.fake.requests.filter((r) => r === "GET " + path)).toHaveLength(2);
+  expect((await h.history())[0].latestAttempt.workflow.conclusion).toBe("success");
+});
+
 test("a delivery is refused with no secret, a wrong signature, or the secret a new one replaced", async () => {
   h = harness();
   expect((await deliver("anything", "workflow_job", job)).status).toBe(404);

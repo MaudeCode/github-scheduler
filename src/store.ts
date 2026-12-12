@@ -796,6 +796,14 @@ export class Store {
     );
   }
 
+  /** Match the immutable dispatch request, even if its schedule has since changed repositories. */
+  openRun(repository: string, runId: number): AttemptRow | null {
+    const row = this.db.query(`SELECT ${ATTEMPT_COLUMNS} FROM attempts a WHERE a.run_id = ? AND a.workflow_status IS NOT 'completed'`).get(runId);
+    if (!row) return null;
+    const linked = attempt(row as Raw);
+    return linked.request.repository.toLowerCase() === repository.toLowerCase() ? linked : null;
+  }
+
   /** Runs whose workflow status is still open and recent enough to poll. */
   runsToPoll(now: number, minIntervalMs: number, maxAgeMs: number, limit: number): AttemptRow[] {
     return this.db
@@ -815,6 +823,8 @@ export class Store {
       const before = this.db.query("SELECT workflow_status AS status, html_url AS htmlUrl FROM attempts WHERE id = ?").get(attemptId) as
         | { status: string | null; htmlUrl: string | null }
         | null;
+      // A slower periodic read may arrive after a webhook already recorded completion.
+      if (!before || before.status === "completed") return null;
       this.db
         .query(
           `UPDATE attempts SET workflow_status = COALESCE(?1, workflow_status),
@@ -822,7 +832,7 @@ export class Store {
            WHERE id = ?4`,
         )
         .run(status, conclusion, now, attemptId);
-      return before && before.status !== "completed" && status === "completed" ? before : null;
+      return status === "completed" ? before : null;
     });
     if (completed && !QUIET_CONCLUSIONS.has(conclusion ?? "")) {
       this.emit(attemptId, (subject) => ({ ...subject, type: "run_failed", attemptId, conclusion, htmlUrl: completed.htmlUrl }));

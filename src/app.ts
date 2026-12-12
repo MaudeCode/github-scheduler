@@ -664,6 +664,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   async function drain(): Promise<void> {
     await dispatching?.catch(() => {});
     await maintenance?.catch(() => {});
+    await checking;
   }
 
   function scheduleOr404(scheduleId: number) {
@@ -847,6 +848,34 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return new Response(body, { headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store" } });
   }
 
+  // Deliveries are hints. One worker checks linked runs, keeping at most one follow-up per run.
+  // A burst larger than the queue falls back to the normal poll.
+  const pendingRuns = new Map<number, string>();
+  let checking: Promise<void> | undefined;
+  function queueRun(repository: string, runId: number): void {
+    if (pendingRuns.size >= 100 || pendingRuns.has(runId) || !store.openRun(repository, runId)) return;
+    pendingRuns.set(runId, repository);
+    checking ??= Promise.resolve().then(checkDeliveries);
+  }
+
+  async function checkDeliveries(): Promise<void> {
+    try {
+      for (const [id, repository] of pendingRuns) {
+        pendingRuns.delete(id);
+        const attempt = store.openRun(repository, id);
+        if (!attempt) continue;
+        const proceed = await scheduler.checkRun(attempt);
+        publish();
+        if (!proceed) break;
+      }
+    } catch (err) {
+      log.error("Checking delivered run failed", { error: err });
+    } finally {
+      pendingRuns.clear();
+      checking = undefined;
+    }
+  }
+
   /**
    * A webhook delivery from the GitHub App. A signed one is recorded, drops the cached runs of its repository, and
    * tells open pages to read GitHub again, so a job starting or a run finishing shows at once instead of at the next poll.
@@ -873,7 +902,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     if (repository) github.invalidateReads(repository);
     const event = req.headers.get("x-github-event") ?? "unknown";
     store.recordDelivery(event, repository, now());
-    const runId = payload?.workflow_run?.id ?? payload?.workflow_job?.run_id;
+    const runId = event === "workflow_run" ? payload?.workflow_run?.id : event === "workflow_job" ? payload?.workflow_job?.run_id : undefined;
+    if (repository && runId && Number.isSafeInteger(runId)) queueRun(repository, runId);
     publish(repository && (event === "workflow_run" || event === "workflow_job")
       ? [{ resource: "runs", repository, ...(Number.isSafeInteger(runId) && { id: runId }) }]
       : []);

@@ -176,6 +176,8 @@ Every occurrence is identified by schedule, trigger kind, and UTC instant, enfor
 
 A slow status check, reconciliation or automatic patch check can overlap the next due dispatch pass. Each pass has only one active instance. Dispatches have priority within the shared GitHub limit, with a turn reserved for a waiting read after three priority handoffs.
 
+A signed workflow run or job delivery queues an immediate GitHub status check for the linked run in that repository. History and Schedules update after the result is stored. A job finishing alone cannot complete its workflow. Missed deliveries and queue overflow fall back to polling.
+
 Workflow status is separate from dispatch state. For accepted runs, the scheduler polls the run (at most 20 per tick, each at most once a minute, for 48 hours) and stores `status` and `conclusion`.
 
 Exactly-once delivery across SQLite and GitHub is not guaranteed. The service guarantees that it never silently sends a second request for an occurrence whose first request may have reached GitHub.
