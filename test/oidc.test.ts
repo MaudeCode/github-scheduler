@@ -30,8 +30,8 @@ async function setup() {
 }
 
 /** A request with no bearer token, as a browser sends it. */
-function browser(path: string, init: { cookie?: string; method?: string; body?: BodyInit } = {}) {
-  const headers: Record<string, string> = init.cookie ? { cookie: init.cookie } : {};
+function browser(path: string, init: { cookie?: string; method?: string; body?: BodyInit; userAgent?: string } = {}) {
+  const headers: Record<string, string> = { ...(init.cookie ? { cookie: init.cookie } : {}), ...(init.userAgent ? { "user-agent": init.userAgent } : {}) };
   return h.app.fetch(new Request(`http://scheduler.test${path}`, { method: init.method ?? "GET", headers, body: init.body }));
 }
 
@@ -79,7 +79,7 @@ describe("OIDC sign-in", () => {
 
   test("a member of an allowed group signs in through the provider and gets the same session as the token path", async () => {
     await setup();
-    const loginPage = await (await browser("/")).text();
+    const loginPage = await (await browser("/login")).text();
     expect(loginPage).toContain('href="/auth/oidc/login"');
     expect(loginPage).toContain('action="/login"');
 
@@ -219,20 +219,90 @@ describe("OIDC sign-in", () => {
     expect(setCookie(restored, "gs_sso")).toContain("HttpOnly; SameSite=Lax");
   });
 
-  test.each(["login_required", "interaction_required", "consent_required", "access_denied"])("silent %s returns to login once and clears automatic recovery", async (error) => {
+  /** Deliver the provider's redirect back for the sign-in `start` began. */
+  const callbackFor = (start: Response, back: string) => browser(new URL(back).pathname + new URL(back).search, { cookie: `gs_oidc=${cookieValue(setCookie(start, "gs_oidc"))}` });
+
+  test.each([
+    { visit: "fresh", cookie: undefined },
+    { visit: "remembered", cookie: "gs_sso=1" },
+  ])("a $visit browser asks the provider silently first and returns to the requested page and query", async ({ cookie }) => {
+    await setup();
+    const start = await browser("/history?schedule=7&limit=25", { cookie });
+    expect(start.status).toBe(302);
+    const authorize = new URL(start.headers.get("location")!);
+    expect(`${authorize.origin}${authorize.pathname}`).toBe(`${idp.issuer}/authorize`);
+    expect(authorize.searchParams.get("prompt")).toBe("none");
+    const restored = await callbackFor(start, idp.approve(authorize.href, ADA));
+    expect(restored.status).toBe(200);
+    expect(await restored.text()).toContain('content="0;url=/history?schedule=7&amp;limit=25"');
+    expect(cookieValue(setCookie(restored, "gs_sso"))).toBe("1");
+    const signedIn = `gs_session=${cookieValue(setCookie(restored, "gs_session"))}`;
+    const stays = await browser("/history?schedule=7&limit=25", { cookie: signedIn });
+    expect([stays.status, stays.headers.get("location")]).toEqual([200, null]);
+  });
+
+  test("when the provider requires login, one interactive sign-in follows and returns to the requested page", async () => {
+    await setup();
+    const start = await browser("/runs?repository=example-org/api");
+    const silent = await callbackFor(start, idp.refuse(start.headers.get("location")!, "login_required"));
+    expect(silent.status).toBe(302);
+    const interactive = new URL(silent.headers.get("location")!);
+    expect(`${interactive.origin}${interactive.pathname}`).toBe(`${idp.issuer}/authorize`);
+    expect(interactive.searchParams.get("prompt")).toBeNull();
+    expect(interactive.searchParams.get("state")).not.toBe(new URL(start.headers.get("location")!).searchParams.get("state"));
+    const signedIn = await callbackFor(silent, idp.approve(interactive.href, ADA));
+    expect(signedIn.status).toBe(200);
+    expect(await signedIn.text()).toContain('content="0;url=/runs?repository=example-org/api"');
+    expect(cookieValue(setCookie(signedIn, "gs_sso"))).toBe("1");
+  });
+
+  // access_denied is the person cancelling; login_required again shows the interactive attempt cannot start another.
+  test.each(["access_denied", "login_required"])("an interactive sign-in answered with %s ends at manual login without another redirect", async (error) => {
+    await setup();
+    const start = await browser("/tokens");
+    const interactive = await callbackFor(start, idp.refuse(start.headers.get("location")!, "login_required"));
+    const failed = await callbackFor(interactive, idp.refuse(interactive.headers.get("location")!, error));
+    expect(failed.status).toBe(401);
+    expect(await failed.text()).toContain('action="/login"');
+    expect(setCookie(failed, "gs_session")).toBeUndefined();
+    const manual = `gs_sso=${cookieValue(setCookie(failed, "gs_sso"))}`;
+    expect(manual).toBe("gs_sso=0");
+    const next = await browser("/tokens", { cookie: manual });
+    expect([next.status, next.headers.get("location")]).toEqual([200, null]);
+    expect(await next.text()).toContain('href="/auth/oidc/login"');
+  });
+
+  test.each(["interaction_required", "consent_required", "access_denied"])("silent %s returns to manual login once", async (error) => {
     await setup();
     const returning = await browser("/tokens", { cookie: "gs_sso=1" });
-    expect(returning.status).toBe(302);
-    const authorize = new URL(returning.headers.get("location")!);
-    const callback = await browser(`/auth/oidc/callback?${new URLSearchParams({ error, state: authorize.searchParams.get("state")! })}`, {
-      cookie: `gs_oidc=${cookieValue(setCookie(returning, "gs_oidc"))}`,
-    });
+    const callback = await callbackFor(returning, idp.refuse(returning.headers.get("location")!, error));
     expect(callback.status).toBe(401);
     expect(await callback.text()).toContain('action="/login"');
     expect(setCookie(callback, "gs_session")).toBeUndefined();
-    expect(setCookie(callback, "gs_sso")).toContain("Max-Age=0");
-    expect((await browser("/tokens")).status).toBe(200);
-    expect((await browser("/tokens")).headers.get("location")).toBeNull();
+    expect(cookieValue(setCookie(callback, "gs_sso"))).toBe("0");
+    const next = await browser("/tokens", { cookie: "gs_sso=0" });
+    expect([next.status, next.headers.get("location")]).toEqual([200, null]);
+  });
+
+  test("the manual-login URL shows both choices without starting SSO, and token-only, phone and API requests never redirect", async () => {
+    await setup();
+    for (const cookie of [undefined, "gs_sso=1"]) {
+      const manual = await browser("/login", { cookie });
+      expect([manual.status, manual.headers.get("location")]).toEqual([200, null]);
+      const html = await manual.text();
+      expect(html).toContain('href="/auth/oidc/login"');
+      expect(html).toContain('action="/login"');
+    }
+    const phone = await browser("/", { userAgent: "Mozilla/5.0 SchedulerDuo/1.9" });
+    expect([phone.status, phone.headers.get("location")]).toEqual([200, null]);
+    idp.stop();
+    h.cleanup();
+    h = harness();
+    for (const path of ["/", "/login"]) {
+      const tokenOnly = await browser(path);
+      expect([tokenOnly.status, tokenOnly.headers.get("location")]).toEqual([200, null]);
+      expect(await tokenOnly.text()).not.toContain("/auth/oidc/login");
+    }
   });
 
   test("silent recovery still enforces current groups and consumes state", async () => {
@@ -244,35 +314,37 @@ describe("OIDC sign-in", () => {
     const denied = await browser(back.pathname + back.search, { cookie });
     expect(denied.status).toBe(403);
     expect(setCookie(denied, "gs_session")).toBeUndefined();
-    expect(setCookie(denied, "gs_sso")).toContain("Max-Age=0");
+    expect(cookieValue(setCookie(denied, "gs_sso"))).toBe("0");
     expect((await browser(back.pathname + back.search, { cookie })).status).toBe(401);
   });
 
-  test.each(["/logout", "/login"])("%s clears SSO recovery while preserving the operator path", async (path) => {
+  test.each(["/logout", "/login"])("%s chooses manual login while preserving the operator path", async (path) => {
     await setup();
     const { callback } = await signIn(ADA);
     const res = await browser(path, { method: "POST", cookie: `gs_session=${cookieValue(setCookie(callback, "gs_session"))}; gs_sso=1`,
       ...(path === "/login" ? { body: new URLSearchParams({ token: OPERATOR_TOKEN }) } : {}),
     });
     expect(res.status).toBe(303);
-    expect(setCookie(res, "gs_sso")).toContain("Max-Age=0");
+    expect(cookieValue(setCookie(res, "gs_sso"))).toBe("0");
     expect(setCookie(res, "gs_oidc")).toContain("Max-Age=0");
-    const cookie = `gs_session=${cookieValue(setCookie(res, "gs_session"))}`;
+    const cookie = `gs_session=${cookieValue(setCookie(res, "gs_session"))}; gs_sso=0`;
     h.clock.advance(30 * 24 * 60 * MINUTE);
-    expect(await (await browser("/", { cookie })).text()).toContain('action="/login"');
+    const after = await browser("/", { cookie });
+    expect([after.status, after.headers.get("location")]).toEqual([200, null]);
+    expect(await after.text()).toContain('href="/auth/oidc/login"');
   });
 
-  test("an SSO hint grants no API or MCP access, and a provider outage remains recoverable", async () => {
+  test.each([undefined, "gs_sso=1"])("API and MCP requests with cookie %p are refused without a redirect, and a provider outage ends at manual login", async (cookie) => {
     await setup();
     for (const path of ["/api/meta", "/api/schedules", "/mcp"]) {
-      const res = await browser(path, { cookie: "gs_sso=1" });
+      const res = await browser(path, { cookie });
       expect(res.status).toBe(401);
       expect(res.headers.get("location")).toBeNull();
     }
     idp.stop();
-    const unavailable = await browser("/history", { cookie: "gs_sso=1" });
+    const unavailable = await browser("/history", { cookie });
     expect(unavailable.status).toBe(502);
-    expect(setCookie(unavailable, "gs_sso")).toContain("Max-Age=0");
+    expect(cookieValue(setCookie(unavailable, "gs_sso"))).toBe("0");
     expect(await unavailable.text()).toContain('action="/login"');
     expect((await browser("/login", { method: "POST", body: new URLSearchParams({ token: OPERATOR_TOKEN }) })).status).toBe(303);
   });
@@ -286,11 +358,12 @@ describe("OIDC sign-in", () => {
     { name: "an ID token from another issuer", opts: { fault: { issuer: "http://issuer.example.test" } } },
     { name: "an ID token for another client", opts: { fault: { audience: "another-client" } } },
     { name: "an expired ID token", opts: { fault: { expired: true } } },
-  ])("rejects $name without a session", async ({ opts }) => {
+  ])("rejects $name without a session and stops automatic sign-in", async ({ opts }) => {
     await setup();
     const { callback } = await signIn(ADA, opts);
     expect(callback.status).toBe(401);
     expect(setCookie(callback, "gs_session")).toBeUndefined();
+    expect(cookieValue(setCookie(callback, "gs_sso"))).toBe("0");
   });
 
   test("login state is single-use, and a user outside the allowed groups is refused", async () => {

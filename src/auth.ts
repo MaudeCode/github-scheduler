@@ -120,12 +120,14 @@ export class Auth {
     return cookieHeader(COOKIE, value, { maxAgeSeconds, secure: this.cookieSecure, sameSite: "Lax" });
   }
 
-  prefersSso(req: Request): boolean {
-    return readCookie(req, SSO_COOKIE) === "1";
+  /** How this browser signs in when it has no session: "sso" after an SSO sign-in, "manual" after sign-out, token sign-in or a failed SSO attempt, "fresh" before either. */
+  signInChoice(req: Request): "sso" | "manual" | "fresh" {
+    const value = readCookie(req, SSO_COOKIE);
+    return value === "1" ? "sso" : value === "0" ? "manual" : "fresh";
   }
 
   ssoCookie(remember: boolean): string {
-    return cookieHeader(SSO_COOKIE, remember ? "1" : "", { maxAgeSeconds: remember ? SSO_HINT_SECONDS : 0, secure: this.cookieSecure, sameSite: "Lax" });
+    return cookieHeader(SSO_COOKIE, remember ? "1" : "0", { maxAgeSeconds: SSO_HINT_SECONDS, secure: this.cookieSecure, sameSite: "Lax" });
   }
 
   private sessionHeaders(cookie: string, rememberSso: boolean): Headers {

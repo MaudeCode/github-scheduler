@@ -35,6 +35,8 @@ export class FakeOidc {
   private jwk!: Record<string, unknown>;
   /** When set, a browser visiting the authorization endpoint is approved as this user. */
   autoApproveAs?: FakeUser;
+  /** When set, an interactive (not `prompt=none`) visit is approved as this user, as if they typed their credentials; otherwise they cancel. */
+  signInAs?: FakeUser;
   /** Every credential the provider handed out or received, for leak checks. */
   readonly issued: string[] = [];
 
@@ -73,6 +75,15 @@ export class FakeOidc {
     return back.href;
   }
 
+  /** Answer an authorization request with an error, as the provider redirects back on refusal or cancellation. */
+  refuse(authorizationUrl: string, error: string): string {
+    const p = new URL(authorizationUrl).searchParams;
+    const back = new URL(p.get("redirect_uri")!);
+    back.searchParams.set("error", error);
+    back.searchParams.set("state", p.get("state")!);
+    return back.href;
+  }
+
   private async handle(req: Request): Promise<Response> {
     const path = new URL(req.url).pathname;
     if (path === "/.well-known/openid-configuration") {
@@ -92,13 +103,8 @@ export class FakeOidc {
     if (path === "/jwks") return Response.json({ keys: [this.jwk] });
     if (path === "/authorize") {
       if (this.autoApproveAs) return Response.redirect(this.approve(req.url, this.autoApproveAs), 302);
-      const params = new URL(req.url).searchParams;
-      if (params.get("prompt") === "none" && params.get("client_id") === this.clientId) {
-        const back = new URL(params.get("redirect_uri")!);
-        back.searchParams.set("error", "login_required");
-        back.searchParams.set("state", params.get("state")!);
-        return Response.redirect(back, 302);
-      }
+      if (new URL(req.url).searchParams.get("prompt") === "none") return Response.redirect(this.refuse(req.url, "login_required"), 302);
+      return Response.redirect(this.signInAs ? this.approve(req.url, this.signInAs) : this.refuse(req.url, "access_denied"), 302);
     }
     if (path === "/userinfo") {
       if (this.userInfoUnavailable) return new Response(null, { status: 503 });
