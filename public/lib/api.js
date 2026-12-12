@@ -108,7 +108,15 @@ function listen() {
   stream.addEventListener("sync", (event) => {
     if (events !== stream) return;
     const current = JSON.parse(/** @type {MessageEvent} */ (event).data).revision;
+    // A matching revision may have reached the stream while its HTTP read failed.
     if (revision !== current) void refresh();
+    else {
+      const retry = () => {
+        if (events === stream && refreshError && !refreshing) void refresh();
+      };
+      if (refreshing) void refreshing.then(retry);
+      else retry();
+    }
     revision = current;
   });
   stream.addEventListener("change", (event) => {

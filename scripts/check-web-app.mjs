@@ -80,6 +80,19 @@ try {
         await h.call("DELETE", `/api/tokens/${token.body.token.id}`);
         await h.call("PUT", `/api/schedules/${schedule.id}`, schedule);
 
+        // A failed read did not apply the revision. Reconnecting at that same revision must retry it.
+        await live.getByRole("link").filter({ hasText: schedule.name }).waitFor();
+        await live.route("**/api/schedules", route => route.fulfill({ status: 503, json: { error: "Read interrupted" } }), { times: 1 });
+        const missed = `Missed ${engine}`;
+        await h.call("PUT", `/api/schedules/${schedule.id}`, { ...schedule, name: missed });
+        await live.locator("#status", { hasText: "Read interrupted" }).waitFor();
+        const reconnected = live.waitForResponse(r => new URL(r.url()).pathname === "/api/events");
+        h.app.endStreams();
+        await reconnected;
+        await live.getByRole("link").filter({ hasText: missed }).waitFor();
+        assert.equal(await live.locator("#status").textContent(), "");
+        await h.call("PUT", `/api/schedules/${schedule.id}`, schedule);
+
         // Abort a pending refresh, then deliver both return signals for the same restored page.
         await live.getByRole("link").filter({ hasText: schedule.name }).waitFor();
         const held = Promise.withResolvers();
