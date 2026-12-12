@@ -16,6 +16,7 @@ let occurrences = [];
 
 let updatingChoices = false;
 let changingFilter = false;
+let filterError = "";
 const filters = listFilters({
   name: "history",
   label: "Filter history",
@@ -37,11 +38,13 @@ const filters = listFilters({
     { key: "q", label: "Search", kind: "search", placeholder: "Schedule, status or error" },
   ],
   onChange(_, key) {
+    if (updatingChoices) return;
     if (key === "q") return renderHistory();
     limit = PAGE;
+    filterError = "";
     changingFilter = true;
     renderHistory();
-    if (!updatingChoices) void refresh([{ resource: "history" }]);
+    void refresh([{ resource: "history" }]);
   },
 });
 
@@ -59,9 +62,9 @@ function renderChoices(schedules) {
 /** Dispatches as a timeline, grouped by the day they were scheduled for. */
 function renderHistory() {
   showReview();
-  if (changingFilter) {
+  if (changingFilter || filterError) {
     $("history-empty").hidden = $("history-none").hidden = $("history-more").hidden = true;
-    $("history").replaceChildren(skeletonList("rows", 3));
+    $("history").replaceChildren(filterError ? el("p", filterError, "error") : skeletonList("rows", 3));
     return;
   }
   const text = (/** @type {any} */ o) => `${o.scheduleName} ${o.repository} ${o.trigger} ${o.summary.label} ${o.latestAttempt?.dispatch.error ?? ""} ${o.latestAttempt?.workflow?.label ?? ""}`;
@@ -92,11 +95,16 @@ function renderHistory() {
 /** @param {import("./lib/api.js").Change[]} [changes] */
 async function load(changes) {
   const next = await historyPage(filters.values, limit, renderChoices, changes).catch((error) => {
-    if (changingFilter) $("history").replaceChildren(el("p", error.message, "error"));
+    if (changingFilter || filterError) {
+      changingFilter = false;
+      filterError = error.message;
+      renderHistory();
+    }
     throw error;
   });
   if (!next) return;
   changingFilter = false;
+  filterError = "";
   occurrences = next;
   renderHistory();
 }

@@ -262,6 +262,18 @@ try {
         await h.call("PUT", "/api/release-repositories?repository=example-org/web", { patchAfterDays: null });
         await batch.close();
       }
+      // A removed schedule uses the server's unfiltered first paint. Local search must retain a failed read.
+      await page.goto(origin + "/history?schedule=999999");
+      await page.waitForFunction(() => !location.search.includes("schedule="));
+      const obsolete = await page.locator("#history .timeline li").count();
+      await page.goto(origin + "/history");
+      await page.route("**/api/occurrences?*", route => route.fulfill({ status: 502, json: { error: "History interrupted" } }), { times: 1 });
+      await page.locator(".page-head .waiting").click();
+      await page.locator("#history .error").waitFor();
+      await page.locator("#history-filter-button").click();
+      await page.locator("#history-q").fill("nightly");
+      assert.deepEqual([obsolete > 0, await page.locator("#history .error").count()], [true, 1], "history never leaves a non-pending filter on skeletons");
+      await page.keyboard.press("Escape");
       // The count stays exact even when the comparison is too large to list.
       {
         const repository = "acme-labs/docs";
