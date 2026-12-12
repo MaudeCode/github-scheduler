@@ -254,7 +254,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     } catch (err) {
       if (missing && err instanceof GitHubError && err.status === 404) throw new HttpError(404, { error: missing });
       log.warn(`Loading ${what} failed`, { error: err });
-      throw new HttpError(502, { error: `Could not load ${what} from GitHub: ${(err as Error).message}` });
+      const refused = err instanceof GitHubError && err.retryAt === undefined && [401, 403, 404].includes(err.status ?? 0);
+      throw new HttpError(502, { error: `Could not load ${what} from GitHub: ${(err as Error).message}`, ...(refused && { retryable: false }) });
     }
   }
 
