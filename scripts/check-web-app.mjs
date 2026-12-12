@@ -198,6 +198,43 @@ try {
       page.off("request", watchDetail);
       assert.equal(await page.locator('#detail h2[data-kept="1"]').count(), 1, "filtering preserves the selected detail");
       assert.deepEqual(detailReads, [], "local filtering needs no preview or history reads");
+      // Capture actual release cache writes and row identity while a slower repository is outstanding.
+      const batch = await context.newPage();
+      try {
+        await batch.addInitScript(() => {
+          localStorage.removeItem("releases.views");
+          const save = Storage.prototype.setItem;
+          window.releaseWrites = 0;
+          Storage.prototype.setItem = function (key, value) {
+            if (key === "releases.views") window.releaseWrites++;
+            return save.call(this, key, value);
+          };
+        });
+        await batch.route("**/api/events*", () => {});
+        const held = Promise.withResolvers();
+        await batch.route("**/api/releases?repository=example-org%2Fweb", route => held.resolve(route), { times: 1 });
+        await batch.goto(origin + "/releases?repository=example-org/api");
+        const slow = await held.promise;
+        await batch.locator("#cut-button:not([disabled])").waitFor();
+        const selected = batch.locator('#release-list [aria-current="true"]');
+        await selected.evaluate(a => a.dataset.kept = "1");
+        assert.equal(await batch.evaluate(() => window.releaseWrites), 0, "partial batches never overwrite the cache");
+        const patchWeb = patchAfterDays => h.call("PUT", "/api/release-repositories?repository=example-org/web", { patchAfterDays });
+        await patchWeb(35);
+        await slow.continue();
+        await batch.waitForFunction(() => window.releaseWrites > 0);
+        assert.equal(await selected.getAttribute("data-kept"), "1", "a different row changing preserves the selection");
+        assert.equal(await batch.evaluate(() => window.releaseWrites), 1);
+        await Promise.all([
+          batch.waitForResponse(r => new URL(r.url()).pathname === "/api/releases"),
+          batch.evaluate(() => document.dispatchEvent(new Event("visibilitychange"))),
+        ]);
+        await batch.waitForLoadState("networkidle");
+        assert.equal(await batch.evaluate(() => window.releaseWrites), 1, "identical reads do not rewrite the cache");
+      } finally {
+        await h.call("PUT", "/api/release-repositories?repository=example-org/web", { patchAfterDays: null });
+        await batch.close();
+      }
       // The count stays exact even when the comparison is too large to list.
       {
         const repository = "acme-labs/docs";
