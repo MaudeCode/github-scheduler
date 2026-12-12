@@ -40,6 +40,24 @@ export async function api(method, path, body) {
   return res.headers.get("content-type")?.startsWith("text/plain") ? res.text() : res.json();
 }
 
+/**
+ * Read dispatch history after resolving any changes to the schedule choices.
+ * @param {Record<string, string>} values Mutable filter values, including a schedule that may have disappeared.
+ * @param {number} limit
+ * @param {(rows: any[]) => void} choices
+ * @param {Change[]} [changes]
+ */
+export async function historyPage(values, limit, choices, changes) {
+  if (!changes || changes.some((c) => c.resource === "schedules")) {
+    const { schedules } = await api("GET", "/api/schedules");
+    choices(schedules);
+  }
+  const { schedule, repository, outcome } = values;
+  const query = new URLSearchParams({ limit: String(limit), ...(schedule && { scheduleId: schedule }), ...(repository && { repository }), ...(outcome && { outcome }) });
+  const { occurrences } = await api("GET", `/api/occurrences?${query}`);
+  return schedule === values.schedule && repository === values.repository && outcome === values.outcome ? occurrences : null;
+}
+
 /** A choice this browser made earlier, such as the repository a page was on. Null when there is none, or the browser keeps nothing. @param {string} key @returns {any} */
 export function recall(key) {
   try {

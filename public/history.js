@@ -1,8 +1,9 @@
 // @ts-check
 // Every dispatch, newest first, by day. The server narrows it by schedule, repository and outcome; the search box narrows what was read.
-import { api, refresh, start } from "./lib/api.js";
+import { historyPage, refresh, start } from "./lib/api.js";
 import { dayLabel } from "./lib/format.js";
 import { $, button, el } from "./ui/elements.js";
+import { skeletonList } from "./ui/list.js";
 import { listFilters } from "./ui/filters.js";
 import { repositoryChoices } from "./ui/repositories.js";
 import { dispatchItem } from "./ui/timeline.js";
@@ -13,6 +14,8 @@ let limit = PAGE;
 /** The dispatches last read, which the search box narrows without asking again. @type {any[]} */
 let occurrences = [];
 
+let updatingChoices = false;
+let changingFilter = false;
 const filters = listFilters({
   name: "history",
   label: "Filter history",
@@ -36,7 +39,9 @@ const filters = listFilters({
   onChange(_, key) {
     if (key === "q") return renderHistory();
     limit = PAGE;
-    void refresh();
+    changingFilter = true;
+    renderHistory();
+    if (!updatingChoices) void refresh([{ resource: "history" }]);
   },
 });
 
@@ -45,11 +50,20 @@ function renderChoices(schedules) {
   filters.setOptions("repository", repositoryChoices([...new Set(schedules.map((s) => s.repository))]));
   filters.setOptions("schedule", schedules.map((s) => ({ value: String(s.id), label: s.name })));
   // A schedule deleted elsewhere is no longer something to filter by.
-  if (filters.values.schedule && !schedules.some((s) => String(s.id) === filters.values.schedule)) filters.set("schedule", "");
+  if (filters.values.schedule && !schedules.some((s) => String(s.id) === filters.values.schedule)) {
+    updatingChoices = true;
+    try { filters.set("schedule", ""); } finally { updatingChoices = false; }
+  }
 }
 
 /** Dispatches as a timeline, grouped by the day they were scheduled for. */
 function renderHistory() {
+  showReview();
+  if (changingFilter) {
+    $("history-empty").hidden = $("history-none").hidden = $("history-more").hidden = true;
+    $("history").replaceChildren(skeletonList("rows", 3));
+    return;
+  }
   const text = (/** @type {any} */ o) => `${o.scheduleName} ${o.repository} ${o.trigger} ${o.summary.label} ${o.latestAttempt?.dispatch.error ?? ""} ${o.latestAttempt?.workflow?.label ?? ""}`;
   const matching = occurrences.filter((o) => filters.matches(text(o)));
   const root = $("history");
@@ -59,8 +73,6 @@ function renderHistory() {
   $("history-none").hidden = matching.length > 0 || (!occurrences.length && !narrowed);
   // As many as were asked for means there may be older ones.
   $("history-more").hidden = occurrences.length < limit || limit >= MAX_LIMIT;
-  // The way to what needs attention is not offered while that is what is showing.
-  showReview();
   /** @type {HTMLOListElement | null} */
   let list = null;
   let day = "";
@@ -77,13 +89,15 @@ function renderHistory() {
   }
 }
 
-async function load() {
-  const { schedules } = await api("GET", "/api/schedules");
-  // Before asking for history, so a schedule deleted elsewhere stops filtering in this same reload.
-  renderChoices(schedules);
-  const { schedule, repository, outcome } = filters.values;
-  const query = new URLSearchParams({ limit: String(limit), ...(schedule && { scheduleId: schedule }), ...(repository && { repository }), ...(outcome && { outcome }) });
-  ({ occurrences } = await api("GET", `/api/occurrences?${query}`));
+/** @param {import("./lib/api.js").Change[]} [changes] */
+async function load(changes) {
+  const next = await historyPage(filters.values, limit, renderChoices, changes).catch((error) => {
+    if (changingFilter) $("history").replaceChildren(el("p", error.message, "error"));
+    throw error;
+  });
+  if (!next) return;
+  changingFilter = false;
+  occurrences = next;
   renderHistory();
 }
 
@@ -106,6 +120,6 @@ renderHistory();
 $("history-more").append(
   button("Show older dispatches", "chevrons-down", async () => {
     limit = Math.min(limit + 200, MAX_LIMIT);
-    await refresh();
+    await refresh([{ resource: "history" }]);
   }),
 );

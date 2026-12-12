@@ -402,8 +402,16 @@ try {
             assert.equal(tall, 0, `${engine} ${width}: a dispatch's row is taller than two lines`);
             // The count of dispatches waiting for review is the way to them.
             const every = await page.locator("#history .timeline li").count();
+            const historyReads = [];
+            const observeHistory = req => {
+              const path = new URL(req.url()).pathname;
+              if (["/api/schedules", "/api/occurrences"].includes(path)) historyReads.push(path);
+            };
+            page.on("request", observeHistory);
             await page.locator(".page-head .waiting").click();
             await page.waitForFunction((all) => { const n = document.querySelectorAll("#history .timeline li").length; return n > 0 && n < all; }, every);
+            page.off("request", observeHistory);
+            assert.deepEqual(historyReads, ["/api/occurrences"], "filtering uses the current schedule choices");
             assert.equal(new URL(page.url()).searchParams.get("outcome"), "attention", `${engine} ${width}: the review count filters the history`);
             await page.locator(".filter-chips .chip").click();
             await page.waitForFunction((all) => document.querySelectorAll("#history .timeline li").length === all, every);
