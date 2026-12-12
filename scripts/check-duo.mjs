@@ -3,15 +3,78 @@ import { checkTimerUpdates } from "../test/duo-timers.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
-export async function checkDuo(context, origin, sizes, out, engine, h) {
+const installed = readFileSync(new URL("../ios/Scheduler/SchedulerRail.js", import.meta.url), "utf8");
+
+async function installRail(page, position = null) {
+  await page.addInitScript({ content: `
+    window.webkit = { messageHandlers: { schedulerRail: { postMessage(state) {
+      if (state.position) window.railPosition = state.position;
+      else if (typeof state.refreshing === "boolean") window.refreshing = state.refreshing;
+      else window.railState = state;
+    } } } };
+    ${installed}
+    window.schedulerDuo.activate(1, ${JSON.stringify(position)});
+  ` });
+}
+
+// A failed live read must leave the current detail usable. Only the installed bridge carries
+// the recovered position into the replacement tab, which has no previous tab's session storage.
+async function checkDuoRecovery(context, origin, h) {
+  const schedule = await h.createSchedule({ name: "Duo original" });
+  const path = "/?q=Duo&schedule=" + schedule.id;
+  const narrow = { width: 382, height: 368 };
   const page = await context.newPage();
   try {
-    const installed = readFileSync(new URL("../ios/Scheduler/SchedulerRail.js", import.meta.url), "utf8");
-    await page.addInitScript({ content: `
-      window.webkit = { messageHandlers: { schedulerRail: { postMessage(state) { if (state.position) window.railPosition = state.position; else if (typeof state.refreshing === "boolean") window.refreshing = state.refreshing; else window.railState = state; } } } };
-      ${installed}
-      window.schedulerDuo.activate(1);
-    ` });
+    await installRail(page);
+    await page.setViewportSize(narrow);
+    await Promise.all([page.waitForResponse("**/api/events?*"), page.goto(origin + path)]);
+    const title = page.locator("#detail h2").first();
+    assert.equal(await title.textContent(), schedule.name);
+    await page.route("**/api/schedules", route => route.fulfill({ status: 503, json: { error: "Duo read interrupted" } }), { times: 1 });
+    const changed = "Duo updated";
+    const edit = await h.call("PUT", "/api/schedules/" + schedule.id, { ...schedule, name: changed });
+    assert.equal(edit.status, 200);
+    await page.locator("#status:popover-open", { hasText: "Duo read interrupted" }).waitFor();
+    assert.equal(await title.textContent(), schedule.name);
+    await page.evaluate(() => window.schedulerDuo.pull());
+    assert.equal(await title.textContent(), changed);
+    assert.equal(await page.evaluate(() => window.refreshing), false);
+    assert.equal(await page.locator("#status:popover-open, #live-status:popover-open").count(), 0);
+    await page.locator("#detail").evaluate(pane => pane.scrollTop = 80);
+    await page.waitForFunction(() => window.railPosition?.detail === 80);
+    const position = await page.evaluate(() => window.railPosition);
+    assert.equal(position.url, path);
+    await page.close();
+
+    const fresh = await context.newPage();
+    try {
+      await installRail(fresh, position);
+      await fresh.setViewportSize(narrow);
+      await fresh.goto(origin + position.url);
+      await fresh.waitForFunction(() => window.railState?.back);
+      for (const width of [382, 951, 382]) {
+        await fresh.setViewportSize({ width, height: narrow.height });
+        await fresh.waitForFunction(single => window.railState.back === single, width === 382);
+        assert.equal(await fresh.locator("#detail h2").first().textContent(), changed);
+        assert.equal(await fresh.locator("#detail").evaluate(pane => pane.scrollTop), 80);
+        assert.equal(fresh.url(), origin + path);
+        if (width === 951) {
+          assert.equal(await fresh.locator("#schedule-list a").count(), 1);
+          assert.match(await fresh.locator(".filter-chips").innerText(), /Duo/);
+        }
+      }
+    } finally { await fresh.close(); }
+  } finally {
+    if (!page.isClosed()) await page.close();
+    await h.call("DELETE", "/api/schedules/" + schedule.id);
+  }
+}
+
+export async function checkDuo(context, origin, sizes, out, engine, h) {
+  await checkDuoRecovery(context, origin, h);
+  const page = await context.newPage();
+  try {
+    await installRail(page);
     await page.setViewportSize({ width: 382, height: 580 });
     await page.goto(origin);
     await page.locator("html[data-duo]").waitFor({ state: "attached" });

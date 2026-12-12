@@ -680,6 +680,8 @@ body.login-page { display: block; overflow-y: auto; }
 .filter-close { display: none; }
 :root[data-duo] body { display: flex; flex-direction: column; }
 :root[data-duo] main { flex: 1; }
+/* The detail header changes height on fold. Keep the pane offset owned by the Duo bridge. */
+:root[data-duo] .detail-pane { overflow-anchor: none; }
 :root[data-duo] .side, :root[data-duo] [data-rail-tool], :root[data-duo] .back { display: none; }
 :root[data-duo] .subnav-session { display: flex; align-items: center; gap: var(--space-1); margin-left: auto; }
 :root[data-duo] .filter-close { display: flex; margin-left: auto; }
