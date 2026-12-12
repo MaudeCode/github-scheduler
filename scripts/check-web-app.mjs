@@ -3,7 +3,7 @@ import { checkDuo } from "./check-duo.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { harness, OPERATOR_TOKEN } from "../test/harness.ts";
+import { deliver, harness, OPERATOR_TOKEN } from "../test/harness.ts";
 import { FakeOidc } from "../test/fake-oidc.ts";
 
 // The project's own playwright-core; PLAYWRIGHT_CORE points at another install, for a machine whose browsers match that one.
@@ -55,6 +55,33 @@ try {
       for (const path of paths.slice()) {
         await page.goto(origin + path);
         for (const sub of await page.locator(".subnav a").evaluateAll(links => links.map(a => a.getAttribute("href")))) if (!paths.includes(sub)) paths.push(sub);
+      }
+      // Signed job events identify which detail needs a refresh, even on the aggregate list.
+      const runsTab = await context.newPage();
+      try {
+        const repository = "example-org/web";
+        const [selected, other] = h.fake.runs.filter(r => r.repository === repository);
+        const connected = runsTab.waitForResponse(r => new URL(r.url()).pathname === "/api/events");
+        await runsTab.goto(origin + "/runs?run=" + selected.id);
+        await connected;
+        await runsTab.locator("#detail .job").first().waitFor();
+        const reads = [];
+        runsTab.on("request", req => {
+          const path = new URL(req.url()).pathname;
+          if (path.startsWith("/api/runs")) reads.push(path);
+        });
+        const hint = id => deliver(h, h.app.store.getWebhook().secret, "workflow_job", {
+          repository: { full_name: repository }, workflow_job: { run_id: id },
+        });
+        const listed = runsTab.waitForResponse(r => new URL(r.url()).pathname === "/api/runs");
+        await hint(other.id);
+        await listed;
+        assert.deepEqual(reads, ["/api/runs"], "a different run needs only the list");
+        const detail = runsTab.waitForResponse(r => new URL(r.url()).pathname === "/api/runs/" + selected.id);
+        await hint(selected.id);
+        await detail;
+      } finally {
+        await runsTab.close();
       }
       // An installed repository with no active runs must discover a new one even without a webhook.
       const idle = await browser.newPage({ storageState: await context.storageState(), viewport: { width: 382, height: 580 } });
