@@ -80,6 +80,27 @@ try {
         const detail = runsTab.waitForResponse(r => new URL(r.url()).pathname === "/api/runs/" + selected.id);
         await hint(selected.id);
         await detail;
+        // The old detail can still be in flight when a newer list chooses another run.
+        const index = h.fake.runs.indexOf(selected);
+        assert.ok(index >= 0);
+        h.fake.runs.splice(index, 1);
+        try {
+          const updated = runsTab.waitForResponse(r => new URL(r.url()).pathname === "/api/runs");
+          await hint(selected.id);
+          await updated;
+          await runsTab.waitForFunction(old => {
+            const id = new URL(location.href).searchParams.get("run");
+            return id && id !== old;
+          }, String(selected.id));
+          const replacement = new URL(runsTab.url()).searchParams.get("run");
+          await runsTab.waitForLoadState("networkidle");
+          assert.equal(reads.filter(path => path === "/api/runs/" + replacement).length, 1,
+            "the replacement detail loads once without waiting for a poll");
+          await runsTab.locator("#detail .job").first().waitFor();
+        } finally {
+          h.fake.runs.splice(index, 0, selected);
+          await hint(selected.id);
+        }
       } finally {
         await runsTab.close();
       }
