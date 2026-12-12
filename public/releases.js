@@ -181,28 +181,50 @@ function syncForm() {
   $("h-cut").textContent = !v ? "" : v.mode === "dispatch" ? `Starts the release workflow on ${at}` : `Tags ${at} and starts the release workflow`;
 }
 
+/** Mounted release rows, keyed by canonical repository name. @type {Map<string, HTMLLIElement>} */
+const rows = new Map();
+
+/** Redraw a row only when its visible fields or link change. @param {string} r */
+function renderRow(r) {
+  const row = rows.get(r);
+  if (!row) return;
+  const v = views[r];
+  const error = read.get(r)?.error;
+  const status = releaseStatus(v) ?? { label: error ?? "", tone: error && !v ? "error" : "neutral" };
+  show(row, [status, Boolean(v), v?.latest?.tag, v?.unreleased, v?.attempt?.badge.label, v?.patch?.afterDays, split.selected === r, filters.params()], () => {
+    const { a } = pickItem({
+      status,
+      name: repositoryName(r),
+      sub: repositoryOwner(r),
+      lead: v ? (v.latest?.tag ?? "No release") : error ? "Unavailable" : bone("w2"),
+      trail: v?.attempt?.badge.label ?? (v?.latest ? (v.unreleased ? `${v.unreleased} unreleased` : "Up to date") : ""),
+      off: Boolean(v && !v.latest),
+      mark: v?.patch ? { icon: "calendar-sync", label: `Automatic patch after ${plural(v.patch.afterDays, "day")}` } : undefined,
+    });
+    split.link(a, r);
+    return [a];
+  });
+}
+
 function renderList() {
   $("releases-empty").hidden = repositories.length > 0;
   showCount("releases-count", repositories.length);
   const listed = shown();
   $("releases-none").hidden = !repositories.length || listed.length > 0;
-  show($("release-list"), [listed, split.selected, listed.map((r) => [views[r], read.get(r)?.error])], () =>
-    listed.map((r) => {
-      const v = views[r];
-      const error = read.get(r)?.error;
-      const { li, a } = pickItem({
-        status: releaseStatus(v) ?? { label: error ?? "", tone: error && !v ? "error" : "neutral" },
-        name: repositoryName(r),
-        sub: repositoryOwner(r),
-        lead: v ? (v.latest?.tag ?? "No release") : error ? "Unavailable" : bone("w2"),
-        trail: v?.attempt?.badge.label ?? (v?.latest ? (v.unreleased ? `${v.unreleased} unreleased` : "Up to date") : ""),
-        off: Boolean(v && !v.latest),
-        mark: v?.patch ? { icon: "calendar-sync", label: `Automatic patch after ${plural(v.patch.afterDays, "day")}` } : undefined,
-      });
-      split.link(a, r);
-      return li;
-    }),
-  );
+  const list = $("release-list");
+  const visible = new Set(listed);
+  for (const [r, node] of rows) {
+    if (visible.has(r)) continue;
+    node.remove();
+    rows.delete(r);
+  }
+  listed.forEach((r, index) => {
+    const node = rows.get(r) ?? el("li");
+    rows.set(r, node);
+    const before = list.children.item(index);
+    if (node !== before) list.insertBefore(node, before);
+    renderRow(r);
+  });
 }
 
 function renderDetail() {
@@ -360,9 +382,9 @@ async function load(repository, progress = "") {
   } finally {
     if (loading.get(repository) === request) loading.delete(repository);
   }
-  // Only listed repositories are kept, so a removed one doesn't linger.
-  keepAnswer(KEPT, Object.fromEntries(repositories.filter((r) => views[r]).map((r) => [r, views[r]])));
-  render();
+  if (filters.values.status || filters.values.patch) renderList();
+  else renderRow(repository);
+  if (repository === split.selected) renderDetail();
 }
 
 /** Read the chosen repository, and any row not read lately. True while the chosen one's runs can still change, or a new tag's runs are awaited.
@@ -398,6 +420,8 @@ async function readAll(changes) {
     split.render();
     if (split.selected && !due.includes(split.selected)) await load(split.selected);
   }
+  // Publish one complete snapshot, including when the last repository was removed.
+  keepAnswer(KEPT, Object.fromEntries(repositories.filter((r) => views[r]).map((r) => [r, views[r]])));
   return Boolean(progressOf(view()));
 }
 
@@ -467,7 +491,7 @@ const patcher = formDialog("patcher", ["patchAfterDays"], async () => {
   await api("PUT", `/api/release-repositories?${new URLSearchParams({ repository: patching })}`, { patchAfterDays: days ? Number(days) : null });
   patcher.close();
   notify(days ? `${patching} gets a patch release after ${plural(Number(days), "day")} without one` : `Turned off automatic patch releases for ${patching}`);
-  await load(patching);
+  await refresh([{ resource: "releases", repository: patching }]);
 });
 
 /** Edit the days a repository may go without a release. @param {string} repository */

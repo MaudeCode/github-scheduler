@@ -52,12 +52,15 @@ export function recall(key) {
 /** @param {string} key @param {unknown} value */
 export function keep(key, value) {
   try {
-    localStorage.setItem(key, JSON.stringify(value));
+    const encoded = JSON.stringify(value);
+    if (localStorage.getItem(key) !== encoded) localStorage.setItem(key, encoded);
   } catch {}
 }
 
 /** The build serving this page. An answer kept by another build may have another shape, so it is not used. */
-const build = () => String(JSON.parse(document.getElementById("first-view")?.textContent ?? "{}").version);
+let embedded;
+const firstView = () => (embedded ??= JSON.parse(document.getElementById("first-view")?.textContent ?? "{}"));
+const build = () => String(firstView().version);
 
 /**
  * An answer from the server that a page kept on its last visit, so the next one paints at once. Null when there
@@ -262,7 +265,7 @@ export function start(load, review) {
   review?.(Number(document.querySelector('.side nav a[href="/history"] .nav-count')?.textContent ?? 0));
   loadPage = load;
   startRail();
-  const first = JSON.parse(/** @type {HTMLElement} */ ($("first-view")).textContent ?? "{}");
+  const first = firstView();
   revision = first.revision;
   pageName = first.page;
   // A profile picture that will not load gives way to the person's initials.
