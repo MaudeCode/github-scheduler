@@ -226,7 +226,7 @@ try {
       assert.equal(await page.locator('#detail h2[data-kept="1"]').count(), 1, "filtering preserves the selected detail");
       assert.deepEqual(detailReads, [], "local filtering needs no preview or history reads");
       // Capture actual release cache writes and row identity while a slower repository is outstanding.
-      const batch = await context.newPage();
+      const batch = await browser.newPage({ storageState: { cookies: await context.cookies(), origins: [] } });
       try {
         await batch.addInitScript(() => {
           localStorage.removeItem("releases.views");
@@ -238,6 +238,17 @@ try {
           };
         });
         await batch.route("**/api/events*", () => {});
+        // Revalidate identical input bytes even if a demo run finishes between the two reads.
+        const responses = new Map();
+        await batch.route("**/api/releases?*", async route => {
+          const url = route.request().url();
+          if (!responses.has(url)) {
+            const response = await route.fetch();
+            assert.equal(response.status(), 200);
+            responses.set(url, await response.body());
+          }
+          await route.fulfill({ contentType: "application/json", body: responses.get(url) });
+        });
         const held = Promise.withResolvers();
         await batch.route("**/api/releases?repository=example-org%2Fweb", route => held.resolve(route), { times: 1 });
         await batch.goto(origin + "/releases?repository=example-org/api");
@@ -248,7 +259,7 @@ try {
         assert.equal(await batch.evaluate(() => window.releaseWrites), 0, "partial batches never overwrite the cache");
         const patchWeb = patchAfterDays => h.call("PUT", "/api/release-repositories?repository=example-org/web", { patchAfterDays });
         await patchWeb(35);
-        await slow.continue();
+        await slow.fallback();
         await batch.waitForFunction(() => window.releaseWrites > 0);
         assert.equal(await selected.getAttribute("data-kept"), "1", "a different row changing preserves the selection");
         assert.equal(await batch.evaluate(() => window.releaseWrites), 1);
