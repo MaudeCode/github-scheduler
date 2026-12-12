@@ -63,13 +63,16 @@ try {
       const log = page.locator("#detail pre.log");
       await log.waitFor();
       await log.evaluate(node => node.dataset.kept = "1");
+      const beforeWarning = (await log.boundingBox()).y;
       await page.route("**/api/runs/*?*", r => r.fulfill({ status: 503, json: { error: "Run temporarily unavailable" } }), { times: 1 });
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-      await page.locator("#detail", { hasText: "Run temporarily unavailable" }).waitFor();
+      await page.getByText(/Run temporarily unavailable/).first().waitFor();
+      assert.equal((await log.boundingBox()).y, beforeWarning, "a read warning must not move an expanded log");
       assert.equal(await page.locator('#detail pre.log[data-kept="1"]').count(), 1, "a temporary failure keeps the log");
       await page.getByRole("button", { name: "Retry run details" }).click();
       await page.getByRole("button", { name: "Retry run details" }).waitFor({ state: "detached" });
       assert.equal(await log.getAttribute("data-kept"), "1");
+      assert.equal(await page.locator("#status").textContent(), "", "retry clears its own warning");
       // Signed job events identify which detail needs a refresh, even on the aggregate list.
       const runsTab = await context.newPage();
       try {

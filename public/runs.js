@@ -155,8 +155,7 @@ function tally(jobs) {
   return parts.join(" · ");
 }
 
-const stale = el("p", "", "error small");
-stale.setAttribute("role", "status");
+let warning = "";
 const retry = button("Retry run details", "refresh-cw", () => refresh([{ resource: "selection" }]), "quiet");
 
 function renderDetail() {
@@ -191,13 +190,12 @@ function renderDetail() {
   // Keep the jobs and open log nodes intact when only the read status changed.
   if (!idle && retryReason) {
     if (!retry.isConnected) pane.querySelector(".detail-bar .toolbar")?.prepend(retry);
-    if (detail && "run" in detail) {
-      stale.textContent = `Showing the last update. ${retryReason}`;
-      if (!stale.isConnected) pane.querySelector(".detail-head")?.after(stale);
-    }
-  } else {
-    stale.remove();
-    retry.remove();
+  } else retry.remove();
+  const message = retryReason && !idle && detail && "run" in detail ? `Showing the last update. ${retryReason}` : "";
+  if (message !== warning) {
+    if (message) notify(message, true);
+    else if ($("status").textContent === warning) notify("");
+    warning = message;
   }
 }
 
