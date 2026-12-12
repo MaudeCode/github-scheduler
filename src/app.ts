@@ -326,37 +326,81 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   // still running in view when the workflow also runs for pushes or pull requests.
   const releaseRuns = (repository: string, workflow: string) => fromGitHub("the release's runs", () => github.listRuns(repository, { workflow, event: "workflow_dispatch", limit: 100 }));
 
-  /**
-   * What releasing a repository would start from: its head, latest release, what is unreleased, and that release's
-   * runs. A repository releasing by tag runs what the tag's push starts; one releasing by dispatch has the runs titled
-   * after the version, and the attempt at a later version that is running or failed.
-   */
-  async function releaseView(repository: string) {
-    const state = await fromGitHub("the repository's releases", () => github.releaseState(repository));
-    const latest = latestRelease(state.tags);
-    const patchAfterDays = store.patchAfterDays(repository);
-    const [unreleased, runs, released, promotions] = await Promise.all([
-      latest ? fromGitHub("unreleased commits", () => github.unreleased(repository, latest, state.head.sha)) : null,
-      state.workflow
-        ? releaseRuns(repository, state.workflow)
-        : latest ? fromGitHub("the release's runs", () => github.listRuns(repository, { branch: latest, event: "push", limit: 10 })) : [],
-      latest ? releasedAt(repository, latest) : null,
-      state.publicWorkflow ? releaseRuns(repository, state.publicWorkflow) : [],
-    ]);
-    return remember("release", repository, {
-      repository,
-      mode: state.workflow ? ("dispatch" as const) : ("tag" as const),
-      attempt: state.workflow ? releaseAttempt(runs, latest, repository, now()) : null,
-      htmlUrl: state.htmlUrl,
-      defaultBranch: state.defaultBranch,
-      head: state.head,
-      latest: latest && { tag: latest, url: `${state.htmlUrl}/releases/tag/${encodeURIComponent(latest)}`, releasedAt: released === null ? null : new Date(released).toISOString() },
+  // Keep the projected comparison with the exact release snapshot that produced it. Only follow-up
+  // reads can opt into reuse. The ordinary API, release decisions and automatic patch checks stay fresh.
+  async function releaseSnapshot(repository: string) {
+    const { tags, ...state } = await fromGitHub("the repository's releases", () => github.releaseState(repository));
+    return { state, latest: latestRelease(tags) };
+  }
+
+  async function compareRelease(repository: string, { state, latest }: Awaited<ReturnType<typeof releaseSnapshot>>) {
+    const unreleased = latest ? await fromGitHub("unreleased commits", () => github.unreleased(repository, latest, state.head.sha)) : null;
+    return {
       unreleased: unreleased && unreleased.count,
       commits: (unreleased?.commits ?? []).slice(0, UNRELEASED_SHOWN).map(({ body: _, ...c }) => c),
       compareUrl: latest && `${state.htmlUrl}/compare/${encodeURIComponent(latest)}...${state.head.sha}`,
       next: nextReleases(latest),
       // Which of them the commits since the latest release call for, by their Conventional Commits types.
       suggested: suggestRelease(latest, (unreleased?.commits ?? []).map((c) => c.body), unreleased?.count),
+    };
+  }
+
+  type ReleaseInputs = {
+    at: number;
+    snapshot: ReturnType<typeof releaseSnapshot>;
+    comparison?: ReturnType<typeof compareRelease>;
+    runs?: WorkflowRun[];
+    promotions?: WorkflowRun[];
+  };
+  const releaseInputs = new Map<string, ReleaseInputs>();
+
+  async function releaseView(repository: string, progress: string | null) {
+    const cached = (progress === "1" || progress === "release" || progress === "public") && releaseInputs.get(repository);
+    if (cached && now() - cached.at < 60_000) {
+      const view = await readRelease(repository, cached, progress);
+      if (view) return view;
+    }
+    const entry = { at: now(), snapshot: releaseSnapshot(repository) };
+    // Bound retained comparisons and workflow lists even when API callers rotate through many repositories.
+    releaseInputs.delete(repository);
+    if (releaseInputs.size >= 64) releaseInputs.delete(releaseInputs.keys().next().value!);
+    releaseInputs.set(repository, entry);
+    try {
+      return await readRelease(repository, entry, null);
+    } catch (err) {
+      if (releaseInputs.get(repository) === entry) releaseInputs.delete(repository);
+      throw err;
+    }
+  }
+
+  async function readRelease(repository: string, entry: ReleaseInputs, progress: string | null) {
+    const snapshot = await entry.snapshot;
+    const { state, latest } = snapshot;
+    const [comparison, runs, released, promotions] = await Promise.all([
+      entry.comparison ??= compareRelease(repository, snapshot),
+      progress === "public" && entry.runs ? entry.runs : state.workflow
+        ? releaseRuns(repository, state.workflow)
+        : latest ? fromGitHub("the release's runs", () => github.listRuns(repository, { branch: latest, event: "push", limit: 10 })) : [],
+      latest ? releasedAt(repository, latest) : null,
+      progress === "release" && entry.promotions ? entry.promotions : state.publicWorkflow ? releaseRuns(repository, state.publicWorkflow) : [],
+    ]);
+    const attempt = state.workflow ? releaseAttempt(runs, latest, repository, now()) : null;
+    // A successful tag-last run can precede its tag in GitHub's list. Check until the tag appears.
+    if (progress && attempt?.run.conclusion === "success") return null;
+    if (state.publicWorkflow) {
+      entry.runs = runs;
+      entry.promotions = promotions;
+    }
+    const patchAfterDays = store.patchAfterDays(repository);
+    const view = {
+      repository,
+      mode: state.workflow ? ("dispatch" as const) : ("tag" as const),
+      attempt,
+      htmlUrl: state.htmlUrl,
+      defaultBranch: state.defaultBranch,
+      head: state.head,
+      latest: latest && { tag: latest, url: `${state.htmlUrl}/releases/tag/${encodeURIComponent(latest)}`, releasedAt: released === null ? null : new Date(released).toISOString() },
+      ...comparison,
       // The operator's automatic patch release: the days allowed without one, and when the next is due. A repository
       // with no release yet has nothing to patch, so none is due.
       patch: patchAfterDays && { afterDays: patchAfterDays, dueAt: released === null ? null : new Date(released + patchAfterDays * DAY).toISOString() },
@@ -367,7 +411,9 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         workflow: state.publicWorkflow,
         runs: [latest && promotionView(promotions, latest, repository)].filter((p) => p !== null),
       },
-    });
+    };
+    if (releaseInputs.get(repository) === entry) remember("release", repository, view);
+    return view;
   }
 
   /**
@@ -375,6 +421,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
    * Releases page whoever cut it, so what an agent releases is what the page shows.
    */
   function afterRelease(repository: string): void {
+    releaseInputs.delete(repository);
     store.addReleaseRepository(repository, now());
     publish([{ resource: "runs", repository }]);
   }
@@ -870,8 +917,13 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     }
     const name = payload?.repository?.full_name;
     const repository = typeof name === "string" ? name : null;
-    if (repository) github.invalidateReads(repository);
     const event = req.headers.get("x-github-event") ?? "unknown";
+    if (repository) {
+      github.invalidateReads(repository);
+      if (event !== "workflow_job") {
+        for (const key of releaseInputs.keys()) if (key.toLowerCase() === repository.toLowerCase()) releaseInputs.delete(key);
+      }
+    }
     store.recordDelivery(event, repository, now());
     const runId = payload?.workflow_run?.id ?? payload?.workflow_job?.run_id;
     publish(repository && (event === "workflow_run" || event === "workflow_job")
@@ -1018,7 +1070,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     }
 
     if (resource === "releases" && parts.length === 1 && (method === "GET" || method === "POST")) {
-      if (method === "GET") return json(await releaseView(await repositoryFor(principal, "release", url)));
+      if (method === "GET") return json(await releaseView(await repositoryFor(principal, "release", url), url.searchParams.get("progress")));
       authorize(principal, "release");
       const body = await readJson(req);
       const repository = await bodyRepository(principal, body);

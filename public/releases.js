@@ -33,6 +33,7 @@ const ROW_FRESH_MS = 60_000;
 
 /** The repositories on the page. @type {string[]} */
 let repositories = [];
+let inventoryAt = 0;
 /** GET /api/releases per repository; ones kept from the last visit until this visit has read them. @type {Record<string, any>} */
 let views = recallAnswer(KEPT) ?? {};
 /** When this visit read each repository, or why it couldn't. @type {Map<string, { at: number, error?: string }>} */
@@ -331,10 +332,20 @@ function render() {
   renderDetail();
 }
 
+/** Which run lists still need following for the selected release. @param {any} v */
+function progressOf(v) {
+  if (!v) return "";
+  const releasing = v.runs.some((/** @type {any} */ r) => r.active) || v.attempt?.state === "running" || awaiting(v);
+  const promoting = promotion(v)?.run.active || awaitingPromotion(v);
+  return releasing && promoting ? "1" : promoting ? "public" : releasing ? "release" : "";
+}
+
 /** Read one repository's release state and show it. @param {string} repository */
-async function load(repository) {
+async function load(repository, progress = "") {
   try {
-    views[repository] = await api("GET", `/api/releases?${new URLSearchParams({ repository })}`);
+    const query = new URLSearchParams({ repository });
+    if (progress) query.set("progress", progress);
+    views[repository] = await api("GET", `/api/releases?${query}`);
     read.set(repository, { at: Date.now() });
   } catch (err) {
     read.set(repository, { at: Date.now(), error: /** @type {Error} */ (err).message });
@@ -348,8 +359,10 @@ async function load(repository) {
  * @param {import("./lib/api.js").Change[]} [changes] */
 async function readAll(changes) {
   const previous = split.selected;
-  if (!changes || changes.some((c) => c.resource === "releases")) {
+  const poll = changes?.every((c) => c.resource === "poll");
+  if (!changes || changes.some((c) => c.resource === "releases") || (poll && Date.now() - inventoryAt >= ROW_FRESH_MS)) {
     ({ repositories } = await api("GET", "/api/release-repositories"));
+    inventoryAt = Date.now();
     if (settle()) resetSelection();
     split.render();
   }
@@ -358,9 +371,10 @@ async function readAll(changes) {
     if (changes && !changes.some((c) => !c.repository || sameName(c.repository, r))) return false;
     return r === split.selected || Date.now() - (read.get(r)?.at ?? 0) > ROW_FRESH_MS;
   });
-  await Promise.all(due.map(load));
-  const v = view();
-  return Boolean(v && (v.runs.some((/** @type {any} */ r) => r.active) || v.attempt?.state === "running" || awaiting(v) || promotion(v)?.run.active || awaitingPromotion(v)));
+  // A just-cut tag must become visible before progress reads can reuse its snapshot.
+  const progress = poll && previous === split.selected && fresh() && !awaiting(view()) ? progressOf(view()) : "";
+  await Promise.all(due.map((r) => load(r, r === split.selected ? progress : "")));
+  return Boolean(progressOf(view()));
 }
 
 /** Cut the chosen version at `at`, one of the unreleased commits; the head when none is given. @param {any} [at] */

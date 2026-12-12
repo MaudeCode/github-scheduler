@@ -110,6 +110,28 @@ test("with a signing key, the tag names the signer and carries an SSH signature 
   expect(() => loadConfig({ ...base, ...signer })).toThrow("must be an OpenSSH ed25519 private key without a passphrase");
 });
 
+test("following a release reads just its runs until it succeeds and the tag appears", async () => {
+  const head = released();
+  h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
+  const start = await cut("v1.1.0", head);
+  const follow = async () => (await h.call("GET", `/api/releases?repository=${repository}&progress=1`)).body;
+  const cold = await state();
+  expect(cold.body.attempt.state).toBe("running");
+  const before = h.fake.requests.length;
+  expect(await follow()).toEqual(cold.body);
+  expect(h.fake.requests.slice(before)).toEqual([`GET /repos/${repository}/actions/workflows/release.yml/runs`]);
+
+  h.fake.tagListLagMs = 10_000;
+  h.fake.completeRun(start.body.release.run.id);
+  expect((await follow()).attempt.state).toBe("running");
+  h.clock.advance(11_000);
+  const shipped = await follow();
+  expect([shipped.latest.tag, shipped.attempt, shipped.unreleased]).toEqual(["v1.1.0", null, 0]);
+  h.fake.commit(repository, "feat: external change");
+  h.clock.advance(61_000);
+  expect((await follow()).unreleased).toBe(1);
+});
+
 test("a tag-last repository releases by dispatching its release workflow, which tags only when it succeeds", async () => {
   const head = released();
   h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
@@ -294,6 +316,17 @@ async function publishable() {
 }
 const makePublic = (tag: string, headers?: Record<string, string>) => h.call("POST", "/api/releases/public", { repository, tag }, headers);
 const promotion = async () => (await state()).body.public;
+
+test("following a promotion leaves idle release runs alone", async () => {
+  await publishable();
+  const started = await makePublic("v1.0.0");
+  expect(started.status).toBe(202);
+  const cold = await state();
+  const before = h.fake.requests.length;
+  const poll = await h.call("GET", `/api/releases?repository=${repository}&progress=public`);
+  expect(poll.body).toEqual(cold.body);
+  expect(h.fake.requests.slice(before)).toEqual([`GET /repos/${repository}/actions/workflows/testflight-public.yml/runs`]);
+});
 
 test("a repository offers making a release public only with a testflight-public.yml that takes a tag", async () => {
   released();
