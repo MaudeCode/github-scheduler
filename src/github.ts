@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createPrivateKey, sign, type KeyObject } from "node:crypto";
+import { createHash, createPrivateKey, sign, type KeyObject } from "node:crypto";
 import type { Logger } from "./log";
 import { signedTag, type TagSigner } from "./signing";
 import type { AttemptOutcome, DispatchRequest } from "./store";
@@ -152,7 +152,7 @@ export class GitHubClient {
   }
 
   /** `path` is relative to the API URL, or an absolute pagination URL on the same origin. */
-  private async request(method: string, path: string, auth: string, body?: unknown): Promise<Response> {
+  private async request(method: string, path: string, auth: string, body?: unknown, etag?: string): Promise<Response> {
     this.checkBlocked();
     if (this.activeRequests < MAX_CONCURRENT_REQUESTS) this.activeRequests++;
     else {
@@ -167,6 +167,7 @@ export class GitHubClient {
         method,
         headers: {
           Accept: "application/vnd.github+json",
+          ...(etag && { "If-None-Match": etag }),
           Authorization: `Bearer ${auth}`,
           "X-GitHub-Api-Version": API_VERSION,
           "User-Agent": "github-scheduler",
@@ -273,23 +274,49 @@ export class GitHubClient {
   /** Only parsed JSON is shared. Each reader walks its own pagination links. */
   private pendingReads = new Map<string, Promise<{ body: unknown; next: string | null }>>();
 
+  // Keep at most 128 small metadata/list pages. Never retain raw credentials in the cache.
+  private validators = new Map<string, { etag: string; body: unknown; next: string | null }>();
+
   invalidateReads(repository: string): void {
     const prefix = repository.toLowerCase() + "\n";
     for (const key of this.pendingReads.keys()) if (key.startsWith(prefix)) this.pendingReads.delete(key);
+    for (const key of this.validators.keys()) if (key.startsWith(prefix)) this.validators.delete(key);
     this.opts.onInvalidate(repository);
   }
 
   private readPage(path: string, auth: string, what: string) {
-    const load = async () => {
-      const res = await this.request("GET", path, auth);
-      if (!res.ok) throw await this.fail(res, what);
-      return { body: await res.json(), next: nextPage(res.headers.get("link"), this.opts.apiUrl) };
-    };
     const url = path.startsWith("http") ? path : this.opts.apiUrl + path;
-    const repository = new URL(url).pathname.match(/\/repos\/([^/]+\/[^/]+)/)?.[1];
+    const match = new URL(url).pathname.match(/\/repos\/([^/]+\/[^/]+)(.*)$/);
+    const repository = match?.[1];
+    const key = repository ? repository.toLowerCase() + "\n" + url + "\n" + createHash("sha256").update(auth).digest("hex") : "";
+    const validate = !!key && ["", "/branches", "/tags", "/actions/workflows", "/contents/.github/workflows"].includes(match?.[2] ?? "");
+    const load = async () => {
+      const cached = validate ? this.validators.get(key) : undefined;
+      let res = await this.request("GET", path, auth, undefined, cached?.etag);
+      if (res.status === 304) {
+        // Invalidation or eviction may have detached the representation during the request.
+        if (cached && this.validators.get(key) === cached) return cached;
+        res = await this.request("GET", path, auth);
+      }
+      if (!res.ok) throw await this.fail(res, what);
+      const next = nextPage(res.headers.get("link"), this.opts.apiUrl);
+      const etag = validate && res.headers.get("etag");
+      if (!etag) {
+        if (cached && this.validators.get(key) === cached) this.validators.delete(key);
+        return { body: await res.json(), next };
+      }
+      const bytes = await res.bytes();
+      const body: unknown = JSON.parse(new TextDecoder().decode(bytes));
+      if (this.pendingReads.get(key) === value) {
+        this.validators.delete(key);
+        if (bytes.byteLength <= 256 * 1024) {
+          if (this.validators.size >= 128) this.validators.delete(this.validators.keys().next().value!);
+          this.validators.set(key, { etag, body, next });
+        }
+      }
+      return { body, next };
+    };
     if (!repository) return load();
-    // The credential distinguishes installations and permission scopes. This key lives only during the read.
-    const key = repository.toLowerCase() + "\n" + url + "\n" + auth;
     const pending = this.pendingReads.get(key);
     if (pending) return pending;
     const value = load().finally(() => {
@@ -450,7 +477,7 @@ export class GitHubClient {
     }
   }
 
-  // ponytail: plain TTL; conditional requests (ETag, 304s are free) if listings ever need to be fresher.
+  // The listing lifetime avoids a network trip. On expiry eligible pages revalidate through readPage.
   private listing<T>(kind: string, repository: string, load: () => Promise<T>, ttl = LISTING_TTL_MS, loadedAt = this.opts.now()): Promise<T> {
     const key = `${kind}:${repository.toLowerCase()}`;
     const hit = this.listings.get(key);

@@ -145,7 +145,7 @@ The repositories you can schedule are the ones the GitHub App is installed on. T
 
 Release and schedule discovery share a repository’s workflow directory for a minute and read each distinct workflow file once per process by its blob SHA.
 
-Scheduler shares in-flight token refreshes and identical repository JSON reads, including pages of jobs. Webhooks and writes detach older reads so later callers get fresh data. Scheduler limits GitHub API traffic to eight simultaneous requests across all callers. If GitHub throttles a request, queued calls honor the same backoff before reaching GitHub. The log records the affected endpoint, GitHub's request ID and the retry time.
+Scheduler shares in-flight token refreshes and identical repository JSON reads, including pages of jobs. Webhooks and writes detach older reads so later callers get fresh data. When GitHub provides ETags, repository metadata, workflow directories and lists of workflows, branches and tags revalidate unchanged pages without downloading their bodies. A revalidation still makes a request. Scheduler limits GitHub API traffic to eight simultaneous requests across all callers. If GitHub throttles a request, queued calls honor the same backoff before reaching GitHub. The log records the affected endpoint, GitHub's request ID and the retry time.
 
 If you remove a repository from the installation, its schedules stay, but each dispatch is recorded as rejected with "GitHub App is not installed on owner/repo" and nothing is sent. If GitHub cannot be reached, the last loaded list keeps working; a freshly started service that has never loaded the list refuses new schedules with a 503 until it can.
 
