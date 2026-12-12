@@ -174,6 +174,8 @@ Every occurrence is identified by schedule, trigger kind, and UTC instant, enfor
 | `unknown` | Timeout, disconnect, 5xx, or the service stopped mid-request. GitHub may or may not have created a run. | **Never replayed.** Reconciliation lists `workflow_dispatch` runs of that workflow created within a minute before to 10 minutes after the attempt. If exactly one run on the dispatched ref is not linked to another attempt, it is linked. Checks repeat each minute, up to 10 times. Otherwise it waits for the operator. |
 | `abandoned` | An operator confirmed an unknown attempt created no run. | Use "Run now" to dispatch again deliberately. |
 
+A slow status check, reconciliation or automatic patch check can overlap the next due dispatch pass. Each pass has only one active instance. Dispatches have priority within the shared GitHub limit, with a turn reserved for a waiting read after three priority handoffs.
+
 Workflow status is separate from dispatch state. For accepted runs, the scheduler polls the run (at most 20 per tick, each at most once a minute, for 48 hours) and stores `status` and `conclusion`.
 
 Exactly-once delivery across SQLite and GitHub is not guaranteed. The service guarantees that it never silently sends a second request for an occurrence whose first request may have reached GitHub.
@@ -226,7 +228,7 @@ All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's ses
 | `POST /api/webhook` | Make a new secret, which turns the webhook on or replaces the old secret at once. `201` with the same shape. |
 | `POST /webhooks/github` | Where the GitHub App delivers. No auth: a delivery must carry `X-Hub-Signature-256` made with the secret. `204` when accepted, `401` for a bad signature, `404` while the webhook is off, `400` for a body that isn't JSON, `413` over 1 MB. |
 | `GET /healthz` | Liveness, no auth. |
-| `GET /readyz` | Database reachable, last tick time; no auth. |
+| `GET /readyz` | Database reachable, last completed dispatch pass time; no auth. |
 
 `/api/workflows`, `/api/refs`, `/api/runs`, `/api/jobs` and `/api/releases` return `404` when the App is not installed on the repository, which is also the answer when `repository` is missing or outside an API token's list. They return `503` when the installed repositories can't be loaded, and `502` when GitHub can't answer.
 
