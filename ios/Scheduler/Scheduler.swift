@@ -124,29 +124,15 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
                 web.trailingAnchor.constraint(equalTo: area.trailingAnchor), web.topAnchor.constraint(equalTo: area.topAnchor),
                 web.bottomAnchor.constraint(equalTo: area.bottomAnchor)])
         }
-        guard let rail = currentRail else {
-            content.navigationItem.leftBarButtonItem = nil
-            content.setToolbarItems([], animated: false)
-            nav.setNavigationBarHidden(true, animated: false)
-            nav.setToolbarHidden(true, animated: false)
-            return
+        let rail = currentRail.flatMap { state in
+            state.tabs.indices.contains(selectedIndex) && state.tabs[selectedIndex].path == state.tab ? state : nil
         }
-        nav.setNavigationBarHidden(!rail.back, animated: false)
-        content.navigationItem.leftBarButtonItem = rail.back ? UIBarButtonItem(
-            image: UIImage(systemName: "chevron.backward"), primaryAction: UIAction(title: "Back") { [weak self] _ in
-                self?.command("back", context: rail.context)
-            }) : nil
-        let pageItems = rail.actions.map { action in
-            let item = UIBarButtonItem(image: UIImage(systemName: action.symbol ?? "circle"), primaryAction: UIAction(title: action.name) { [weak self] _ in
-                self?.command("openAction", path: action.path, context: rail.context)
-            })
-            if let count = action.badge, count > 0 { item.badge = .count(count) }
-            item.accessibilityLabel = action.name
-            return item
+        content.updateTools(rail?.actions ?? [], back: rail?.back ?? false) { [weak self] name, path in
+            guard let self, let active = self.currentRail else { return }
+            self.command(name, path: path, context: active.context)
         }
-        content.setToolbarItems(pageItems, animated: false)
-        nav.setToolbarHidden(pageItems.isEmpty, animated: false)
-        content.navigationItem.leftBarButtonItem?.accessibilityLabel = "Back"
+        nav.setNavigationBarHidden(rail?.back != true, animated: false)
+        nav.setToolbarHidden(rail?.actions.isEmpty != false, animated: false)
     }
 
     private func command(_ name: String, path: String = "", context: String, value: String = "", revision: Int = 0) {
