@@ -8,7 +8,7 @@ import type { WorkflowRun } from "../src/github";
 import { promotionRunTag, releaseRunTag } from "../src/projection";
 import { tagPayload } from "../src/signing";
 import { compareVersions, latestRelease, nextReleases, parseVersion, suggestRelease } from "../src/validation";
-import { REPOS, harness, type Harness } from "./harness";
+import { REPOS, OPERATOR_TOKEN, deliver, harness, type Harness } from "./harness";
 
 let h: Harness;
 afterEach(() => h?.cleanup());
@@ -108,6 +108,35 @@ test("with a signing key, the tag names the signer and carries an SSH signature 
   expect(() => loadConfig({ ...base, TAG_SIGNER_NAME: "Release Bot" })).toThrow("Tag signing is partially configured");
   writeFileSync(keyFile, "not a key");
   expect(() => loadConfig({ ...base, ...signer })).toThrow("must be an OpenSSH ed25519 private key without a passphrase");
+});
+
+test("a signed progress event reuses the matching release snapshot until completion", async () => {
+  const head = released();
+  h.fake.setWorkflows(repository, [TAG_LAST_RELEASE, TESTFLIGHT_PUBLIC]);
+  const { secret } = (await h.call("POST", "/api/webhook")).body;
+  const { id } = (await cut("v1.1.0", head)).body.release.run;
+  const initial = (await state()).body;
+  const stream = await h.app.fetch(new Request("http://scheduler.test/api/events?scoped=1", { headers: { authorization: `Bearer ${OPERATOR_TOKEN}` } }));
+  const reader = stream.body!.getReader();
+  try {
+    await reader.read();
+    const event = async (status: string) => {
+      await deliver(h, secret, "workflow_run", { repository: { full_name: repository }, workflow_run: { id, status, event: "workflow_dispatch" } });
+      const frame = new TextDecoder().decode((await reader.read()).value);
+      return JSON.parse(frame.split("data: ")[1]!).changes.find((c: { resource: string }) => c.resource === "runs");
+    };
+    const change = await event("in_progress");
+    expect(change.progress).toBe("release");
+    const before = h.fake.requests.length;
+    const result = await h.call("GET", `/api/releases?repository=${repository}&progress=${change.progress}`);
+    expect(result.body).toEqual(initial);
+    expect(h.fake.requests.slice(before)).toEqual([`GET /repos/${repository}/actions/workflows/release.yml/runs`]);
+    h.fake.completeRun(id);
+    expect((await event("completed")).progress).toBeUndefined();
+    expect((await state()).body.latest.tag).toBe("v1.1.0");
+  } finally {
+    await reader.cancel();
+  }
 });
 
 test("following a release reads just its runs until it succeeds and the tag appears", async () => {

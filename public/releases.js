@@ -414,7 +414,13 @@ async function readAll(changes) {
   });
   // A just-cut tag must become visible before progress reads can reuse its snapshot.
   const progress = poll && previous === split.selected && fresh() && !awaiting(view()) ? progressOf(view()) : "";
-  await Promise.all(due.map((r) => load(r, r === split.selected ? progress : "")));
+  await Promise.all(due.map((r) => {
+    if (poll) return load(r, r === split.selected ? progress : "");
+    const hints = changes?.filter((c) => !c.repository || sameName(c.repository, r));
+    if (!hints?.length || !read.has(r) || read.get(r)?.error || hints.some((c) => !c.progress)) return load(r);
+    const modes = new Set(hints.map((c) => c.progress));
+    return load(r, modes.size > 1 ? "1" : hints[0]?.progress);
+  }));
   if (settle()) {
     resetSelection();
     split.render();
