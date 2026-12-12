@@ -56,6 +56,13 @@ jobs:
         with:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
+      - name: Require a render signal after a browser response
+        run: |
+          awk '
+            /[.]waitForTimeout[(]/ && response { print FILENAME ":" FNR " Await the page update instead of sleeping after a response"; failed = 1 }
+            { response = /[.]waitForResponse[(]/ }
+            END { exit failed }
+          ' scripts/check-*.mjs
       # Under a minute as a rule. --with-deps downloads some 140 system packages for WebKit from the runner's Ubuntu
       # mirror, and a slow mirror once kept this going until the job's limit cancelled it, so it fails here instead.
       - name: Install the browsers the pinned Playwright drives

@@ -21,7 +21,7 @@ h = harness({ realTime: true, demo: true, env: {
   PUBLIC_URL: origin, OIDC_ALLOWED_GROUPS: "admins",
 } });
 const schedule = await h.createSchedule({ name: "Talaria Nightly" });
-await h.call("POST", `/api/schedules/${schedule.id}/trigger`);
+const nightly = await h.call("POST", `/api/schedules/${schedule.id}/trigger`);
 const sizes = [[382, 580], [594, 368], [385, 571], [669, 867], [951, 585], [1440, 900]];
 try {
   for (const [engine, type] of Object.entries({ chromium, webkit })) {
@@ -331,18 +331,19 @@ try {
       await page.locator("#history-q").fill("nightly");
       assert.deepEqual([obsolete > 0, await page.locator("#history .error").count()], [true, 1], "history never leaves a non-pending filter on skeletons");
       await page.keyboard.press("Escape");
+      const retainedAfterRefresh = selector => page.evaluate(async selector => {
+        const entry = document.querySelector('script[type="module"]').src;
+        const { refresh } = await import(new URL("./lib/api.js", entry).href);
+        const row = document.querySelector(selector);
+        const option = document.querySelector(".popover-panel select option");
+        await refresh();
+        return [row === document.querySelector(selector), option === document.querySelector(".popover-panel select option")];
+      }, selector);
       // Wait for the page load promise itself so a late network response cannot mask a redraw.
       for (const [path, selector] of [["/", "#schedule-list li a"], ["/tokens", "#token-list li a"], ["/history", "#history .timeline li"]]) {
         await page.goto(origin + path);
         await page.locator(selector).first().waitFor();
-        const retained = await page.evaluate(async selector => {
-          const entry = document.querySelector('script[type="module"]').src;
-          const { refresh } = await import(new URL("./lib/api.js", entry).href);
-          const row = document.querySelector(selector);
-          const option = document.querySelector(".popover-panel select option");
-          await refresh();
-          return [row === document.querySelector(selector), option === document.querySelector(".popover-panel select option")];
-        }, selector);
+        const retained = await retainedAfterRefresh(selector);
         assert.deepEqual(retained, [true, true], path + " preserves unchanged rows and filter choices");
       }
       // The count stays exact even when the comparison is too large to list.
@@ -706,6 +707,8 @@ try {
           h.restart();
           h.app.store.db.exec("DELETE FROM page_snapshots");
         };
+        // The demo Nightly would otherwise finish mid-poll and legitimately replace the list.
+        h.fake.completeRun(nightly.body.occurrence.latestAttempt.run.id);
         startWithoutSnapshots();
         const emptyStates = () => page.evaluate(() => [...document.querySelectorAll("#runs-empty, #releases-empty")].filter((e) => !e.hidden).length);
         await page.goto(origin + "/releases?repository=example-org/api", { waitUntil: "commit" });
@@ -725,6 +728,12 @@ try {
         // seconds, so content that shows within them cannot have come from it, however slow the machine running this.
         const settled = () => page.waitForFunction(() => !document.querySelector(".bone, .skeleton"), null, { timeout: 15_000 });
         await settled();
+        // Measure a completed read against the fully loaded list, before the return visit can race it.
+        const [response, [retained]] = await Promise.all([
+          page.waitForResponse(r => new URL(r.url()).pathname === "/api/runs"),
+          retainedAfterRefresh("#run-list a"),
+        ]);
+        assert(response.ok() && retained, `${engine}: an unchanged list is not rebuilt`);
         h.fake.latencyMs = 4_000;
         for (const [path, content] of [["/releases?repository=example-org/api", "#d-runs a"], ["/runs?repository=example-org/api", "#run-list a"]]) {
           const answered = h.fake.requests.length;
@@ -733,12 +742,7 @@ try {
           assert.equal(h.fake.requests.length, answered, `${engine} ${path}: the return visit painted before GitHub answered`);
         }
         h.fake.latencyMs = 150;
-        // A poll that brings nothing new leaves the page's elements alone.
         await page.locator("#detail .job").first().waitFor();
-        await page.evaluate(() => (document.querySelector("#run-list a").dataset.kept = "1"));
-        await Promise.all([page.waitForResponse((r) => r.url().includes("/api/runs?")), page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")))]);
-        await page.waitForTimeout(300);
-        assert.equal(await page.locator('#run-list a[data-kept="1"]').count(), 1, `${engine}: an unchanged list is not rebuilt`);
         // What the browser kept can go stale: an answer in a shape this build no longer draws, and a list of
         // repositories that has since changed. Both are replaced, and neither leaves the page stuck or showing an error.
         await page.evaluate(() => {
