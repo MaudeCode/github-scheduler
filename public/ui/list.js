@@ -1,7 +1,40 @@
 // @ts-check
 // Pick lists: the rows of a list pane, and their placeholders.
 import { runHref } from "../lib/format.js";
-import { agoEl, bone, durationEl, el, svgIcon, toneDot } from "./elements.js";
+import { agoEl, bone, durationEl, el, show, svgIcon, toneDot } from "./elements.js";
+
+const mounted = new WeakMap();
+
+/** Reconcile membership and order without detaching unchanged nodes. The caller owns each row's contents.
+ * @template {string | number} K
+ * @template {HTMLElement} T
+ * @param {HTMLElement} parent @param {K[]} keys @param {(key: K) => T} create
+ * @returns {Map<K, T>}
+ */
+export function keyedList(parent, keys, create) {
+  const previous = mounted.get(parent);
+  const next = new Map(keys.map(key => [key, previous?.get(key) ?? create(key)]));
+  const keep = new Set(next.values());
+  for (const child of Array.from(parent.children)) if (!keep.has(child)) child.remove();
+  let index = 0;
+  for (const node of next.values()) {
+    const before = parent.children.item(index++);
+    if (node !== before) parent.insertBefore(node, before);
+  }
+  mounted.set(parent, next);
+  return next;
+}
+
+/** @template {{ id: number }} T
+ * @param {HTMLElement} list @param {T[]} items @param {(item: T) => unknown} signature @param {(item: T) => HTMLLIElement} build
+ */
+export function updateRows(list, items, signature, build) {
+  const nodes = keyedList(list, items.map(item => item.id), () => el("li"));
+  for (const item of items) {
+    const li = nodes.get(item.id);
+    if (li) show(li, signature(item), () => Array.from(build(item).childNodes));
+  }
+}
 
 /** Placeholder items for a `.pick-list` or `.rows` list still loading, shaped like the real ones. @param {number} n */
 export function skeletonItems(n) {

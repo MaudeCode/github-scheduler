@@ -1,13 +1,13 @@
 // @ts-check
 import { confirmAction } from "./ui/confirm.js";
 import { block, detailHead, hero } from "./ui/detail.js";
-import { pickItem } from "./ui/list.js";
+import { updateRows, pickItem } from "./ui/list.js";
 import { splitPage } from "./ui/split.js";
 import { listFilters } from "./ui/filters.js";
 import { api, refresh, start } from "./lib/api.js";
 import { plural, sameName, when } from "./lib/format.js";
 import { dialogChrome, formDialog } from "./ui/dialog.js";
-import { $, agoEl, button, checkbox, copyValue, el, relativeEl, showCount } from "./ui/elements.js";
+import { $, agoEl, button, checkbox, copyValue, el, relativeEl, show, showCount } from "./ui/elements.js";
 import { notify } from "./ui/notify.js";
 import { repositoryChoices, repositoryLink, repositoryPicker } from "./ui/repositories.js";
 
@@ -61,19 +61,18 @@ function render() {
   $("tokens-empty").hidden = tokens.length > 0;
   $("tokens-none").hidden = !tokens.length || listed.length > 0;
   showCount("tokens-count", tokens.length);
-  $("token-list").replaceChildren(
-    ...listed.map((t) => {
-      const { li, a } = pickItem({
-        status: t.lastUsedAt ? { label: "In use", tone: "ok" } : { label: "Never used", tone: "neutral" },
-        name: t.name,
-        sub: summary(t),
-        lead: t.lastUsedAt ? agoEl(t.lastUsedAt) : "Never used",
-        off: !t.lastUsedAt,
-      });
-      split.link(a, t.id);
-      return li;
-    }),
-  );
+  const params = filters.params();
+  updateRows($("token-list"), listed, (t) => [t.name, t.lastUsedAt, summary(t), split.selected === String(t.id), params], (t) => {
+    const { li, a } = pickItem({
+      status: t.lastUsedAt ? { label: "In use", tone: "ok" } : { label: "Never used", tone: "neutral" },
+      name: t.name,
+      sub: summary(t),
+      lead: t.lastUsedAt ? agoEl(t.lastUsedAt) : "Never used",
+      off: !t.lastUsedAt,
+    });
+    split.link(a, t.id);
+    return li;
+  });
   renderDetail();
 }
 
@@ -95,7 +94,11 @@ function renderDetail() {
   const t = tokens.find((x) => String(x.id) === split.selected);
   pane.className = t ? "detail-pane" : "detail-pane idle";
   document.title = t ? `${t.name} · Tokens · GitHub Scheduler` : "Tokens · GitHub Scheduler";
-  if (!t) return pane.replaceChildren(el("p", tokens.length ? "Choose a token" : ""));
+  show(pane, [t, Boolean(tokens.length)], () => t ? tokenDetails(t) : [el("p", tokens.length ? "Choose a token" : "")]);
+}
+
+/** @param {any} t */
+function tokenDetails(t) {
   const actions = [
     button("Edit", "pencil", async () => openEditor(t)),
     button("Regenerate", "rotate-ccw", async () => {
@@ -138,13 +141,13 @@ function renderDetail() {
     repositories.append(rows);
   } else repositories.append(el("p", "Every repository the GitHub App is installed on", "muted small"));
 
-  pane.replaceChildren(
+  return [
     detailHead(t.name, `Created ${when(t.createdAt)}`, ...actions),
     used,
     lines("Access", access, "No access. Edit the token to grant some."),
     repositories,
     lines("Limits", LIMIT_KEYS.filter((k) => t.limits[k]).map((k) => [LIMITS[k].label, String(t.limits[k])]), "No limits"),
-  );
+  ];
 }
 
 /** Keep the choice among what is shown, then draw. */

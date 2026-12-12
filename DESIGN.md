@@ -16,6 +16,7 @@ Every piece of shared UI has one implementation. Find it here and call it; if wh
 | Link that leaves the site, "Open on GitHub" | `externalLink`, `githubLink` | `ui/elements.js` |
 | Relative time that stays current; the same in a few characters, past ("11m") and to come ("in 12h"); a running time that counts up each second | `relativeEl`, `agoEl`, `untilEl`, `durationEl` | `ui/elements.js` |
 | Copy a field's value to the clipboard | `copyValue` | `ui/elements.js` |
+| Stable list membership and per-row updates | `keyedList`, `updateRows` | `ui/list.js` |
 | Placeholder bar while loading | `bone` | `ui/elements.js` |
 | Fill a node only when its data changed | `show` | `ui/elements.js` |
 | Change the page inside a transition, sliding into an item and back out where one pane shows at a time | `transition` | `ui/elements.js` |

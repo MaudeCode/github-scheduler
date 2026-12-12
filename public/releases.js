@@ -11,7 +11,7 @@ import { api, following, keepAnswer, paintKept, recallAnswer, refresh, start } f
 import { plural, repositoryName, repositoryOwner, runHref, sameName } from "./lib/format.js";
 import { formDialog } from "./ui/dialog.js";
 import { $, badge, bone, button, el, externalLink, githubLink, relativeEl, show, showCount } from "./ui/elements.js";
-import { pickItem, runItem, skeletonList } from "./ui/list.js";
+import { keyedList, pickItem, runItem, skeletonList } from "./ui/list.js";
 import { notify } from "./ui/notify.js";
 import { repositoryPicker } from "./ui/repositories.js";
 
@@ -182,7 +182,7 @@ function syncForm() {
 }
 
 /** Mounted release rows, keyed by canonical repository name. @type {Map<string, HTMLLIElement>} */
-const rows = new Map();
+let rows = new Map();
 
 /** Redraw a row only when its visible fields or link change. @param {string} r */
 function renderRow(r) {
@@ -211,20 +211,8 @@ function renderList() {
   showCount("releases-count", repositories.length);
   const listed = shown();
   $("releases-none").hidden = !repositories.length || listed.length > 0;
-  const list = $("release-list");
-  const visible = new Set(listed);
-  for (const [r, node] of rows) {
-    if (visible.has(r)) continue;
-    node.remove();
-    rows.delete(r);
-  }
-  listed.forEach((r, index) => {
-    const node = rows.get(r) ?? el("li");
-    rows.set(r, node);
-    const before = list.children.item(index);
-    if (node !== before) list.insertBefore(node, before);
-    renderRow(r);
-  });
+  rows = keyedList($("release-list"), listed, () => el("li"));
+  listed.forEach(renderRow);
 }
 
 function renderDetail() {

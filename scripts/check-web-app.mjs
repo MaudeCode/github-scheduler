@@ -306,6 +306,20 @@ try {
       await page.locator("#history-q").fill("nightly");
       assert.deepEqual([obsolete > 0, await page.locator("#history .error").count()], [true, 1], "history never leaves a non-pending filter on skeletons");
       await page.keyboard.press("Escape");
+      // Wait for the page load promise itself so a late network response cannot mask a redraw.
+      for (const [path, selector] of [["/", "#schedule-list li a"], ["/tokens", "#token-list li a"], ["/history", "#history .timeline li"]]) {
+        await page.goto(origin + path);
+        await page.locator(selector).first().waitFor();
+        const retained = await page.evaluate(async selector => {
+          const entry = document.querySelector('script[type="module"]').src;
+          const { refresh } = await import(new URL("./lib/api.js", entry).href);
+          const row = document.querySelector(selector);
+          const option = document.querySelector(".popover-panel select option");
+          await refresh();
+          return [row === document.querySelector(selector), option === document.querySelector(".popover-panel select option")];
+        }, selector);
+        assert.deepEqual(retained, [true, true], path + " preserves unchanged rows and filter choices");
+      }
       // The count stays exact even when the comparison is too large to list.
       {
         const repository = "acme-labs/docs";
