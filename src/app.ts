@@ -351,6 +351,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     comparison?: ReturnType<typeof compareRelease>;
     runs?: WorkflowRun[];
     promotions?: WorkflowRun[];
+    active?: Map<number, "release" | "public">;
   };
   const releaseInputs = new Map<string, ReleaseInputs>();
 
@@ -412,7 +413,13 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         runs: [latest && promotionView(promotions, latest, repository)].filter((p) => p !== null),
       },
     };
-    if (releaseInputs.get(repository) === entry) remember("release", repository, view);
+    if (releaseInputs.get(repository) === entry) {
+      const active = entry.active = new Map<number, "release" | "public">();
+      for (const run of view.runs) if (run.active) active.set(run.id, "release");
+      if (attempt?.run.active) active.set(attempt.run.id, "release");
+      if (view.public) for (const p of view.public.runs) if (p && p.run.active) active.set(p.run.id, "public");
+      remember("release", repository, view);
+    }
     return view;
   }
 
@@ -944,7 +951,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       log.warn("Webhook delivery rejected", { reason: "signature", delivery: req.headers.get("x-github-delivery") });
       return json({ error: "Invalid signature" }, 401);
     }
-    let payload: { repository?: { full_name?: unknown }; workflow_run?: { id?: number }; workflow_job?: { run_id?: number } };
+    let payload: { repository?: { full_name?: unknown }; workflow_run?: { id?: number; event?: string; status?: string }; workflow_job?: { run_id?: number } };
     try {
       payload = JSON.parse(body);
     } catch {
@@ -953,17 +960,24 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     const name = payload?.repository?.full_name;
     const repository = typeof name === "string" ? name : null;
     const event = req.headers.get("x-github-event") ?? "unknown";
+    const runId = event === "workflow_run" ? payload?.workflow_run?.id : event === "workflow_job" ? payload?.workflow_job?.run_id : undefined;
+    let progress: Change["progress"];
     if (repository) {
       github.invalidateReads(repository);
-      if (event !== "workflow_job") {
-        for (const key of releaseInputs.keys()) if (key.toLowerCase() === repository.toLowerCase()) releaseInputs.delete(key);
+      // A job or an ongoing dispatch we already follow does not change the release inputs.
+      // Pushes, completed runs and unfamiliar deliveries must rediscover the head and tags.
+      const ongoing = event === "workflow_job" || (payload?.workflow_run?.event === "workflow_dispatch"
+        && ["queued", "in_progress", "waiting"].includes(payload.workflow_run.status ?? ""));
+      for (const [key, entry] of releaseInputs) {
+        if (key.toLowerCase() !== repository.toLowerCase()) continue;
+        if (ongoing && runId && Number.isSafeInteger(runId)) progress = entry.active?.get(runId);
+        if (!progress) releaseInputs.delete(key);
       }
     }
     store.recordDelivery(event, repository, now());
-    const runId = event === "workflow_run" ? payload?.workflow_run?.id : event === "workflow_job" ? payload?.workflow_job?.run_id : undefined;
     if (repository && runId && Number.isSafeInteger(runId)) queueRun(repository, runId);
     publish(repository && (event === "workflow_run" || event === "workflow_job")
-      ? [{ resource: "runs", repository, ...(Number.isSafeInteger(runId) && { id: runId }) }]
+      ? [{ resource: "runs", repository, progress, ...(Number.isSafeInteger(runId) && { id: runId }) }]
       : []);
     return new Response(null, { status: 204 });
   }

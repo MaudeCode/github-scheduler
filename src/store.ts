@@ -259,7 +259,7 @@ function attempt(raw: Raw): AttemptRow {
   return { ...(raw as AttemptRow), request: JSON.parse(raw.request as string) };
 }
 
-export type Change = { resource: string; repository?: string; id?: number };
+export type Change = { resource: string; repository?: string; id?: number; progress?: "release" | "public" };
 
 /** SQLite persistence. Every state transition that guards against duplicate dispatch is a single guarded write. */
 
