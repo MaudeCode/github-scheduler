@@ -10,7 +10,7 @@ import { notify } from "../ui/notify.js";
  * @param {unknown} [body]
  */
 export async function api(method, path, body) {
-  const unavailable = (/** @type {string} */ why) => new Error(`GitHub Scheduler is unavailable (${why}), probably restarting. Try again in a moment.`);
+  const unavailable = (/** @type {string} */ why) => Object.assign(new Error(`GitHub Scheduler is unavailable (${why}), probably restarting. Try again in a moment.`), { retryable: method === "GET" });
   const { signal } = departure;
   let res;
   try {
@@ -33,7 +33,8 @@ export async function api(method, path, body) {
     // During a rollout the proxy answers with an empty or plain-text body, not the API's JSON.
     const data = await res.json().catch(() => null);
     if (!data && res.status >= 502) throw unavailable(`HTTP ${res.status}`);
-    throw Object.assign(new Error(data?.error ?? `HTTP ${res.status}`), { data });
+    const retryable = method === "GET" && data?.retryable !== false && (res.status >= 500 || res.status === 408 || res.status === 429);
+    throw Object.assign(new Error(data?.error ?? `HTTP ${res.status}`), { data, retryable });
   }
   if (res.status === 204) return {};
   // A job log is the one plain-text answer.

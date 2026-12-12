@@ -56,6 +56,24 @@ try {
         await page.goto(origin + path);
         for (const sub of await page.locator(".subnav a").evaluateAll(links => links.map(a => a.getAttribute("href")))) if (!paths.includes(sub)) paths.push(sub);
       }
+      // A transient lookup failure preserves the last successful detail and its expanded log.
+      await page.goto(origin + "/runs?repository=example-org/api");
+      await page.locator("#run-list a", { hasText: "CI on main" }).first().click();
+      await page.locator("#detail .job").first().getByRole("button", { name: "Show log" }).click();
+      const log = page.locator("#detail pre.log");
+      await log.waitFor();
+      await log.evaluate(node => node.dataset.kept = "1");
+      const beforeWarning = (await log.boundingBox()).y;
+      const selectedId = Number(new URL(page.url()).searchParams.get("run"));
+      h.fake.runs.find(run => run.id === selectedId).reads = [h.fake.runUnavailable()];
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await page.getByText(/Run temporarily unavailable/).first().waitFor();
+      assert.equal((await log.boundingBox()).y, beforeWarning, "a read warning must not move an expanded log");
+      assert.equal(await page.locator('#detail pre.log[data-kept="1"]').count(), 1, "a temporary failure keeps the log");
+      await page.getByRole("button", { name: "Retry run details" }).click();
+      await page.getByRole("button", { name: "Retry run details" }).waitFor({ state: "detached" });
+      assert.equal(await log.getAttribute("data-kept"), "1");
+      assert.equal(await page.locator("#status").textContent(), "", "retry clears its own warning");
       // Signed job events identify which detail needs a refresh, even on the aggregate list.
       const runsTab = await context.newPage();
       try {

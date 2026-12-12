@@ -23,6 +23,7 @@ let runs = null;
 let listCurrent = false;
 /** The chosen run, or why it could not be read. Its jobs are null until they arrive. @type {{ run: any, jobs: any[] | null } | { error: string } | null} */
 let detail = null;
+let retryReason = "";
 /** Runs read this visit, so choosing one again shows its jobs at once while they are read again. @type {Map<string, { run: any, jobs: any[] }>} */
 const seen = new Map();
 /** Open logs by job ID. The element is kept across reloads, so its scroll position survives them. @type {Map<number, HTMLPreElement>} */
@@ -71,6 +72,7 @@ const split = splitPage({
 
 /** Show what is already known of a run: what was read this visit, else its line in the list. Only its jobs then have to be read. @param {string | null} id */
 function known(id) {
+  retryReason = "";
   logs.clear();
   opened.clear();
   const listed = runs?.find((r) => String(r.id) === id);
@@ -153,6 +155,9 @@ function tally(jobs) {
   return parts.join(" · ");
 }
 
+let warning = "";
+const retry = button("Retry run details", "refresh-cw", () => refresh([{ resource: "selection" }]), "quiet");
+
 function renderDetail() {
   const pane = $("detail");
   const idle = split.selected === null;
@@ -182,6 +187,16 @@ function renderDetail() {
       block("Details", undefined, facts),
     ];
   });
+  // Keep the jobs and open log nodes intact when only the read status changed.
+  if (!idle && retryReason) {
+    if (!retry.isConnected) pane.querySelector(".detail-bar .toolbar")?.prepend(retry);
+  } else retry.remove();
+  const message = retryReason && !idle && detail && "run" in detail ? `Showing the last update. ${retryReason}` : "";
+  if (message !== warning) {
+    if (message) notify(message, true);
+    else if ($("status").textContent === warning) notify("");
+    warning = message;
+  }
 }
 
 /** The repository a run is in: the one listed, else what the list or an earlier read says of that run. @param {string | null} id */
@@ -206,10 +221,24 @@ async function read(changes) {
     if (!replacement && detail && "run" in detail && detail.jobs && String(detail.run.id) === id && changes?.every((c) =>
       c.resource === "runs" && ((c.id && String(c.id) !== id) || (c.repository && c.repository.toLowerCase() !== from.toLowerCase()))
     )) return;
-    const next = await api("GET", `/api/runs/${id}?${new URLSearchParams({ repository: from })}`).catch((err) => ({ error: err.message }));
-    if (!current()) return;
-    if ("run" in next) seen.set(id, next);
-    if (id === split.selected) detail = next;
+    const next = await api("GET", `/api/runs/${id}?${new URLSearchParams({ repository: from })}`)
+      .catch((err) => ({ error: err.message, retryable: err.retryable }));
+    if (!current() || id !== split.selected) return;
+    retryReason = "";
+    if ("run" in next) {
+      seen.set(id, next);
+      detail = next;
+    } else {
+      if (next.retryable) retryReason = next.error;
+      else {
+        seen.delete(id);
+        logs.clear();
+        opened.clear();
+      }
+      const kept = seen.get(id);
+      detail = kept?.run.repository === from ? kept : next;
+    }
+    renderDetail();
   };
   const selectionOnly = listCurrent && changes?.every((c) => c.resource === "selection");
   const initial = split.selected;

@@ -7,6 +7,19 @@ afterEach(() => h?.cleanup());
 
 const runs = (query = "", headers?: Record<string, string>) => h.call("GET", `/api/runs?repository=${REPOS[0]}${query}`, undefined, headers);
 
+test("the demo run can recover after an outage but an upstream refusal forbids reuse", async () => {
+  h = harness({ demo: true });
+  const run = h.fake.runs.find(r => r.ref === "retry-demo")!;
+  const read = () => h.call("GET", `/api/runs/${run.id}?repository=${run.repository}`);
+  expect((await read()).status).toBe(200);
+  const failed = await read();
+  expect(failed.status).toBe(502);
+  expect(failed.body.error).toContain("Run temporarily unavailable");
+  expect((await read()).status).toBe(200);
+  run.reads = [{ kind: "status", status: 403, body: { message: "Access denied" } }];
+  expect((await read()).body.retryable).toBe(false);
+});
+
 test("a cold runs list and detail share one read-only token per installation", async () => {
   h = harness({ repositories: [...REPOS, "other-org/tools"] });
   const run = h.fake.addRun({ repository: REPOS[0], workflow: "ci.yml", event: "push", ref: "main", status: "in_progress", conclusion: null, createdAt: h.clock.t });

@@ -20,6 +20,8 @@ export type FakeRun = {
   status: string;
   conclusion: string | null;
   createdAt: number;
+  /** Individual GET results in order. A null slot uses the current run. */
+  reads?: (Extract<Fault, { kind: "status" }> | null)[];
 };
 
 /** `repositories` is absent for a token covering every repository of its installation. */
@@ -212,6 +214,9 @@ export class FakeGitHub {
 
     this.commit(site, "feat: add the pricing page", ago(4 * 60));
     this.commit(site, "fix: tighten the hero copy", ago(3 * 60));
+    // Open retry-demo, refresh and retry to see a temporary read failure without dispatching.
+    const retry = done(site, "ci.yml", "push", "retry-demo", "failure", 24 * 60);
+    retry.reads = [null, this.runUnavailable()];
     done(site, "ci.yml", "push", "main", "success", 3 * 60);
     // A branch name longer than a list row, as dependency bots make them.
     done(site, "ci.yml", "pull_request", "fast-update/ghcr.io-example-org-github-scheduler-1.x", "success", 25);
@@ -463,6 +468,10 @@ export class FakeGitHub {
     return new Promise((resolve) => this.hanging.push(() => resolve(new Response(null, { status: 504 }))));
   }
 
+  runUnavailable(): Extract<Fault, { kind: "status" }> {
+    return { kind: "status", status: 503, body: { message: "Run temporarily unavailable" } };
+  }
+
   private respond(fault: Extract<Fault, { kind: "status" }>): Response {
     return Response.json(fault.body ?? { message: `Injected HTTP ${fault.status}` }, { status: fault.status, headers: fault.headers });
   }
@@ -702,6 +711,8 @@ export class FakeGitHub {
 
     if ((m = rest.match(/^actions\/runs\/(\d+)$/)) && req.method === "GET") {
       const run = this.runs.find((r) => r.repository === repository && r.id === Number(m![1]));
+      const fault = run?.reads?.shift();
+      if (fault) return this.respond(fault);
       return run ? Response.json(this.view(run)) : Response.json({ message: "Not Found" }, { status: 404 });
     }
 
