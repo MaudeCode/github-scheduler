@@ -172,7 +172,7 @@ try {
       await row.waitFor();
       page.off("request", record);
       assert.deepEqual(runReads, [runPath], "only the selected run is requested on the round trip");
-      await checkDuo(context, origin, sizes, out, engine);
+      await checkDuo(context, origin, sizes, out, engine, h);
       for (const [width, height] of sizes) {
         await page.setViewportSize({ width, height });
         for (const path of paths) {

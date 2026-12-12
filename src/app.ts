@@ -813,6 +813,11 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   /** Folds the sidebar to a rail and back. `reveal.js` owns the state and names the button; both icons are here and the stylesheet shows the one that applies. */
   const SIDE_TOGGLE = `<button type="button" id="side-toggle" class="icon quiet" aria-label="Collapse sidebar" title="Collapse sidebar" aria-expanded="true"><svg class="when-full" aria-hidden="true"><use href="#i-panel-left-close"></use></svg><svg class="when-rail" aria-hidden="true"><use href="#i-panel-left-open"></use></svg></button>`;
 
+  function reviewBadge() {
+    const reviewCount = store.countAttemptsNeedingReview();
+    return { reviewCount, reviewTitle: `${reviewCount} waiting for review` };
+  }
+
   /** The sidebar of every signed-in page. */
   function header(current: string, session: ReturnType<typeof sessionView>): string {
     // A picture comes from the provider; without one, a person's initials, and for the operator token a figure.
@@ -822,7 +827,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         ? escapeHtml(initials(session.name))
         : `<svg aria-hidden="true"><use href="#i-user"></use></svg>`;
     // What is waiting for a person is counted on the page that deals with it.
-    const waiting: Record<string, number> = { "/history": store.countAttemptsNeedingReview() };
+    const { reviewCount, reviewTitle } = reviewBadge();
     // The settings pages are one entry, Settings, which opens the first of them and is current on each.
     const settings = SETTINGS_PAGES()[0]![0];
     const entries = Object.entries(PAGES).flatMap(([path, p]): [string, string, string, boolean][] =>
@@ -830,7 +835,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     );
     const links = entries.map(
       // The name is on the link itself, so it survives the narrow widths where the stylesheet hides the label.
-      ([path, label, icon, isCurrent]) => `<a href="${path}" aria-label="${label}" title="${label}"${isCurrent ? ' aria-current="page"' : ""}><svg aria-hidden="true"><use href="#i-${icon}"></use></svg><span>${label}</span>${waiting[path] ? `<b class="nav-count" title="${waiting[path]} waiting for review">${waiting[path]}</b>` : ""}</a>`,
+      ([path, label, icon, isCurrent]) => `<a href="${path}" aria-label="${label}" title="${label}"${isCurrent ? ' aria-current="page"' : ""}><svg aria-hidden="true"><use href="#i-${icon}"></use></svg><span>${label}</span>${path === "/history" && reviewCount ? `<b class="nav-count" title="${reviewTitle}">${reviewCount}</b>` : ""}</a>`,
     );
     return `<aside class="side"><a class="brand" href="/">${BRAND_ICON}<h1>${TITLE}</h1></a><nav aria-label="Pages">${links.join("")}</nav><div class="session" title="${escapeHtml(session.label)}"><span class="avatar">${avatar}</span><span class="who"><b>${escapeHtml(session.name)}</b><span>${escapeHtml(session.detail)}</span></span>${SIGN_OUT}<span id="version">${VERSION}</span>${SIDE_TOGGLE}</div></aside>`;
   }
@@ -849,7 +854,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     writes = store.changes();
     const previous = revision;
     if (changes.length) revision = `${instance}:${++sequence}`;
-    const scoped = changes.length ? JSON.stringify({ previous, revision, changes }) : null;
+    const review = changes.some((c) => c.resource === "attempts" || c.resource === "schedules") ? reviewBadge() : null;
+    const scoped = changes.length ? JSON.stringify({ previous, revision, changes, ...review }) : null;
     for (const stream of streams) stream.change(scoped);
   }
 
@@ -888,7 +894,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         };
         streams.add(stream);
         req.signal.addEventListener("abort", () => stream.end());
-        send("retry: 3000\n\n" + (scoped ? `event: sync\ndata: ${JSON.stringify({ revision })}\n\n` : ""));
+        send("retry: 3000\n\n" + (scoped ? `event: sync\ndata: ${JSON.stringify({ revision, ...reviewBadge() })}\n\n` : ""));
       },
       cancel: () => stream.end(),
     });

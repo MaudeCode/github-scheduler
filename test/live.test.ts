@@ -287,6 +287,27 @@ test("operator streams carry scoped changes and a restart-safe revision, token s
   }
 });
 
+test("review totals follow unknown attempts and return to zero without reloading the page", async () => {
+  h = harness();
+  const a = await h.createSchedule();
+  const b = await h.createSchedule({ repository: REPOS[1] });
+  const res = await h.app.fetch(new Request("http://scheduler.test/api/events?scoped=1", { headers: { authorization: `Bearer ${OPERATOR_TOKEN}` } }));
+  reader = res.body!.getReader();
+  const count = async () => JSON.parse((await next()).split("data: ")[1]!).reviewCount;
+  expect(await count()).toBe(0);
+  const ids = [];
+  for (const schedule of [a, b]) {
+    h.fake.faults.dispatch.push({ kind: "status", status: 500 });
+    const result = await h.call("POST", `/api/schedules/${schedule.id}/trigger`);
+    ids.push(result.body.occurrence.latestAttempt.id);
+    expect(await count()).toBe(ids.length);
+  }
+  for (const [index, id] of ids.entries()) {
+    await h.call("POST", `/api/attempts/${id}/resolve`, { outcome: "not_dispatched" });
+    expect(await count()).toBe(1 - index);
+  }
+});
+
 test("an open event stream is told about API writes and scheduler ticks that change something, and nothing else", async () => {
   h = harness({ start: "2026-11-02T12:00:30Z" });
   const res = await h.app.fetch(new Request("http://scheduler.test/api/events", { headers: { authorization: `Bearer ${OPERATOR_TOKEN}` } }));
