@@ -1,3 +1,4 @@
+import { checkTimerUpdates } from "../test/duo-timers.mjs";
 // Drive the same installed bridge as WebKit. Only the system message transport is replaced.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -14,6 +15,7 @@ export async function checkDuo(context, origin, sizes, out, engine, h) {
     await page.setViewportSize({ width: 382, height: 580 });
     await page.goto(origin);
     await page.locator("html[data-duo]").waitFor({ state: "attached" });
+    await checkTimerUpdates(page);
     const command = (action, path) => page.evaluate(([a, p]) => window.schedulerRail(a, p, window.railState.context), [action, path]);
     await command("openAction", "filter");
     await page.waitForFunction(() => window.railState.filters || document.querySelector(".popover-panel:popover-open"));

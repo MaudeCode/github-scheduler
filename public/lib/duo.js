@@ -51,7 +51,12 @@ export function startRail() {
     };
   }
   let sent = "";
+  let observedURL = "";
+  let frame = 0;
   const publish = () => {
+    if (frame) cancelAnimationFrame(frame);
+    frame = 0;
+    observedURL = location.href;
     const next = state();
     const json = JSON.stringify(next);
     if (sent === json) return;
@@ -134,10 +139,37 @@ export function startRail() {
     }
   };
   publish();
-  new MutationObserver(() => { restoreScroll(); publish(); }).observe(document.body, {
-    childList: true, subtree: true, attributes: true, attributeFilter: ["open", "class", "href", "disabled", "data-filter-count"],
+  function schedule() {
+    if (!frame) frame = requestAnimationFrame(publish);
+  }
+  /** Only controls, tab badges, open panels and changes to the active filter sheet affect the rail.
+   * @param {MutationRecord} mutation */
+  function relevant(mutation) {
+    const target = mutation.target;
+    if (!(target instanceof Element)) return false;
+    if (target.closest(".side nav") || editor?.button.popoverTargetElement?.contains(target)) return true;
+    if (mutation.type === "attributes") {
+      return mutation.attributeName === "open" || target.matches(".split, .detail-pane, [data-rail-tool]");
+    }
+    if (target.closest("[data-rail-tool]")) return true;
+    // Text updates, including every duration tick, cannot add or remove a tool.
+    for (const nodes of [mutation.addedNodes, mutation.removedNodes]) {
+      for (const node of nodes) {
+        if (!(node instanceof Element)) continue;
+        const selector = "[data-rail-tool], dialog[open]";
+        if (node.matches(selector) || (node.childElementCount && node.querySelector(selector))) return true;
+      }
+    }
+    return false;
+  }
+  new MutationObserver(records => {
+    if (restore) restoreScroll();
+    if (observedURL !== location.href || records.some(relevant)) schedule();
+  }).observe(document.body, {
+    childList: true, subtree: true, attributes: true,
+    attributeFilter: ["open", "class", "href", "disabled", "data-filter-count", "data-rail-tool", "title", "data-label"],
   });
-  document.addEventListener("toggle", publish, true);
-  addEventListener("resize", publish);
+  document.addEventListener("toggle", schedule, true);
+  addEventListener("resize", schedule);
   addEventListener("pageshow", () => { sent = ""; publish(); restoreScroll(); });
 }
