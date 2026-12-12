@@ -31,6 +31,7 @@ final class SchedulerScene: UIResponder, UIWindowSceneDelegate {
 }
 
 private struct RailState: Decodable, Equatable {
+    let generation: Int
     let tabs: [Destination]
     let actions: [Destination]
     let tab: String
@@ -57,6 +58,9 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
     }
     private var web: WKWebView!
     private var rail: RailState?
+    private var generation = 0
+    private var nextPageIsSignedIn = false
+    private var currentRail: RailState? { rail?.generation == generation ? rail : nil }
     private var filterSheet: UIHostingController<FilterSheet>?
     private var unavailableView: UIContentUnavailableView?
     private var retryURL: URL?
@@ -120,7 +124,13 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
                 web.trailingAnchor.constraint(equalTo: area.trailingAnchor), web.topAnchor.constraint(equalTo: area.topAnchor),
                 web.bottomAnchor.constraint(equalTo: area.bottomAnchor)])
         }
-        guard let rail else { return }
+        guard let rail = currentRail else {
+            content.navigationItem.leftBarButtonItem = nil
+            content.setToolbarItems([], animated: false)
+            nav.setNavigationBarHidden(true, animated: false)
+            nav.setToolbarHidden(true, animated: false)
+            return
+        }
         nav.setNavigationBarHidden(!rail.back, animated: false)
         content.navigationItem.leftBarButtonItem = rail.back ? UIBarButtonItem(
             image: UIImage(systemName: "chevron.backward"), primaryAction: UIAction(title: "Back") { [weak self] _ in
@@ -140,7 +150,7 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
     }
 
     private func command(_ name: String, path: String = "", context: String, value: String = "", revision: Int = 0) {
-        guard isScheduler(web.url) else { return }
+        guard isScheduler(web.url), currentRail != nil else { return }
         web.callAsyncJavaScript("window.schedulerRail?.(action, path, context, value, revision)",
             arguments: ["action": name, "path": path, "context": context, "value": value, "revision": revision], in: nil, in: .page, completionHandler: nil)
     }
@@ -153,7 +163,7 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
             }
             filterSheet = nil
             if sheet.presentingViewController != nil {
-                sheet.dismiss(animated: true) { [weak self] in self?.updateFilterSheet(self?.rail?.filters) }
+                sheet.dismiss(animated: true) { [weak self] in self?.updateFilterSheet(self?.currentRail?.filters) }
                 return
             }
         }
@@ -178,11 +188,11 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
     }
 
     func tabBarController(_ tabBarController: UITabBarController, shouldSelect viewController: UIViewController) -> Bool {
-        rail?.modal != true
+        currentRail?.modal == false
     }
 
     func tabBarController(_ tabBarController: UITabBarController, didSelect viewController: UIViewController) {
-        guard let rail, rail.tabs.indices.contains(selectedIndex) else { return }
+        guard let rail = currentRail, rail.tabs.indices.contains(selectedIndex) else { return }
         attach()
         command("navigate", path: rail.tabs[selectedIndex].path, context: rail.context)
     }
@@ -193,7 +203,7 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
               source.port == (origin.port ?? 0) || (origin.port == nil && source.port == 443),
               let data = try? JSONSerialization.data(withJSONObject: message.body),
               let next = try? JSONDecoder().decode(RailState.self, from: data) else { return }
-        guard !next.tabs.isEmpty else { return }
+        guard next.generation == generation, !next.tabs.isEmpty else { return }
         guard rail != next else { return }
         updateDestinations(next.tabs, previous: rail?.tabs) { page($0) }
         rail = next
@@ -329,6 +339,12 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
 
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
                  decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        if response.isForMainFrame {
+            let http = response.response as? HTTPURLResponse
+            let page = http?.value(forHTTPHeaderField: "X-Scheduler-Page") ?? ""
+            nextPageIsSignedIn = isScheduler(response.response.url) && http?.statusCode == 200
+                && ["schedules", "history", "runs", "releases", "tokens", "webhook"].contains(page)
+        }
         if response.isForMainFrame, isScheduler(response.response.url),
            let http = response.response as? HTTPURLResponse, (500...599).contains(http.statusCode),
            http.value(forHTTPHeaderField: "X-Scheduler-Page") != "login" {
@@ -338,11 +354,32 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
-        if rail != nil { showLogin() }
+        generation += 1
+        defer { nextPageIsSignedIn = false }
+        if !nextPageIsSignedIn {
+            if rail != nil { showLogin() }
+            return
+        }
+        // Retain the tab controllers but retire all actions from the previous document.
+        updateFilterSheet(nil)
+        attach()
+        activateRail(webView, finished: false)
+    }
+
+    private func activateRail(_ webView: WKWebView, finished: Bool) {
+        let committed = generation
+        webView.callAsyncJavaScript("return window.schedulerDuo?.activate?.(generation) ?? false",
+            arguments: ["generation": committed], in: nil, in: .page) { [weak self] result in
+            guard finished, let self, self.generation == committed, self.currentRail == nil,
+                  self.rail != nil else { return }
+            if case let .success(value) = result, value as? Bool == true { return }
+            self.showLogin()
+        }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard isScheduler(webView.url) else { return }
+        if currentRail == nil { activateRail(webView, finished: true) }
         unavailableView?.removeFromSuperview()
         unavailableView = nil
         retryURL = nil
