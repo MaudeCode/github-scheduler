@@ -59,16 +59,18 @@ try {
       // A second tab uses the real stream. A schedule change is a delivery barrier for the preceding token write.
       const live = await context.newPage();
       try {
+        const reads = [];
+        live.on("request", request => {
+          if (new URL(request.url()).pathname === "/api/schedules") reads.push(request.url());
+        });
         const connected = live.waitForResponse(r => new URL(r.url()).pathname === "/api/events");
         await live.goto(origin + "/");
         await connected;
         const initial = `Connected ${engine}`;
         await h.call("PUT", `/api/schedules/${schedule.id}`, { ...schedule, name: initial });
         await live.getByRole("link").filter({ hasText: initial }).waitFor();
-        const reads = [];
-        live.on("request", request => {
-          if (new URL(request.url()).pathname === "/api/schedules") reads.push(request.url());
-        });
+        assert.equal(reads.length, 1, "opening a stream at the first-view revision needs no extra read");
+        reads.length = 0;
         const token = await h.call("POST", "/api/tokens", { name: `Live ${engine}`, repositories: null });
         assert.equal(token.status, 201);
         const name = `Live schedule ${engine}`;
@@ -76,6 +78,40 @@ try {
         await live.getByRole("link").filter({ hasText: name }).waitFor();
         assert.equal(reads.length, 1, "only the schedule write refreshes Schedules");
         await h.call("DELETE", `/api/tokens/${token.body.token.id}`);
+        await h.call("PUT", `/api/schedules/${schedule.id}`, schedule);
+
+        // A failed read did not apply the revision. Reconnecting at that same revision must retry it.
+        await live.getByRole("link").filter({ hasText: schedule.name }).waitFor();
+        await live.route("**/api/schedules", route => route.fulfill({ status: 503, json: { error: "Read interrupted" } }), { times: 1 });
+        const missed = `Missed ${engine}`;
+        await h.call("PUT", `/api/schedules/${schedule.id}`, { ...schedule, name: missed });
+        await live.locator("#status", { hasText: "Read interrupted" }).waitFor();
+        const reconnected = live.waitForResponse(r => new URL(r.url()).pathname === "/api/events");
+        h.app.endStreams();
+        await reconnected;
+        await live.getByRole("link").filter({ hasText: missed }).waitFor();
+        assert.equal(await live.locator("#status").textContent(), "");
+        await h.call("PUT", `/api/schedules/${schedule.id}`, schedule);
+
+        // Abort a pending refresh, then deliver both return signals for the same restored page.
+        await live.getByRole("link").filter({ hasText: schedule.name }).waitFor();
+        const held = Promise.withResolvers();
+        await live.route("**/api/schedules", route => held.resolve(route), { times: 1 });
+        await live.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+        const interrupted = await held.promise;
+        await live.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })));
+        await interrupted.abort().catch(() => {});
+        reads.length = 0;
+        const restored = live.waitForResponse(origin + "/api/schedules");
+        await live.evaluate(() => {
+          window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+          document.dispatchEvent(new Event("visibilitychange"));
+        });
+        await restored;
+        const resumed = `Restored ${engine}`;
+        await h.call("PUT", `/api/schedules/${schedule.id}`, { ...schedule, name: resumed });
+        await live.getByRole("link").filter({ hasText: resumed }).waitFor();
+        assert.equal(reads.length, 2, "one restoration read and one later edit");
         await h.call("PUT", `/api/schedules/${schedule.id}`, schedule);
 
         // Removing the selected row elsewhere must fetch the new default even if it was read recently.

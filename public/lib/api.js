@@ -11,17 +11,18 @@ import { notify } from "../ui/notify.js";
  */
 export async function api(method, path, body) {
   const unavailable = (/** @type {string} */ why) => new Error(`GitHub Scheduler is unavailable (${why}), probably restarting. Try again in a moment.`);
+  const { signal } = departure;
   let res;
   try {
     res = await fetch(path, {
       method,
       headers: { "Content-Type": "application/json", Accept: "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: departure.signal,
+      signal,
     });
   } catch {
     // Leaving the page cuts its requests off; that is not an outage, and there is no one left to tell.
-    if (leaving) return new Promise(() => {});
+    if (signal.aborted) return new Promise(() => {});
     throw unavailable("no connection");
   }
   if (res.status === 401) {
@@ -104,11 +105,18 @@ function relevant({ resource, repository }) {
 function listen() {
   if (events || document.hidden) return;
   const stream = (events = new EventSource("/api/events?scoped=1"));
-  stream.addEventListener("open", () => void refresh());
   stream.addEventListener("sync", (event) => {
     if (events !== stream) return;
     const current = JSON.parse(/** @type {MessageEvent} */ (event).data).revision;
+    // A matching revision may have reached the stream while its HTTP read failed.
     if (revision !== current) void refresh();
+    else {
+      const retry = () => {
+        if (events === stream && refreshError && !refreshing) void refresh();
+      };
+      if (refreshing) void refreshing.then(retry);
+      else retry();
+    }
     revision = current;
   });
   stream.addEventListener("change", (event) => {
@@ -126,7 +134,7 @@ function listen() {
   stream.addEventListener("error", () => {
     // The browser retries a dropped stream by itself. It gives up on an error response
     // (signed out, or the proxy's 503 during a rollout): refresh() shows why, then listen again.
-    if (stream.readyState !== EventSource.CLOSED) return;
+    if (stream.readyState !== EventSource.CLOSED || events !== stream) return;
     if (events === stream) events = null;
     void refresh();
     setTimeout(listen, 5_000);
@@ -148,11 +156,18 @@ let leaving = false;
 let departure = new AbortController();
 addEventListener("pagehide", () => {
   leaving = true;
+  events?.close();
+  events = null;
   departure.abort();
+  // Fetches cut off on departure deliberately never resolve. A restored page needs a new refresh slot.
+  refreshing = null;
+  resuming = null;
+  refreshAgain = false;
+  queued.clear();
 });
 addEventListener("pageshow", () => {
   leaving = false;
-  departure = new AbortController();
+  if (departure.signal.aborted) departure = new AbortController();
 });
 
 /** @type {(changes?: Change[]) => Promise<void>} */
@@ -174,17 +189,22 @@ export async function refresh(changes) {
     else if (!refreshAgain) for (const change of changes) queued.set(JSON.stringify(change), change);
     return;
   }
-  refreshing = loadPage(changes).then(
+  const generation = departure;
+  const pending = loadPage(changes).then(
     () => {
+      if (generation.signal.aborted) return;
       if (refreshError && $("status").textContent === refreshError) notify("");
       refreshError = "";
     },
     (err) => {
+      if (generation.signal.aborted) return;
       refreshError = err.message;
       notify(refreshError, true);
     },
   );
-  await refreshing;
+  refreshing = pending;
+  await pending;
+  if (pending !== refreshing) return;
   refreshing = null;
   if (refreshAgain || queued.size) {
     const next = refreshAgain ? undefined : [...queued.values()];
@@ -192,6 +212,18 @@ export async function refresh(changes) {
     queued.clear();
     void refresh(next);
   }
+}
+
+/** A restored page can report both pageshow and visibilitychange while the same read is pending. */
+let resuming = /** @type {Promise<void> | null} */ (null);
+function resume() {
+  if (leaving || document.hidden || resuming) return;
+  listen();
+  const pending = refresh();
+  resuming = pending;
+  void pending.finally(() => {
+    if (resuming === pending) resuming = null;
+  });
 }
 
 /**
@@ -217,13 +249,11 @@ export function start(load) {
     if (document.hidden) {
       events?.close();
       events = null;
-    } else {
-      listen();
-      void refresh();
-    }
+      resuming = null;
+    } else resume();
   });
   window.addEventListener("pageshow", (event) => {
-    if (event.persisted) void refresh();
+    if (event.persisted) resume();
   });
   tick();
   return first;
