@@ -2,7 +2,7 @@
 // Talking to the server: API calls, what a page kept from its last visit, and the page lifecycle (first view, live reloads, following GitHub).
 import { $, tick } from "../ui/elements.js";
 import { startRail } from "./duo.js";
-import { notify } from "../ui/notify.js";
+import { liveStatus, notify } from "../ui/notify.js";
 
 /**
  * @param {string} method
@@ -182,15 +182,47 @@ function updateReview({ reviewCount, reviewTitle }) {
   onReview?.(reviewCount);
 }
 
+/** @type {ReturnType<typeof setTimeout> | undefined} */
+let pendingNotice;
+let synced = false;
+
+function connection(/** @type {string} */ message) {
+  clearTimeout(pendingNotice);
+  liveStatus(document.hidden || leaving ? "" : message, retryLive);
+}
+
+async function retryLive() {
+  if (document.hidden || leaving) return;
+  if (!synced) {
+    events?.close();
+    events = null;
+    connection("Reconnecting…");
+    listen();
+  }
+  await refresh();
+}
+
+function stopListening() {
+  events?.close();
+  events = null;
+  synced = false;
+  connection("");
+}
+
 /** A missed event or a new server process requires a full read. */
 function listen() {
-  if (events || document.hidden) return;
+  if (events || document.hidden || leaving) return;
+  synced = false;
+  if (!document.getElementById("live-status")) pendingNotice = setTimeout(() => connection("Live updates delayed"), 5_000);
   const stream = (events = new EventSource("/api/events?scoped=1"));
   stream.addEventListener("sync", (event) => {
     if (events !== stream) return;
     const sync = JSON.parse(/** @type {MessageEvent} */ (event).data);
     updateReview(sync);
     const current = sync.revision;
+    synced = true;
+    if (current !== revision || refreshError) connection("Catching up…");
+    else if (!refreshing) connection("");
     // A matching revision may have reached the stream while its HTTP read failed.
     if (revision !== current) void refresh();
     else {
@@ -218,7 +250,10 @@ function listen() {
   stream.addEventListener("error", () => {
     // The browser retries a dropped stream by itself. It gives up on an error response
     // (signed out, or the proxy's 503 during a rollout): refresh() shows why, then listen again.
-    if (stream.readyState !== EventSource.CLOSED || events !== stream) return;
+    if (events !== stream) return;
+    synced = false;
+    connection("Reconnecting…");
+    if (stream.readyState !== EventSource.CLOSED) return;
     if (events === stream) events = null;
     void refresh();
     setTimeout(listen, 5_000);
@@ -240,8 +275,7 @@ let leaving = false;
 let departure = new AbortController();
 addEventListener("pagehide", () => {
   leaving = true;
-  events?.close();
-  events = null;
+  stopListening();
   departure.abort();
   // Fetches cut off on departure deliberately never resolve. A restored page needs a new refresh slot.
   refreshing = null;
@@ -279,10 +313,12 @@ export async function refresh(changes) {
       if (generation.signal.aborted) return;
       if (refreshError && $("status").textContent === refreshError) notify("");
       refreshError = "";
+      if (synced && !refreshAgain && !queued.size) connection("");
     },
     (err) => {
       if (generation.signal.aborted) return;
       refreshError = err.message;
+      if (synced) connection("Updates delayed");
       notify(refreshError, true);
     },
   );
@@ -334,8 +370,7 @@ export function start(load, review) {
   // A suspended home-screen app can return before its event stream reconnects.
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
-      events?.close();
-      events = null;
+      stopListening();
       resuming = null;
     } else resume();
   });

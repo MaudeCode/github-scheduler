@@ -202,7 +202,10 @@ main { position: relative; min-width: 0; min-height: 0; overflow-y: auto; oversc
 .page-head .waiting { margin-right: var(--space-1); }
 
 /* Notification: a popover at the bottom of the screen, over the page and any dialog, so nothing under it moves. */
-#status { position: fixed; inset: auto 0 var(--space-5); margin: 0 auto; width: fit-content; max-width: min(560px, calc(100% - 2 * var(--space-4))); padding: var(--space-2) var(--space-3); border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--bg-raised); color: var(--fg); font-size: var(--text-sm); box-shadow: var(--shadow-pop); cursor: pointer; overflow-wrap: anywhere; }
+:is(#status, #live-status) { position: fixed; inset: auto 0 var(--space-5); margin: 0 auto; width: fit-content; max-width: min(560px, calc(100% - 2 * var(--space-4))); padding: var(--space-2) var(--space-3); border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--bg-raised); color: var(--fg); font-size: var(--text-sm); box-shadow: var(--shadow-pop); cursor: pointer; overflow-wrap: anywhere; }
+#live-status { display: flex; align-items: center; gap: var(--space-1); z-index: 4; cursor: default; padding: 0 var(--space-1) 0 var(--space-3); }
+body:has(#status:popover-open) #live-status { inset-block: var(--space-2) auto; }
+body:has(dialog[open]) #live-status { display: none; }
 #status:not(:popover-open) { display: none; }
 #status::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: var(--space-2); border-radius: 50%; background: var(--accent-text); vertical-align: 1px; }
 #status.error::before { background: var(--error); }
@@ -641,7 +644,7 @@ body.login-page { display: block; overflow-y: auto; }
   .subnav-session { display: flex; align-items: center; gap: var(--space-1); margin-left: auto; color: var(--fg-faint); font-size: var(--text-xs); }
   .subnav-session a { color: inherit; padding: 0; min-height: 0; }
   /* The notification clears the bar. */
-  #status { bottom: calc(70px + var(--space-3)); }
+  :is(#status, #live-status) { bottom: calc(70px + var(--space-3)); }
 }
 /* A phone: a dialog is a sheet that rises from the bottom edge, as wide as the screen. */
 @media (max-width: 640px) {
@@ -681,4 +684,4 @@ body.login-page { display: block; overflow-y: auto; }
 :root[data-duo] .subnav-session { display: flex; align-items: center; gap: var(--space-1); margin-left: auto; }
 :root[data-duo] .filter-close { display: flex; margin-left: auto; }
 :root[data-duo] .popover-panel { max-height: calc(100dvh - 16px); overflow-y: auto; }
-:root[data-duo] #status { bottom: var(--space-3); }
+:root[data-duo] :is(#status, #live-status) { bottom: var(--space-3); }
