@@ -221,6 +221,14 @@ const MIGRATIONS: (string | ((db: Database) => void))[] = [
   // Read newest first across all schedules or within one, including equal-time manual and scheduled runs.
   `CREATE INDEX IF NOT EXISTS occurrences_recent ON occurrences (scheduled_at DESC, id DESC);
    CREATE INDEX IF NOT EXISTS occurrences_schedule_recent ON occurrences (schedule_id, scheduled_at DESC, id DESC);`,
+  // Display snapshots only. Drop or migrate these rows if the page payload changes incompatibly.
+  `CREATE TABLE IF NOT EXISTS page_snapshots (
+     kind TEXT NOT NULL, repository TEXT NOT NULL COLLATE NOCASE, source TEXT NOT NULL, answer TEXT NOT NULL,
+     PRIMARY KEY (kind, repository)
+   ) WITHOUT ROWID;
+   CREATE TRIGGER IF NOT EXISTS forget_release AFTER DELETE ON release_repositories BEGIN
+     DELETE FROM page_snapshots WHERE kind = 'release' AND repository = OLD.repository;
+   END;`,
 ];
 
 export type WebhookRow = { secret: string; createdAt: number; deliveredAt: number | null; event: string | null; repository: string | null };
@@ -397,6 +405,31 @@ export class Store {
 
   setTokenHash(id: number, hash: string): void {
     this.db.query("UPDATE api_tokens SET token_hash = ? WHERE id = ? AND revoked_at IS NULL").run(hash, id);
+  }
+
+  /** Only the signed-in page reads these. Never use a snapshot to answer an API request. */
+  remember(source: string, kind: "runs" | "release", repository: string, answer: unknown): void {
+    this.db.query(`INSERT INTO page_snapshots (kind, repository, source, answer)
+      SELECT ?, ?, ?, ? WHERE ? = 'runs' OR EXISTS (SELECT 1 FROM release_repositories WHERE repository = ?)
+      ON CONFLICT (kind, repository) DO UPDATE SET source = excluded.source, answer = excluded.answer
+      WHERE source != excluded.source OR answer != excluded.answer`)
+      .run(kind, repository, source, JSON.stringify(answer), kind, repository);
+  }
+
+  knownRuns(source: string, repository: string) {
+    const row = this.db.query("SELECT answer FROM page_snapshots WHERE kind = 'runs' AND repository = ? AND source = ?")
+      .get(repository, source) as { answer: string } | null;
+    return row ? JSON.parse(row.answer) : null;
+  }
+
+  releasePage(source: string) {
+    const rows = this.db.query(`SELECT r.repository, s.answer FROM release_repositories r
+      LEFT JOIN page_snapshots s ON s.kind = 'release' AND s.repository = r.repository AND s.source = ?
+      ORDER BY r.repository`).all(source) as { repository: string; answer: string | null }[];
+    return {
+      repositories: rows.map((r) => r.repository),
+      known: Object.fromEntries(rows.flatMap((r) => r.answer ? [[r.repository, JSON.parse(r.answer)]] : [])),
+    };
   }
 
   /** The repositories on the Releases page, by name. */

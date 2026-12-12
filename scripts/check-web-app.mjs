@@ -701,7 +701,12 @@ try {
         await page.setViewportSize({ width: 1440, height: 900 });
         await page.evaluate(() => localStorage.clear());
         h.fake.latencyMs = 150;
-        h.restart(); // Forget what the server last knew, as after a deploy.
+        // A deployment now keeps snapshots. Exercise both cold starts and browser-only recovery explicitly.
+        const startWithoutSnapshots = () => {
+          h.restart();
+          h.app.store.db.exec("DELETE FROM page_snapshots");
+        };
+        startWithoutSnapshots();
         const emptyStates = () => page.evaluate(() => [...document.querySelectorAll("#runs-empty, #releases-empty")].filter((e) => !e.hidden).length);
         await page.goto(origin + "/releases?repository=example-org/api", { waitUntil: "commit" });
         await page.locator("#release-list a").first().waitFor();
@@ -741,7 +746,7 @@ try {
           localStorage.setItem("releases.views", JSON.stringify({ build, answer: { "example-org/api": { latest: { tag: "v9.9.9" } } } }));
           localStorage.setItem("repositories", JSON.stringify({ build, answer: ["gone-org/gone"] }));
         });
-        h.restart();
+        startWithoutSnapshots();
         await page.goto(origin + "/releases?repository=example-org/api");
         await page.locator("#d-runs a").first().waitFor();
         assert.match(await page.locator("#d-hero .big").textContent(), /^v1\.[45]\.\d$/, `${engine}: a kept answer that no longer fits is replaced, not shown`);

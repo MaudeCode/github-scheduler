@@ -188,6 +188,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   log.addSecret(config.operatorToken);
   log.addSecret(config.github.privateKey);
   const store = new Store(config.dbPath);
+  const source = JSON.stringify([config.github.apiUrl, config.github.appId, config.fakeGitHub]);
   if (config.cowtail) {
     log.addSecret(config.cowtail.token);
     store.onOutcome = new CowtailNotifier(config.cowtail, log, cowtailFetch).notify;
@@ -433,7 +434,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       if (view.rebuild?.run?.active) active.set(view.rebuild.run.id, "release");
       if (attempt?.run.active) active.set(attempt.run.id, "release");
       if (view.public) for (const p of view.public.runs) if (p && p.run.active) active.set(p.run.id, "public");
-      remember("release", repository, view);
+      store.remember(source, "release", repository, view);
     }
     return view;
   }
@@ -695,14 +696,6 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   }
   let lastTickAt: number | null = null;
   let logDownloads = 0;
-  /**
-   * The last answer given per repository for its runs list and its release state. A page embeds it, so its first
-   * paint shows something while GitHub is asked again; it is never the answer to an API call.
-   */
-  // ponytail: in memory, one entry per repository and kind; lost on restart, when the browser's own copy still paints.
-  const lastKnown = new Map<string, unknown>();
-  const known = (kind: "runs" | "release", repository: string) => lastKnown.get(`${kind}:${repository.toLowerCase()}`);
-  const remember = <T>(kind: "runs" | "release", repository: string, answer: T): T => (lastKnown.set(`${kind}:${repository.toLowerCase()}`, answer), answer);
 
   scheduler.recover();
 
@@ -816,13 +809,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         return { schedules: schedulesView(), occurrences: historyView(scheduleId === null ? undefined : [scheduleId], HISTORY_LIMIT, filter) };
       },
     },
-    // Runs come from GitHub, so the page asks for them after its first paint.
-    "/runs": { name: "runs", label: "Runs", icon: "activity", data: (url) => ({ known: known("runs", url.searchParams.get("repository") ?? "") ?? null }) },
-    "/releases": { name: "releases", label: "Releases", icon: "tag", data() {
-        const repositories = store.listReleaseRepositories();
-        return { repositories, known: Object.fromEntries(repositories.flatMap((r) => (known("release", r) ? [[r, known("release", r)]] : []))) };
-      },
-    },
+    "/runs": { name: "runs", label: "Runs", icon: "activity", data: (url) => ({ known: store.knownRuns(source, url.searchParams.get("repository") ?? "") }) },
+    "/releases": { name: "releases", label: "Releases", icon: "tag", data: () => store.releasePage(source) },
     "/tokens": { name: "tokens", label: "Tokens", icon: "key-round", settings: true, data: () => ({ tokens: store.listTokens().map(tokenView) }) },
     "/webhook": { name: "webhook", label: "Webhook", icon: "webhook", settings: true, data: () => ({ webhook: webhookView(store.getWebhook()), path: WEBHOOK_PATH }) },
   };
@@ -1065,7 +1053,9 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
 
     if (resource === "runs" && parts.length === 1 && method === "GET" && !url.searchParams.get("repository")?.trim()) {
       authorize(principal, "runs");
-      return json(remember("runs", "", await allRuns(principal, limitParam(url, ALL_RUNS_LIMIT, 100))));
+      const answer = await allRuns(principal, limitParam(url, ALL_RUNS_LIMIT, 100));
+      if (principal.kind === "operator" && !url.searchParams.size && !answer.unavailable.length) store.remember(source, "runs", "", answer);
+      return json(answer);
     }
 
     if (resource === "runs" && parts.length === 1 && method === "GET") {
@@ -1075,7 +1065,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       const runs = await fromGitHub("workflow runs", () => github.listRuns(repository, { ...filter, limit }));
       const answer = { repository, runs: runs.map((r) => runView(r, repository)) };
       // Only the plain list is what the page opens on.
-      return json(url.searchParams.size === 1 ? remember("runs", repository, answer) : answer);
+      if (url.searchParams.size === 1) store.remember(source, "runs", repository, answer);
+      return json(answer);
     }
 
     if (resource === "runs" && parts.length === 2 && method === "GET") {

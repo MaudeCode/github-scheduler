@@ -616,9 +616,11 @@ export class GitHubClient {
   async releaseState(repository: string): Promise<ReleaseState> {
     const target = await this.installedOrThrow(repository);
     const repo = await this.get<{ default_branch: string; html_url: string }>(target, "", "Reading repository failed");
+    // Resolve the shared permission before starting any reads so a refusal cannot strand the commit request.
+    const token = await this.repositoryToken(target, CONTENTS);
     const [commit, refs, workflow, publicWorkflow] = await Promise.all([
       this.get<{ sha: string; html_url?: string; commit: { message: string; committer?: { date?: string } } }>(target, `/commits/${encodeURIComponent(repo.default_branch)}`, "Reading the default branch failed", CONTENTS),
-      this.paginate(`${repoPath(target)}/git/matching-refs/tags/v?per_page=100`, await this.repositoryToken(target, CONTENTS), (b) => b as { ref: string }[], "Listing tags failed"),
+      this.paginate(`${repoPath(target)}/git/matching-refs/tags/v?per_page=100`, token, (b) => b as { ref: string }[], "Listing tags failed"),
       this.releaseWorkflow(target),
       this.publicWorkflow(target),
     ]);

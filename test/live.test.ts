@@ -29,6 +29,42 @@ function firstView(html: string) {
 }
 const names = (list: { name: string }[]) => list.map((x) => x.name);
 
+test("first paint after restart retains releases through a failed refresh and replaces them on success", async () => {
+  h = harness({ demo: true });
+  const repository = REPOS[0];
+  const path = `/api/releases?repository=${repository}`;
+  const latest = async () => firstView((await h.call("GET", "/releases")).text).known[repository]?.latest.tag;
+  expect((await h.call("GET", path)).body.latest.tag).toBe("v1.4.0");
+
+  h.restart({ GITHUB_SCHEDULER_VERSION: "2.0.0" });
+  const before = h.fake.requests.length;
+  expect(await latest()).toBe("v1.4.0");
+  expect(h.fake.requests).toHaveLength(before);
+  h.fake.contentsGranted = false;
+  expect((await h.call("GET", path)).status).toBeGreaterThanOrEqual(400);
+  expect(await latest()).toBe("v1.4.0");
+  h.fake.contentsGranted = true;
+  h.fake.setRefs(repository, { defaultBranch: "main", branches: ["main"], tags: ["v1.5.0"] });
+  expect((await h.call("GET", path)).body.latest.tag).toBe("v1.5.0");
+  expect(await latest()).toBe("v1.5.0");
+  await h.call("DELETE", `/api/release-repositories?repository=${repository}`);
+  await h.call("POST", "/api/release-repositories", { repository });
+  expect(await latest()).toBeUndefined();
+});
+
+test("first paint after restart keeps global and repository run lists separate", async () => {
+  h = harness({ demo: true });
+  const path = `/runs?repository=${REPOS[0]}`;
+  const global = (await h.call("GET", "/api/runs")).body;
+  const scoped = (await h.call("GET", `/api${path}`)).body;
+  expect(global.runs.length).toBeGreaterThan(scoped.runs.length);
+  expect(scoped.runs.length).toBeGreaterThan(0);
+  await h.call("GET", "/api/runs?limit=1");
+  h.restart();
+  expect(firstView((await h.call("GET", "/runs")).text).known?.runs).toEqual(global.runs);
+  expect(firstView((await h.call("GET", path)).text).known?.runs).toEqual(scoped.runs);
+});
+
 test("/history arrives with schedules and runs embedded, with stored text unable to break out of the script element", async () => {
   h = harness();
   const s = await h.createSchedule({ name: "</script><img src=x onerror=alert(1)>$`" });
