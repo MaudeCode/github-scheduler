@@ -3,7 +3,7 @@
 import { historyPage, refresh, start } from "./lib/api.js";
 import { dayLabel } from "./lib/format.js";
 import { $, button, el } from "./ui/elements.js";
-import { skeletonList } from "./ui/list.js";
+import { keyedList, skeletonList, updateRows } from "./ui/list.js";
 import { listFilters } from "./ui/filters.js";
 import { repositoryChoices } from "./ui/repositories.js";
 import { dispatchItem } from "./ui/timeline.js";
@@ -70,25 +70,24 @@ function renderHistory() {
   const text = (/** @type {any} */ o) => `${o.scheduleName} ${o.repository} ${o.trigger} ${o.summary.label} ${o.latestAttempt?.dispatch.error ?? ""} ${o.latestAttempt?.workflow?.label ?? ""}`;
   const matching = occurrences.filter((o) => filters.matches(text(o)));
   const root = $("history");
-  root.replaceChildren();
   const narrowed = Object.values(filters.values).some(Boolean);
   $("history-empty").hidden = occurrences.length > 0 || narrowed;
   $("history-none").hidden = matching.length > 0 || (!occurrences.length && !narrowed);
   // As many as were asked for means there may be older ones.
   $("history-more").hidden = occurrences.length < limit || limit >= MAX_LIMIT;
-  /** @type {HTMLOListElement | null} */
-  let list = null;
-  let day = "";
-  for (const o of matching) {
-    const label = dayLabel(o.scheduledAt);
-    if (!list || label !== day) {
-      day = label;
-      const section = el("section", undefined, "day");
-      list = el("ol", undefined, "timeline");
-      section.append(el("h3", label), list);
-      root.append(section);
-    }
-    list.append(dispatchItem(o));
+  const days = Map.groupBy(matching, (o) => new Date(o.scheduledAt).toDateString());
+  const sections = keyedList(root, [...days.keys()], () => {
+    const section = el("section", undefined, "day");
+    section.append(el("h3"), el("ol", undefined, "timeline"));
+    return section;
+  });
+  for (const [date, rows] of days) {
+    const section = sections.get(date);
+    const title = section?.querySelector("h3");
+    const list = section?.querySelector("ol");
+    const label = dayLabel(rows[0].scheduledAt);
+    if (title && title.textContent !== label) title.textContent = label;
+    if (list) updateRows(list, rows, (o) => o, dispatchItem);
   }
 }
 

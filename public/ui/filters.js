@@ -46,8 +46,12 @@ export function listFilters({ name, label, mount, fields, onChange, sync }) {
   const chips = el("div", undefined, "filter-chips");
   chips.setAttribute("aria-label", "Active filters");
 
+  const filled = new WeakMap();
   /** @param {HTMLSelectElement} select @param {Field} field @param {(Choice | ChoiceGroup)[]} options */
   function fill(select, field, options) {
+    const signature = JSON.stringify([options, values[field.key]]);
+    if (filled.get(select) === signature) return;
+    filled.set(select, signature);
     const option = (/** @type {Choice} */ c) => new Option(c.label, c.value);
     select.replaceChildren(
       new Option(field.any ?? "Any", ""),

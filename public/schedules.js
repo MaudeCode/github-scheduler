@@ -4,7 +4,7 @@ import { repositoryChoices, repositoryLink } from "./ui/repositories.js";
 import { listFilters } from "./ui/filters.js";
 import { splitPage } from "./ui/split.js";
 import { Combobox } from "./ui/combobox.js";
-import { pickItem, skeletonItems } from "./ui/list.js";
+import { updateRows, pickItem, skeletonItems } from "./ui/list.js";
 import { api, refresh, start } from "./lib/api.js";
 import { CRON_SHAPES, describeCron, groupRepositories, repositoryName, repositoryOwner, sameName, when } from "./lib/format.js";
 import { block, detailHead, factList, hero } from "./ui/detail.js";
@@ -292,21 +292,20 @@ function renderList() {
   showCount("schedules-count", schedules.length);
   const shown = filtered();
   $("schedule-none").hidden = !schedules.length || shown.length > 0;
-  $("schedule-list").replaceChildren(
-    ...shown.map((s) => {
-      const last = s.lastOccurrence;
-      const { li, a } = pickItem({
-        status: last ? { label: `Last dispatch: ${last.summary.label}`, tone: last.summary.tone } : s.state,
-        name: s.name,
-        sub: `${s.repository} · ${describeCron(s.cron) ?? s.cron}`,
-        lead: s.enabled && s.nextRunAt ? untilEl(s.nextRunAt) : "Paused",
-        off: !s.enabled,
-        title: [last ? `Last dispatch: ${last.summary.label}` : s.state.label, s.enabled && s.nextRunAt ? `Next run ${when(s.nextRunAt)}` : ""].filter(Boolean).join(" · "),
-      });
-      split.link(a, s.id);
-      return li;
-    }),
-  );
+  const params = filters.params();
+  updateRows($("schedule-list"), shown, (s) => [s.name, s.repository, s.cron, s.state, s.enabled, s.nextRunAt, s.lastOccurrence?.summary, split.selected === String(s.id), params], (s) => {
+    const last = s.lastOccurrence;
+    const { li, a } = pickItem({
+      status: last ? { label: `Last dispatch: ${last.summary.label}`, tone: last.summary.tone } : s.state,
+      name: s.name,
+      sub: `${s.repository} · ${describeCron(s.cron) ?? s.cron}`,
+      lead: s.enabled && s.nextRunAt ? untilEl(s.nextRunAt) : "Paused",
+      off: !s.enabled,
+      title: [last ? `Last dispatch: ${last.summary.label}` : s.state.label, s.enabled && s.nextRunAt ? `Next run ${when(s.nextRunAt)}` : ""].filter(Boolean).join(" · "),
+    });
+    split.link(a, s.id);
+    return li;
+  });
 }
 
 function renderPanes() {
