@@ -203,9 +203,9 @@ main { position: relative; min-width: 0; min-height: 0; overflow-y: auto; oversc
 
 /* Notification: a popover at the bottom of the screen, over the page and any dialog, so nothing under it moves. */
 :is(#status, #live-status) { position: fixed; inset: auto 0 var(--space-5); margin: 0 auto; width: fit-content; max-width: min(560px, calc(100% - 2 * var(--space-4))); padding: var(--space-2) var(--space-3); border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--bg-raised); color: var(--fg); font-size: var(--text-sm); box-shadow: var(--shadow-pop); cursor: pointer; overflow-wrap: anywhere; }
-#live-status { display: flex; align-items: center; gap: var(--space-1); z-index: 4; cursor: default; padding: 0 var(--space-1) 0 var(--space-3); }
-body:has(#status:popover-open) #live-status { inset-block: var(--space-2) auto; }
-body:has(dialog[open]) #live-status { display: none; }
+#live-status:popover-open { display: flex; align-items: center; gap: var(--space-1); z-index: 4; cursor: default; padding: 0 var(--space-1) 0 var(--space-3); }
+body:has(#status:popover-open) #live-status, dialog #live-status { inset-block: var(--space-2) auto; }
+@media (max-width: 480px) { dialog #live-status { margin-right: 52px; } }
 #status:not(:popover-open) { display: none; }
 #status::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: var(--space-2); border-radius: 50%; background: var(--accent-text); vertical-align: 1px; }
 #status.error::before { background: var(--error); }

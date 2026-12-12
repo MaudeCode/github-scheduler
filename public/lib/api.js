@@ -2,7 +2,7 @@
 // Talking to the server: API calls, what a page kept from its last visit, and the page lifecycle (first view, live reloads, following GitHub).
 import { $, tick } from "../ui/elements.js";
 import { startRail } from "./duo.js";
-import { liveStatus, notify } from "../ui/notify.js";
+import { notify } from "../ui/notify.js";
 
 /**
  * @param {string} method
@@ -188,7 +188,7 @@ let synced = false;
 
 function connection(/** @type {string} */ message) {
   clearTimeout(pendingNotice);
-  liveStatus(document.hidden || leaving ? "" : message, retryLive);
+  notify(document.hidden || leaving ? "" : message, false, retryLive);
 }
 
 async function retryLive() {

@@ -12,6 +12,9 @@ export async function checkLiveRetry(context, origin, disconnect) {
     await tab.route("**/api/events*", route => { if (allow) return route.continue(); });
     disconnect();
     await tab.locator("#live-status", { hasText: "Reconnecting" }).waitFor({ state: "attached" });
+    await tab.locator("#new-schedule").click();
+    await tab.locator("#f-name").fill("Unsubmitted schedule");
+    assert.equal(await tab.locator("#live-status:popover-open").isVisible(), true, "connection feedback remains available over the editor");
     allow = true;
     const writes = /** @type {string[]} */ ([]);
     tab.on("request", request => { if (request.method() !== "GET") writes.push(request.method()); });
@@ -19,6 +22,7 @@ export async function checkLiveRetry(context, origin, disconnect) {
     await Promise.all([connected(), retry.click()]);
     await retry.waitFor({ state: "detached" });
     assert.equal(await tab.locator("#new-schedule").getAttribute("data-kept"), "1");
+    assert.equal(await tab.locator("#editor[open] #f-name").inputValue(), "Unsubmitted schedule");
     assert.deepEqual(writes, []);
   } finally {
     await tab.close();
