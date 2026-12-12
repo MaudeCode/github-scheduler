@@ -71,7 +71,21 @@ export async function checkDuo(context, origin, sizes, out, engine, h) {
         const before = page.url();
         const pane = width === 382 ? "#detail" : ".list-pane";
         await page.locator(pane).evaluate(node => node.scrollTop = 0);
-        assert.equal(await drag(pane), true);
+        // Either detail request can be the last to finish. The spinner must cover both.
+        const [slow, fast] = width === 382 ? ["occurrences", "cron-preview"] : ["cron-preview", "occurrences"];
+        const release = Promise.withResolvers();
+        const path = "**/api/" + slow + "?*";
+        await page.route(path, async route => { await release.promise; await route.continue(); }, { times: 1 });
+        try {
+          const waiting = page.waitForRequest(path);
+          const answered = page.waitForResponse("**/api/" + fast + "?*");
+          assert.equal(await drag(pane), true);
+          const [, response] = await Promise.all([waiting, answered]);
+          await response.finished();
+          assert.equal(await page.evaluate(() => window.refreshing), true, "still refreshing while waiting for " + slow);
+        } finally {
+          release.resolve();
+        }
         await page.waitForFunction(() => window.refreshing === false);
         assert.deepEqual(pulls.splice(0), ["GET /api/schedules"], "one current read, no writes or new stream");
         assert.equal(page.url(), before);

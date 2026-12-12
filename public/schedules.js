@@ -243,6 +243,9 @@ const chosen = () => schedules.find((s) => String(s.id) === split.selected);
 /** Refresh only the mounted schedule. Full refreshes also recheck its upcoming times after suspension.
  * @type {((full: boolean) => void) | undefined} */
 let reloadDetail;
+/** Includes the first reads if rendering the list replaces the mounted detail.
+ * @type {Promise<void[]> | undefined} */
+let detailReady;
 
 /** @param {any} s */
 function scheduleActions(s) {
@@ -326,6 +329,7 @@ function renderDetail() {
   show(pane, s ? fields : [null, Boolean(schedules.length)], () => {
     detailReads.cancel();
     reloadDetail = undefined;
+    detailReady = undefined;
     return s ? buildDetail(s) : [el("p", schedules.length ? "Choose a schedule" : "")];
   });
 }
@@ -414,8 +418,9 @@ function buildDetail(s) {
   }
 
   function reload(/** @type {boolean} */ full) {
-    if (s.enabled && (full || Date.now() >= validUntil)) void preview();
-    void history();
+    const reads = [history()];
+    if (s.enabled && (full || Date.now() >= validUntil)) reads.push(preview());
+    detailReady = Promise.all(reads);
   }
   reloadDetail = reload;
   reload(true);
@@ -438,6 +443,7 @@ async function load(changes) {
     if (!changes) reloadDetail(true);
     else if (changes.some((c) => c.resource === "attempts" && (!c.id || c.id === chosen()?.id))) reloadDetail(false);
   }
+  await detailReady;
 }
 
 /** @param {any} [s] */
