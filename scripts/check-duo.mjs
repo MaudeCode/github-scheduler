@@ -9,6 +9,7 @@ export async function checkDuo(context, origin, sizes, out, engine, h) {
     await page.addInitScript({ content: `
       window.webkit = { messageHandlers: { schedulerRail: { postMessage(state) { window.railState = state; } } } };
       ${installed}
+      window.schedulerDuo.activate(1);
     ` });
     await page.setViewportSize({ width: 382, height: 580 });
     await page.goto(origin);
