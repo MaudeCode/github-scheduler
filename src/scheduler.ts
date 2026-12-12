@@ -238,14 +238,21 @@ export class Scheduler {
   private async pollRuns(): Promise<void> {
     const now = this.now();
     for (const attempt of this.store.runsToPoll(now, POLL_INTERVAL_MS, POLL_MAX_AGE_MS, BATCH)) {
-      try {
-        const run = await this.github.getRun(attempt.request.repository, attempt.runId!);
-        this.store.recordWorkflowStatus(attempt.id, run.status, run.conclusion, now);
-      } catch (err) {
-        this.store.recordWorkflowStatus(attempt.id, null, null, now);
-        this.log.warn("Workflow status check failed", { attemptId: attempt.id, error: err });
-        if (err instanceof GitHubError && err.retryAt !== undefined) return;
-      }
+      if (!(await this.checkRun(attempt))) return;
     }
+  }
+
+  /** Only GitHub's current run status can complete a workflow. Stop a batch on throttling. */
+  async checkRun(attempt: AttemptRow): Promise<boolean> {
+    let run;
+    try {
+      run = await this.github.getRun(attempt.request.repository, attempt.runId!);
+    } catch (err) {
+      this.store.recordWorkflowStatus(attempt.id, null, null, this.now());
+      this.log.warn("Workflow status check failed", { attemptId: attempt.id, error: err });
+      return !(err instanceof GitHubError && err.retryAt !== undefined);
+    }
+    this.store.recordWorkflowStatus(attempt.id, run.status, run.conclusion, this.now());
+    return true;
   }
 }

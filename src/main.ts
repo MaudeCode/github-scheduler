@@ -34,7 +34,8 @@ async function shutdown(signal: string) {
   log.info("Shutting down", { signal });
   clearInterval(timer);
   app.endStreams();
-  await Promise.all([server.stop(), app.drain()]);
+  await server.stop();
+  await app.drain();
   app.close();
   fake?.stop();
   process.exit(0);
