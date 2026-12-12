@@ -88,10 +88,13 @@ export async function checkDuo(context, origin, sizes, out, engine, h) {
     await page.locator("#detail .job").first().waitFor();
     await page.evaluate(saved => {
       document.querySelector("#detail").scrollTop = 0;
-      window.schedulerDuo.activate(2, saved);
+      window.schedulerDuo.activate(2, { ...saved, scroll: 72 });
     }, position);
     await page.waitForFunction(() => document.querySelector("#detail").scrollTop === 80);
     assert.equal(page.url(), runLocation);
+    await command("back", "");
+    await page.locator(".list-pane").waitFor();
+    assert.equal(await page.locator(".list-pane").evaluate(el => el.scrollTop), 72, "Back restores the hidden list after recovery");
     // The shipped 1.8 rail and an unrecognized wrapper both retain reachable web filters.
     for (const version of [1, 0]) {
       const fallback = await context.newPage();

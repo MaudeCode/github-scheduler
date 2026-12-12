@@ -78,10 +78,11 @@ export function startRail() {
   const saved = places()[current.pathname];
   /** @type {Position | null} */
   let restore = saved?.url === address() ? saved : null;
+  let pendingList = restore?.scroll ?? 0;
   function position() {
     const pane = scroller();
     const detail = detailPane();
-    return { url: address(), scroll: pane?.checkVisibility() ? pane.scrollTop : listScroll,
+    return { url: address(), scroll: pendingList || (pane?.checkVisibility() ? pane.scrollTop : listScroll),
       detail: detail?.checkVisibility() ? detail.scrollTop : 0 };
   }
   function savePosition() {
@@ -104,21 +105,30 @@ export function startRail() {
     sessionStorage.setItem(tabKey, JSON.stringify(all));
   };
   function restoreScroll() {
-    if (!restore || restore.url !== address()) return;
+    // On a phone the list becomes visible only after Back removes the detail from the URL.
     const list = scroller();
+    if (pendingList && list?.checkVisibility()) {
+      list.scrollTop = pendingList;
+      if (Math.abs(list.scrollTop - pendingList) < 1) pendingList = 0;
+    }
+    if (!restore || restore.url !== address()) return;
     const detail = detailPane();
-    if (list?.checkVisibility()) list.scrollTop = restore.scroll;
-    if (detail?.checkVisibility()) detail.scrollTop = restore.detail ?? 0;
-    if ((!restore.scroll || (list?.checkVisibility() && Math.abs(list.scrollTop - restore.scroll) < 1)) &&
-        (!restore.detail || (detail?.checkVisibility() && Math.abs(detail.scrollTop - restore.detail) < 1))) restore = null;
+    if (!restore.detail) restore = null;
+    else if (detail?.checkVisibility()) {
+      detail.scrollTop = restore.detail;
+      if (Math.abs(detail.scrollTop - restore.detail) < 1) restore = null;
+    }
   }
   if (bridge.savePosition) bridge.onRestore = saved => {
     if (saved.url !== address()) return;
-    listScroll = saved.scroll;
+    pendingList = listScroll = saved.scroll;
     restore = saved;
     restoreScroll();
   };
-  document.addEventListener("pointerdown", () => { restore = null; });
+  document.addEventListener("pointerdown", () => {
+    if (scroller()?.checkVisibility()) pendingList = 0;
+    restore = null;
+  });
   const relatedKey = "scheduler.duo.related";
   if (sessionStorage.getItem(relatedKey) === location.pathname + location.search) {
     history.replaceState({ ...history.state, railRelated: true }, "");
@@ -194,7 +204,7 @@ export function startRail() {
     return false;
   }
   new MutationObserver(records => {
-    if (restore) restoreScroll();
+    if (restore || pendingList) restoreScroll();
     if (observedURL !== location.href || records.some(relevant)) schedule();
   }).observe(document.body, {
     childList: true, subtree: true, attributes: true,
