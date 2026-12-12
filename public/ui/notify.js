@@ -1,29 +1,60 @@
 // @ts-check
-// The notification popover.
-import { $ } from "./elements.js";
+import { $, button, el } from "./elements.js";
 
-/** @param {string} message @param {boolean} [error] */
 /** @type {ReturnType<typeof setTimeout> | undefined} */
 let notifyTimer;
+/** @type {HTMLElement | undefined} */
+let notice;
+
+// Only descendants of an open modal can receive clicks, even in the top layer.
+function placeNotice() {
+  if (!notice) return;
+  const parent = Array.from(document.querySelectorAll("dialog:modal")).at(-1) ?? document.body;
+  if (parent !== notice.parentElement) parent.append(notice);
+  if (!notice.matches(":popover-open")) notice.showPopover();
+}
+/** @type {MutationObserver | undefined} */
+let dialogs;
 
 /**
- * Show a notification over the page, above any open dialog, without moving what is under it. Errors stay until
- * replaced or clicked away; confirmations go after a few seconds.
- * @param {string} message @param {boolean} [error]
+ * Show a popover above any open dialog. A retry action selects the persistent connection
+ * channel, independent of dismissible errors and temporary confirmations.
+ * @param {string} message @param {boolean} [error] @param {() => Promise<void>} [retry]
  */
-export function notify(message, error = false) {
-  const el = $("status");
-  if (!el.popover) {
-    el.popover = "manual";
-    el.title = "Dismiss";
-    el.addEventListener("click", () => notify(""));
+export function notify(message, error = false, retry) {
+  if (retry) {
+    if (!message) {
+      dialogs?.disconnect();
+      notice?.remove();
+      notice = undefined;
+      return;
+    }
+    if (!notice) {
+      notice = el("div");
+      notice.id = "live-status";
+      notice.popover = "manual";
+      const text = el("span");
+      text.setAttribute("role", "status");
+      notice.append(text, button("Retry live updates", "refresh-cw", retry, "quiet"));
+      dialogs ??= new MutationObserver(placeNotice);
+      dialogs.observe(document.body, { subtree: true, attributeFilter: ["open"] });
+    }
+    const label = /** @type {HTMLElement} */ (notice.firstElementChild);
+    if (label.textContent !== message) label.textContent = message;
+    placeNotice();
+    return;
   }
-  el.textContent = message;
-  el.className = error ? "error" : "";
+  const status = $("status");
+  if (!status.popover) {
+    status.popover = "manual";
+    status.title = "Dismiss";
+    status.addEventListener("click", () => notify(""));
+  }
+  status.textContent = message;
+  status.className = error ? "error" : "";
   clearTimeout(notifyTimer);
-  // Hidden and shown again, so it sits above a dialog opened since it last showed.
-  if (el.matches(":popover-open")) el.hidePopover();
+  if (status.matches(":popover-open")) status.hidePopover();
   if (!message) return;
-  el.showPopover();
-  if (!error) notifyTimer = setTimeout(() => el.textContent === message && notify(""), 6_000);
+  status.showPopover();
+  if (!error) notifyTimer = setTimeout(() => status.textContent === message && notify(""), 6_000);
 }

@@ -20,7 +20,7 @@ Every piece of shared UI has one implementation. Find it here and call it; if wh
 | Placeholder bar while loading | `bone` | `ui/elements.js` |
 | Fill a node only when its data changed | `show` | `ui/elements.js` |
 | Change the page inside a transition, sliding into an item and back out where one pane shows at a time | `transition` | `ui/elements.js` |
-| Notification | `notify` | `ui/notify.js` |
+| Notification | `notify` (action and connection messages) | `ui/notify.js` |
 | List-and-detail page: choice, URL, history, back, wide default, the edge that resizes the list | `splitPage`, `backButton` | `ui/split.js` |
 | Row of a pick list; a run as one | `pickItem`, `runItem` | `ui/list.js` |
 | Placeholder rows, a whole placeholder list | `skeletonItems`, `skeletonList` | `ui/list.js` |

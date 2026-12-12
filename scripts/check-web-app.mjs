@@ -1,4 +1,5 @@
 // Run with Bun so the disposable API harness can be imported. Browser binaries belong to Playwright.
+import { checkLiveRetry } from "../test/live-retry.mjs";
 import { checkDuo } from "./check-duo.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
@@ -143,6 +144,7 @@ try {
         const run = h.fake.addRun({ repository, workflow: "ci.yml", event: "push", ref: "main", status: "in_progress", conclusion: null, createdAt: Date.now() });
         try {
           await idle.clock.fastForward(60_000);
+          assert.equal(await idle.getByRole("button", { name: "Retry live updates" }).count(), 1, "pending stream offers one retry");
           assert.equal(await idle.evaluate(() => window.listReads), 2, "one idle discovery read");
           await idle.locator(`#run-list a[href*="run=${run.id}"]`).waitFor();
           await idle.clock.fastForward(10_000);
@@ -153,12 +155,14 @@ try {
           });
           await idle.clock.fastForward(300_000);
           assert.equal(await idle.evaluate(() => window.listReads), 3, "no hidden follow-up");
+          assert.equal(await idle.locator("#live-status").isVisible(), false);
         } finally {
           h.fake.runs.splice(h.fake.runs.indexOf(run), 1);
         }
       } finally {
         await idle.close();
       }
+      await checkLiveRetry(context, origin, () => h.app.endStreams());
       // A second tab uses the real stream. A schedule change is a delivery barrier for the preceding token write.
       const live = await context.newPage();
       try {
@@ -191,9 +195,12 @@ try {
         await live.locator("#status", { hasText: "Read interrupted" }).waitFor();
         const reconnected = live.waitForResponse(r => new URL(r.url()).pathname === "/api/events");
         h.app.endStreams();
+        await live.locator("#live-status", { hasText: "Reconnecting" }).waitFor();
+        assert.equal(await live.locator("#status").textContent(), "Read interrupted");
         await reconnected;
         await live.getByRole("link").filter({ hasText: missed }).waitFor();
         assert.equal(await live.locator("#status").textContent(), "");
+        await live.locator("#live-status").waitFor({ state: "hidden" });
         await h.call("PUT", `/api/schedules/${schedule.id}`, schedule);
 
         // Abort a pending refresh, then deliver both return signals for the same restored page.
