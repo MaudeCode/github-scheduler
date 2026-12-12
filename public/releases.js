@@ -45,15 +45,15 @@ const loading = new Map();
 let awaited = { tag: "", rebuild: false, until: 0, after: /** @type {number | null} */ (null) };
 let cutting = "";
 /**
- * The version just sent to TestFlight Public testers, whose run is awaited until `until` as a cut's runs are. `after`
- * is the failed run it replaces: still seeing that run is not the new one arriving.
+ * The version just submitted for public testing, whose run is awaited until `until` as a cut's runs are. `after`
+ * is the previous run it replaces: still seeing that run is not the new one arriving.
  */
 let promoted = { repository: "", tag: "", until: 0, after: /** @type {number | null} */ (null) };
 /** The version eligible for public testing. @param {any} v */
 const publicTag = (v) => v?.rebuild?.publicTag ?? v?.latest?.tag;
 /** The promotion run the view shows for the latest release, if any. @param {any} v */
 const promotion = (v) => v?.public?.runs.find((/** @type {any} */ p) => p.tag === publicTag(v)) ?? null;
-/** Whether the version just made public is still waiting for GitHub to list its run. @param {any} v */
+/** Whether the submission is still waiting for GitHub to list its run. @param {any} v */
 const awaitingPromotion = (v) =>
   Date.now() < promoted.until && promoted.repository === split.selected && promoted.tag === publicTag(v) && (promotion(v)?.run.id ?? null) === promoted.after;
 /**
@@ -275,8 +275,6 @@ function renderDetail() {
     fact("Release run", [run ? runLink(run, releaseStatus(v)) : "—"]);
     const patch = !v.patch ? "Off" : v.patch.dueAt ? [el("code", v.next.patch), " ", relativeEl(v.patch.dueAt, true)] : `After ${plural(v.patch.afterDays, "day")}, from the first release`;
     fact("Automatic patch", [patch].flat(), v.patch ? "" : "muted");
-    // With a TestFlight Public workflow: how making the latest version public went, and the button while it has not
-    // been, or failed. The run's result is GitHub's; Apple's review verdict is in App Store Connect.
     if (v.rebuild && v.latest) {
       const parts = /** @type {(Node | string)[]} */ ([el("code", v.rebuild.tag)]);
       const build = v.rebuild.run;
@@ -289,12 +287,19 @@ function renderDetail() {
       fact("TestFlight build", parts);
     }
     if (v.public && v.latest) {
-      const made = promotion(v);
-      const parts = /** @type {(Node | string)[]} */ ([el("code", publicTag(v))]);
-      if (awaitingPromotion(v)) parts.push(" ", el("span", "Waiting for GitHub to start the run…", "muted"));
-      else if (made) parts.push(" ", runLink(made.run));
-      if (!v.rebuild?.run?.active && !awaiting(v) && !awaitingPromotion(v) && (!made || made.state === "failed")) parts.push(" ", button("Make public on TestFlight", "globe", () => makePublic(repository, publicTag(v)), "quiet"));
-      fact("Public on TestFlight", parts);
+      // GitHub reports submission runs. Only Apple knows whether external testers have access.
+      const tag = publicTag(v);
+      const submission = promotion(v);
+      if (awaitingPromotion(v)) {
+        fact("Submission run", [`Waiting for GitHub to start ${tag}…`], "muted");
+      } else {
+        if (submission) fact("Submission run", [el("code", tag), " ", runLink(submission.run)]);
+        if (!submission?.run.active && !v.rebuild?.run?.active && !awaiting(v)) {
+          const submit = button(`${submission ? "Resubmit" : "Submit"} ${tag} for review`, null, () => makePublic(repository, tag), "submit-build");
+          submit.disabled = !fresh();
+          fact("Public testing", [submit]);
+        }
+      }
     }
     fact(`Head of ${v.defaultBranch}`, [v.head.url ? externalLink(v.head.url, v.head.sha.slice(0, 7)) : el("code", v.head.sha.slice(0, 7)), ...(v.head.committedAt ? [" · ", relativeEl(v.head.committedAt)] : [])]);
     return [facts];
@@ -467,15 +472,15 @@ async function cut(at, rebuild = false) {
   }
 }
 
-/** Send a shipped version's TestFlight build to public testers by starting the repository's TestFlight Public workflow. @param {string} repository @param {string} tag */
+/** Submit a shipped TestFlight build for review by starting the repository's TestFlight Public workflow. @param {string} repository @param {string} tag */
 async function makePublic(repository, tag) {
   const facts = /** @type {[string, (Node | string)[]][]} */ ([["Repository", [repository]], ["Version", [el("code", tag)]]]);
-  const body = "Starts the TestFlight Public workflow, which sends this build to public testers. Apple's review verdict shows in App Store Connect, not here.";
-  if (!(await confirmAction({ title: `Make ${tag} public?`, facts, body, action: "Make public" }))) return;
+  const body = "The workflow adds the existing TestFlight build to the external group and requests Apple’s review. Check App Store Connect for approval.";
+  if (!(await confirmAction({ title: `Submit ${tag} for Beta App Review?`, facts, body, action: "Submit for review" }))) return;
   const after = publicTag(views[repository]) === tag ? (promotion(views[repository])?.run.id ?? null) : null;
   try {
     await api("POST", "/api/releases/public", { repository, tag });
-    notify(`Started making ${tag} public on TestFlight in ${repository}`);
+    notify(`Started the TestFlight submission workflow for ${repository} ${tag}`);
     promoted = { repository, tag, until: Date.now() + AWAIT_RUNS_MS, after };
   } finally {
     await refresh();
