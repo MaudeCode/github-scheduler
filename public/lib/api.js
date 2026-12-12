@@ -101,13 +101,36 @@ function relevant({ resource, repository }) {
   return pageName === resource;
 }
 
+/** @type {((count: number) => void) | undefined} */
+let onReview;
+
+/** Keep the shared sidebar, the Duo rail that reads it and the History shortcut in step.
+ * @param {{ reviewCount?: number, reviewTitle?: string }} data */
+function updateReview({ reviewCount, reviewTitle }) {
+  if (reviewCount === undefined) return;
+  const link = document.querySelector('.side nav a[href="/history"]');
+  if (!link) return;
+  const badge = link.querySelector(".nav-count");
+  if (!reviewCount) badge?.remove();
+  else if (badge?.textContent !== String(reviewCount)) {
+    const node = badge ?? document.createElement("b");
+    node.className = "nav-count";
+    node.setAttribute("title", reviewTitle ?? "");
+    node.textContent = String(reviewCount);
+    if (!badge) link.append(node);
+  }
+  onReview?.(reviewCount);
+}
+
 /** A missed event or a new server process requires a full read. */
 function listen() {
   if (events || document.hidden) return;
   const stream = (events = new EventSource("/api/events?scoped=1"));
   stream.addEventListener("sync", (event) => {
     if (events !== stream) return;
-    const current = JSON.parse(/** @type {MessageEvent} */ (event).data).revision;
+    const sync = JSON.parse(/** @type {MessageEvent} */ (event).data);
+    updateReview(sync);
+    const current = sync.revision;
     // A matching revision may have reached the stream while its HTTP read failed.
     if (revision !== current) void refresh();
     else {
@@ -122,6 +145,7 @@ function listen() {
   stream.addEventListener("change", (event) => {
     if (events !== stream) return;
     const data = JSON.parse(/** @type {MessageEvent} */ (event).data);
+    updateReview(data);
     if (!Array.isArray(data.changes) || data.previous !== revision) {
       revision = data.revision;
       void refresh();
@@ -230,9 +254,12 @@ function resume() {
  * Fill in the shared shell and keep the page live with its own load function. Returns the data the
  * page arrived with, so its first paint needs no request.
  * @param {(changes?: Change[]) => Promise<void>} load
+ * @param {(count: number) => void} [review]
  * @returns {any}
  */
-export function start(load) {
+export function start(load, review) {
+  onReview = review;
+  review?.(Number(document.querySelector('.side nav a[href="/history"] .nav-count')?.textContent ?? 0));
   loadPage = load;
   startRail();
   const first = JSON.parse(/** @type {HTMLElement} */ ($("first-view")).textContent ?? "{}");

@@ -60,8 +60,7 @@ function renderHistory() {
   // As many as were asked for means there may be older ones.
   $("history-more").hidden = occurrences.length < limit || limit >= MAX_LIMIT;
   // The way to what needs attention is not offered while that is what is showing.
-  const review = document.querySelector(".page-head .waiting");
-  if (review) /** @type {HTMLElement} */ (review).hidden = filters.values.outcome === "attention";
+  showReview();
   /** @type {HTMLOListElement | null} */
   let list = null;
   let day = "";
@@ -88,19 +87,22 @@ async function load() {
   renderHistory();
 }
 
-const first = start(load);
+let waiting = 0;
+const review = el("button", "", "badge tone-error waiting");
+review.type = "button";
+review.title = "Show the dispatches that need attention";
+review.addEventListener("click", () => filters.set("outcome", "attention"));
+$("history-filter-mount").before(review);
+function showReview(count = waiting) {
+  waiting = count;
+  review.hidden = !waiting || filters.values.outcome === "attention";
+  const label = `${waiting} to review`;
+  if (review.textContent !== label) review.textContent = label;
+}
+const first = start(load, showReview);
 occurrences = first.occurrences;
 renderChoices(first.schedules);
 renderHistory();
-// What waits for a person, as the navigation counts it, is one tap away: the count is the way to those dispatches.
-const waiting = Number(document.querySelector('.side nav a[aria-current="page"] .nav-count')?.textContent ?? 0);
-if (waiting) {
-  const review = el("button", `${waiting} to review`, "badge tone-error waiting");
-  review.type = "button";
-  review.title = "Show the dispatches that need attention";
-  review.addEventListener("click", () => filters.set("outcome", "attention"));
-  $("history-filter-mount").before(review);
-}
 $("history-more").append(
   button("Show older dispatches", "chevrons-down", async () => {
     limit = Math.min(limit + 200, MAX_LIMIT);

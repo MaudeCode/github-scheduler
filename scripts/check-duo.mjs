@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
-export async function checkDuo(context, origin, sizes, out, engine) {
+export async function checkDuo(context, origin, sizes, out, engine, h) {
   const page = await context.newPage();
   try {
     const installed = readFileSync(new URL("../ios/Scheduler/SchedulerRail.js", import.meta.url), "utf8");
@@ -88,6 +88,27 @@ export async function checkDuo(context, origin, sizes, out, engine) {
         }
         await fallback.locator(".popover-panel:popover-open input[type=search]").waitFor();
       } finally { await fallback.close(); }
+    }
+    // The filtered history can hide the new attempt. Its review count still covers all schedules.
+    const connected = page.waitForResponse(r => new URL(r.url()).pathname === "/api/events");
+    await page.goto(origin + "/history?outcome=ok");
+    await connected;
+    const reviewCount = async count => {
+      await page.waitForFunction(n => window.railState?.tabs.find(t => t.path === "/history")?.badge === n, count);
+      assert.equal(await page.locator(".page-head .waiting").textContent(), `${count} to review`);
+      assert.equal(await page.locator(".nav-count").getAttribute("title"), `${count} waiting for review`);
+      assert.equal(new URL(page.url()).searchParams.get("outcome"), "ok");
+    };
+    const temporary = await h.createSchedule({ name: "Review badge" });
+    try {
+      await reviewCount(1);
+      h.fake.faults.dispatch.push({ kind: "status", status: 500 });
+      const result = await h.call("POST", `/api/schedules/${temporary.id}/trigger`);
+      await reviewCount(2);
+      await h.call("POST", `/api/attempts/${result.body.occurrence.latestAttempt.id}/resolve`, { outcome: "not_dispatched" });
+      await reviewCount(1);
+    } finally {
+      await h.call("DELETE", `/api/schedules/${temporary.id}`);
     }
     console.log(`${engine}: Duo filters, contextual actions, fold and Back`);
   } finally { await page.close(); }
