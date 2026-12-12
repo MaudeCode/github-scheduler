@@ -13,7 +13,8 @@ function placeNotice() {
   if (parent !== notice.parentElement) parent.append(notice);
   if (!notice.matches(":popover-open")) notice.showPopover();
 }
-const dialogs = new MutationObserver(placeNotice);
+/** @type {MutationObserver | undefined} */
+let dialogs;
 
 /**
  * Show a popover above any open dialog. A retry action selects the persistent connection
@@ -23,7 +24,7 @@ const dialogs = new MutationObserver(placeNotice);
 export function notify(message, error = false, retry) {
   if (retry) {
     if (!message) {
-      dialogs.disconnect();
+      dialogs?.disconnect();
       notice?.remove();
       notice = undefined;
       return;
@@ -35,6 +36,7 @@ export function notify(message, error = false, retry) {
       const text = el("span");
       text.setAttribute("role", "status");
       notice.append(text, button("Retry live updates", "refresh-cw", retry, "quiet"));
+      dialogs ??= new MutationObserver(placeNotice);
       dialogs.observe(document.body, { subtree: true, attributeFilter: ["open"] });
     }
     const label = /** @type {HTMLElement} */ (notice.firstElementChild);
