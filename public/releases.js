@@ -388,7 +388,7 @@ async function readAll(changes) {
     // A targeted invalidation supersedes the normal row lifetime, including in list-only mode.
     if (changes?.some((c) => c.repository && sameName(c.repository, r))) return true;
     if (changes && !changes.some((c) => !c.repository)) return false;
-    return r === split.selected || Boolean(read.get(r)?.error) || Date.now() - (read.get(r)?.at ?? 0) > ROW_FRESH_MS;
+    return r === split.selected || Boolean(read.get(r)?.error) || Date.now() - (read.get(r)?.at ?? 0) >= ROW_FRESH_MS;
   });
   // A just-cut tag must become visible before progress reads can reuse its snapshot.
   const progress = poll && previous === split.selected && fresh() && !awaiting(view()) ? progressOf(view()) : "";
@@ -398,7 +398,7 @@ async function readAll(changes) {
     split.render();
     if (split.selected && !due.includes(split.selected)) await load(split.selected);
   }
-  return Boolean(progressOf(view())) || repositories.some((r) => read.get(r)?.error);
+  return Boolean(progressOf(view()));
 }
 
 /** Cut the chosen version at `at`, one of the unreleased commits; the head when none is given. @param {any} [at] */

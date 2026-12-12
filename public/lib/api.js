@@ -262,21 +262,45 @@ export function start(load) {
 /** Runs still queued or in progress are read again this often while the page is visible. */
 const FOLLOW_MS = 10_000;
 
-/**
- * A page load that keeps following GitHub: while `read` resolves true, the page reloads every 10 seconds.
- * A failed read keeps the last answer, so a GitHub hiccup only delays the next reload.
+const IDLE_MS = 60_000;
+const MAX_IDLE_MS = 4 * IDLE_MS;
+
+/** One timer for active steps and idle discovery. An unrelated event cannot postpone a pending poll.
  * @param {(changes?: Change[]) => Promise<boolean>} read
  */
 export function following(read) {
   /** @type {ReturnType<typeof setTimeout> | undefined} */
   let timer;
   let active = false;
-  return async (/** @type {Change[] | undefined} */ changes = undefined) => {
+  let delay = IDLE_MS;
+
+  function stop() {
     clearTimeout(timer);
+    timer = undefined;
+    delay = IDLE_MS;
+  }
+  document.addEventListener("visibilitychange", () => { if (document.hidden) stop(); });
+  window.addEventListener("pagehide", stop);
+
+  function schedule() {
+    if (timer !== undefined || document.hidden || leaving) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      if (document.hidden || leaving) return;
+      if (!active) delay = Math.min(delay * 2, MAX_IDLE_MS);
+      void refresh([{ resource: "poll" }]);
+    }, active ? FOLLOW_MS : delay);
+  }
+
+  return async (/** @type {Change[] | undefined} */ changes = undefined) => {
+    const generation = departure;
     try {
-      active = await read(changes);
+      const next = await read(changes);
+      if (generation.signal.aborted) return;
+      if (next !== active) stop();
+      active = next;
     } finally {
-      if (active) timer = setTimeout(() => !document.hidden && void refresh([{ resource: "poll" }]), FOLLOW_MS);
+      if (!generation.signal.aborted) schedule();
     }
   };
 }
