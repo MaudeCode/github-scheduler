@@ -10,6 +10,12 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: Number(process.env.PORT 
     unavailable = false;
     return new Response("Unavailable", { status: 503 });
   }
+  // The first schedules document embeds its rows. Simulate a missed change on the next read, without a push.
+  if (Bun.argv.includes("--test") && req.method === "GET" && new URL(req.url).pathname === "/api/schedules") {
+    const store = site.app.store;
+    const row = store.listSchedules().find(s => s.name === "Site link check");
+    if (row) store.updateSchedule(row.id, { ...row, name: "Updated link check" }, row.cursorAt, row.nextRunAt, Date.now());
+  }
   return site.app.fetch(req);
 } });
 const origin = `http://localhost:${server.port}`;

@@ -321,7 +321,15 @@ export function start(load, review) {
   onReview = review;
   review?.(Number(document.querySelector('.side nav a[href="/history"] .nav-count')?.textContent ?? 0));
   loadPage = load;
-  startRail();
+  startRail(async () => {
+    // Join an existing read and its queued full refresh before ending the native indicator.
+    const pending = refreshing;
+    await refresh();
+    if (pending) {
+      await pending;
+      await refreshing;
+    }
+  });
   const first = firstView();
   revision = first.revision;
   pageName = first.page;

@@ -3,8 +3,9 @@ const symbols = new Map([["/", "calendar"], ["/history", "clock.arrow.circlepath
 const actionSymbols = new Map([["filter", "line.3.horizontal.decrease"], ["add", "plus"], ["github", "arrow.up.right.square"]]);
 
 /** @typedef {{ url: string, scroll: number, detail: number }} Position */
-export function startRail() {
-  const shell = /** @type {Window & {schedulerDuo?: {version: number, nativeFilters?: boolean, savePosition?(position: Position): void, onRestore?: (position: Position) => void, publish(state: object): void}, schedulerRail?: (action: string, path: string, context: string, value?: string, revision?: number) => void}} */ (window);
+/** @param {() => Promise<void>} refresh */
+export function startRail(refresh) {
+  const shell = /** @type {Window & {schedulerDuo?: {version: number, nativeFilters?: boolean, pull?(): Promise<void>, stopPull?(): void, onRefresh?: () => Promise<void>, savePosition?(position: Position): void, onRestore?: (position: Position) => void, publish(state: object): void}, schedulerRail?: (action: string, path: string, context: string, value?: string, revision?: number) => void}} */ (window);
   const bridge = shell.schedulerDuo;
   if (bridge?.version !== 1 || typeof bridge.publish !== "function") return;
   const tabs = Array.from(document.querySelectorAll(".side nav a"), node => /** @type {HTMLAnchorElement} */ (node));
@@ -22,6 +23,36 @@ export function startRail() {
   }
   /** @type {{id: string, button: HTMLButtonElement, revision: number} | null} */
   let editor = null;
+  if (bridge.pull) {
+    bridge.onRefresh = refresh;
+    // WebKit scrolls individual panes. Observe the touched pane without consuming taps or pans.
+    /** @type {{ pane: Element, x: number, y: number, url: string } | null} */
+    let start = null;
+    const eligible = () => !document.hidden && !editor && !activePanel();
+    const options = { passive: true, capture: true };
+    document.addEventListener("touchstart", event => {
+      start = null;
+      const target = event.target;
+      const finger = event.touches[0];
+      if (!finger || event.touches.length !== 1 || !(target instanceof Element) ||
+          target.closest("pre, .log, button, input, select, textarea, [role=separator]") || !eligible()) return;
+      const pane = target.closest(".list-pane, .detail-pane, main");
+      if (pane && pane.scrollTop <= 0) start = { pane, x: finger.clientX, y: finger.clientY, url: location.href };
+    }, options);
+    document.addEventListener("touchend", event => {
+      const from = start;
+      start = null;
+      const finger = event.changedTouches[0];
+      if (!from || !finger || event.touches.length || from.url !== location.href || !eligible() ||
+          !from.pane.checkVisibility() || from.pane.scrollTop > 0) return;
+      const down = finger.clientY - from.y;
+      if (down >= 72 && down > 1.5 * Math.abs(finger.clientX - from.x)) void bridge.pull?.();
+    }, options);
+    document.addEventListener("touchcancel", () => { start = null; }, options);
+    const leave = () => { start = null; bridge.stopPull?.(); };
+    addEventListener("pagehide", leave);
+    document.addEventListener("visibilitychange", () => { if (document.hidden) leave(); });
+  }
   // Read the live select elements: their grouped choices can arrive from GitHub after the sheet opens.
   const fields = () => Array.from(editor?.button.popoverTargetElement?.querySelectorAll("input[name], select[name]") ?? [],
     node => /** @type {HTMLInputElement | HTMLSelectElement} */ (node));

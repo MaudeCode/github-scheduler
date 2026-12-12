@@ -8,7 +8,7 @@ export async function checkDuo(context, origin, sizes, out, engine, h) {
   try {
     const installed = readFileSync(new URL("../ios/Scheduler/SchedulerRail.js", import.meta.url), "utf8");
     await page.addInitScript({ content: `
-      window.webkit = { messageHandlers: { schedulerRail: { postMessage(state) { if (state.position) window.railPosition = state.position; else window.railState = state; } } } };
+      window.webkit = { messageHandlers: { schedulerRail: { postMessage(state) { if (state.position) window.railPosition = state.position; else if (typeof state.refreshing === "boolean") window.refreshing = state.refreshing; else window.railState = state; } } } };
       ${installed}
       window.schedulerDuo.activate(1);
     ` });
@@ -16,11 +16,25 @@ export async function checkDuo(context, origin, sizes, out, engine, h) {
     await page.goto(origin);
     await page.locator("html[data-duo]").waitFor({ state: "attached" });
     await checkTimerUpdates(page);
+    const pulls = [];
+    const record = request => {
+      if (["/api/schedules", "/api/events"].includes(new URL(request.url()).pathname) || request.method() !== "GET") {
+        pulls.push(request.method() + " " + new URL(request.url()).pathname);
+      }
+    };
+    const drag = (pane, dx = 0, dy = 100) => page.locator(pane).evaluate((node, [x, y]) => {
+      const touch = (name, touches, changedTouches) => node.dispatchEvent(Object.assign(
+        new Event(name, { bubbles: true }), { touches, changedTouches }));
+      touch("touchstart", [{ clientX: 0, clientY: 0 }], []);
+      touch("touchend", [], [{ clientX: x, clientY: y }]);
+      return window.refreshing === true;
+    }, [dx, dy]);
     const command = (action, path) => page.evaluate(([a, p]) => window.schedulerRail(a, p, window.railState.context), [action, path]);
     await command("openAction", "filter");
     await page.waitForFunction(() => window.railState.filters || document.querySelector(".popover-panel:popover-open"));
     const sheet = await page.evaluate(() => window.railState.filters);
     assert.ok(sheet, "the rail opens system filter controls");
+    assert.equal(await drag(".list-pane"), false, "a native sheet owns its gestures");
     assert.equal(await page.locator(".popover-panel:popover-open").count(), 0);
     assert(sheet.fields.find(f => f.key === "state").options.some(o => o.value === "paused"));
     const change = (key, value, revision) => page.evaluate(([id, field, text, sequence]) =>
@@ -42,6 +56,9 @@ export async function checkDuo(context, origin, sizes, out, engine, h) {
     await page.waitForFunction(() => window.railState.back);
     await page.evaluate(ctx => window.schedulerRail("openAction", "add", ctx), stale);
     assert.equal(await page.locator("dialog[open]").count(), 0);
+    page.on("request", record);
+    assert.equal(await drag("#detail", 120), false, "sideways movement");
+    assert.equal(await drag("#detail", 0, 5), false, "tap");
     for (const [width, height] of sizes) {
       await page.setViewportSize({ width, height });
       await page.locator(".detail-title h2").first().waitFor();
@@ -50,8 +67,19 @@ export async function checkDuo(context, origin, sizes, out, engine, h) {
       assert.equal(await page.locator(".list-pane").isVisible(), width >= 701);
       assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
       await page.waitForFunction(() => document.getAnimations().every(a => a.effect?.getComputedTiming().iterations === Infinity));
+      if (width === 382 || width === 951) {
+        const before = page.url();
+        const pane = width === 382 ? "#detail" : ".list-pane";
+        await page.locator(pane).evaluate(node => node.scrollTop = 0);
+        assert.equal(await drag(pane), true);
+        await page.waitForFunction(() => window.refreshing === false);
+        assert.deepEqual(pulls.splice(0), ["GET /api/schedules"], "one current read, no writes or new stream");
+        assert.equal(page.url(), before);
+        assert.equal(await page.locator(".filter-chips .chip").count(), 1);
+      }
       await page.screenshot({ path: `${out}/${engine}-duo-${width}.png` });
     }
+    page.off("request", record);
     await page.setViewportSize({ width: 382, height: 580 });
     await page.waitForFunction(() => window.railState.back);
     await command("back", "");
@@ -81,6 +109,7 @@ export async function checkDuo(context, origin, sizes, out, engine, h) {
     await page.locator("#detail .job").first().waitFor();
     await page.locator("#detail").evaluate(el => el.scrollTop = 80);
     await page.waitForFunction(() => window.railPosition?.detail === 80);
+    assert.equal(await drag("#detail"), false, "a scrolled detail keeps the gesture");
     const position = await page.evaluate(() => window.railPosition);
     assert.equal(origin + position.url, runLocation);
     await page.goto("about:blank");
