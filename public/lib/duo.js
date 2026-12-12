@@ -2,8 +2,9 @@
 const symbols = new Map([["/", "calendar"], ["/history", "clock.arrow.circlepath"], ["/runs", "play.circle"], ["/releases", "tag"], ["/tokens", "gearshape"]]);
 const actionSymbols = new Map([["filter", "line.3.horizontal.decrease"], ["add", "plus"], ["github", "arrow.up.right.square"]]);
 
+/** @typedef {{ url: string, scroll: number, detail: number }} Position */
 export function startRail() {
-  const shell = /** @type {Window & {schedulerDuo?: {version: number, nativeFilters?: boolean, publish(state: object): void}, schedulerRail?: (action: string, path: string, context: string, value?: string, revision?: number) => void}} */ (window);
+  const shell = /** @type {Window & {schedulerDuo?: {version: number, nativeFilters?: boolean, savePosition?(position: Position): void, onRestore?: (position: Position) => void, publish(state: object): void}, schedulerRail?: (action: string, path: string, context: string, value?: string, revision?: number) => void}} */ (window);
   const bridge = shell.schedulerDuo;
   if (bridge?.version !== 1 || typeof bridge.publish !== "function") return;
   const tabs = Array.from(document.querySelectorAll(".side nav a"), node => /** @type {HTMLAnchorElement} */ (node));
@@ -60,6 +61,7 @@ export function startRail() {
     const json = JSON.stringify(next);
     if (sent === json) return;
     bridge.publish(next);
+    savePosition();
     sent = json;
     if (!document.documentElement.dataset.duo) {
       document.documentElement.dataset.duo = "1";
@@ -71,25 +73,52 @@ export function startRail() {
   const places = () => JSON.parse(sessionStorage.getItem(tabKey) ?? "{}");
   const scroller = () => document.querySelector(".list-pane") ?? document.querySelector("main");
   let listScroll = places()[current.pathname]?.scroll ?? 0;
-  scroller()?.addEventListener("scroll", () => {
+  const address = () => location.pathname + location.search;
+  const detailPane = () => document.querySelector(".detail-pane");
+  const saved = places()[current.pathname];
+  /** @type {Position | null} */
+  let restore = saved?.url === address() ? saved : null;
+  function position() {
     const pane = scroller();
-    if (pane?.checkVisibility()) listScroll = pane.scrollTop;
-  }, { passive: true });
+    const detail = detailPane();
+    return { url: address(), scroll: pane?.checkVisibility() ? pane.scrollTop : listScroll,
+      detail: detail?.checkVisibility() ? detail.scrollTop : 0 };
+  }
+  function savePosition() {
+    if (restore && restore.url !== address()) restore = null;
+    bridge?.savePosition?.(restore ?? position());
+  }
+  let scrollFrame = 0;
+  document.addEventListener("scroll", event => {
+    const pane = scroller();
+    if (event.target === pane && pane?.checkVisibility()) listScroll = pane.scrollTop;
+    else if (event.target !== detailPane()) return;
+    if (!scrollFrame) scrollFrame = requestAnimationFrame(() => {
+      scrollFrame = 0;
+      savePosition();
+    });
+  }, { passive: true, capture: true });
   const remember = () => {
     const all = places();
-    const pane = scroller();
-    all[current.pathname] = { url: location.pathname + location.search, scroll: pane?.checkVisibility() ? pane.scrollTop : listScroll };
+    all[current.pathname] = position();
     sessionStorage.setItem(tabKey, JSON.stringify(all));
   };
-  const saved = places()[current.pathname];
-  let restore = saved?.url === location.pathname + location.search ? saved : null;
   function restoreScroll() {
-    const pane = scroller();
-    if (!pane || !restore?.scroll || !pane.checkVisibility()) return;
-    pane.scrollTop = restore.scroll;
-    if (Math.abs(pane.scrollTop - restore.scroll) < 1) restore = null;
+    if (!restore || restore.url !== address()) return;
+    const list = scroller();
+    const detail = detailPane();
+    if (list?.checkVisibility()) list.scrollTop = restore.scroll;
+    if (detail?.checkVisibility()) detail.scrollTop = restore.detail ?? 0;
+    if ((!restore.scroll || (list?.checkVisibility() && Math.abs(list.scrollTop - restore.scroll) < 1)) &&
+        (!restore.detail || (detail?.checkVisibility() && Math.abs(detail.scrollTop - restore.detail) < 1))) restore = null;
   }
-  document.addEventListener("pointerdown", () => { restore = null; }, { once: true });
+  if (bridge.savePosition) bridge.onRestore = saved => {
+    if (saved.url !== address()) return;
+    listScroll = saved.scroll;
+    restore = saved;
+    restoreScroll();
+  };
+  document.addEventListener("pointerdown", () => { restore = null; });
   const relatedKey = "scheduler.duo.related";
   if (sessionStorage.getItem(relatedKey) === location.pathname + location.search) {
     history.replaceState({ ...history.state, railRelated: true }, "");
@@ -172,6 +201,6 @@ export function startRail() {
     attributeFilter: ["open", "class", "href", "disabled", "data-filter-count", "data-rail-tool", "title", "data-label"],
   });
   document.addEventListener("toggle", publish, true);
-  addEventListener("resize", schedule);
+  addEventListener("resize", () => { restoreScroll(); schedule(); });
   addEventListener("pageshow", () => { sent = ""; publish(); restoreScroll(); });
 }

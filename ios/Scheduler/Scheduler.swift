@@ -64,6 +64,8 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
     private var filterSheet: UIHostingController<FilterSheet>?
     private var unavailableView: UIContentUnavailableView?
     private var retryURL: URL?
+    private var position: [String: Any]?
+    private var restoring: [String: Any]?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -107,6 +109,8 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
     }
 
     private func showLogin() {
+        position = nil
+        restoring = nil
         rail = nil
         updateFilterSheet(nil)
         setViewControllers([page()], animated: false)
@@ -201,7 +205,15 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
         let source = message.frameInfo.securityOrigin
         guard message.frameInfo.isMainFrame, source.protocol == origin.scheme, source.host == origin.host,
               source.port == (origin.port ?? 0) || (origin.port == nil && source.port == 443),
-              let data = try? JSONSerialization.data(withJSONObject: message.body),
+              let body = message.body as? [String: Any], body["generation"] as? Int == generation else { return }
+        if let saved = body["position"] as? [String: Any] {
+            guard currentRail != nil, let path = saved["url"] as? String,
+                  let url = URL(string: path, relativeTo: origin)?.absoluteURL, isPage(url),
+                  url.path == web.url?.path else { return }
+            position = saved
+            return
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: body),
               let next = try? JSONDecoder().decode(RailState.self, from: data) else { return }
         guard next.generation == generation, !next.tabs.isEmpty else { return }
         guard rail != next else { return }
@@ -303,6 +315,11 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
         }
     }
 
+    private func isPage(_ url: URL) -> Bool {
+        isScheduler(url) && url.user == nil && url.password == nil && url.fragment == nil &&
+            ["", "/", "/history", "/runs", "/releases", "/tokens", "/webhook"].contains(url.path)
+    }
+
     private func loadPage(_ url: URL) {
         web.load(URLRequest(url: url, cachePolicy: .reloadRevalidatingCacheData, timeoutInterval: 15))
     }
@@ -314,7 +331,7 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
 
     private func unavailable(_ url: URL?, message: String? = nil) {
         // Retry only a page GET. Action requests and sign-in callbacks belong to their original attempts.
-        if let url, isScheduler(url), ["", "/", "/history", "/runs", "/releases", "/tokens", "/webhook"].contains(url.path) {
+        if let url, isPage(url) {
             retryURL = url
         } else { retryURL = origin }
         var config = UIContentUnavailableConfiguration.empty()
@@ -355,6 +372,7 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         generation += 1
+        position = nil
         defer { nextPageIsSignedIn = false }
         if !nextPageIsSignedIn {
             if rail != nil { showLogin() }
@@ -368,8 +386,10 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
 
     private func activateRail(_ webView: WKWebView, finished: Bool) {
         let committed = generation
-        webView.callAsyncJavaScript("return window.schedulerDuo?.activate?.(generation) ?? false",
-            arguments: ["generation": committed], in: nil, in: .page) { [weak self] result in
+        var arguments: [String: Any] = ["generation": committed, "position": NSNull()]
+        if let restoring { arguments["position"] = restoring }
+        webView.callAsyncJavaScript("return window.schedulerDuo?.activate?.(generation, position) ?? false",
+            arguments: arguments, in: nil, in: .page) { [weak self] result in
             guard finished, let self, self.generation == committed, self.currentRail == nil,
                   self.rail != nil else { return }
             if case let .success(value) = result, value as? Bool == true { return }
@@ -380,6 +400,7 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard isScheduler(webView.url) else { return }
         if currentRail == nil { activateRail(webView, finished: true) }
+        restoring = nil
         unavailableView?.removeFromSuperview()
         unavailableView = nil
         retryURL = nil
@@ -402,5 +423,19 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
         navigationFailed(error)
     }
 
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { webView.reload() }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        // Only a signed-in page can supply a restorable address. Never reload an action or callback.
+        let page = currentRail != nil ? webView.url.flatMap { isPage($0) ? $0 : nil } : nil
+        let saved = (position?["url"] as? String).flatMap { URL(string: $0, relativeTo: origin)?.absoluteURL }
+        generation += 1
+        updateFilterSheet(nil)
+        attach()
+        if let page, let saved, saved.path == page.path, isPage(saved) {
+            restoring = position
+            loadPage(saved)
+        } else {
+            restoring = nil
+            loadPage(page ?? origin)
+        }
+    }
 }
