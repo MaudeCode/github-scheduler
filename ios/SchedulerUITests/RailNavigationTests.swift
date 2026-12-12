@@ -78,5 +78,11 @@ final class RailNavigationTests: XCTestCase {
         back.tap()
         XCTAssertTrue(paused.waitForExistence(timeout: 30))
         XCTAssertTrue(rail.isSelected)
+        let updated = app.webViews.links.matching(NSPredicate(format: "label CONTAINS %@", "Updated link check")).firstMatch
+        XCTAssertFalse(updated.exists)
+        app.webViews.firstMatch.swipeDown()
+        XCTAssertTrue(updated.waitForExistence(timeout: 10))
+        XCTAssertFalse(paused.exists)
+        XCTAssertFalse(app.webViews.links.matching(NSPredicate(format: "label CONTAINS %@", "API nightly")).firstMatch.exists)
     }
 }

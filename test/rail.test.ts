@@ -32,3 +32,18 @@ test("a new rail document receives the recovery position exactly once, even with
   bridge.savePosition(position);
   expect(messages).toEqual([{ generation: 2, position }]);
 });
+
+test("a pull belongs to one ready document and ends its indicator even after an error", async () => {
+  const { bridge, messages } = install();
+  bridge.activate(3);
+  const pending = Promise.withResolvers<void>();
+  let reads = 0;
+  bridge.onRefresh = async () => { reads++; await pending.promise; };
+  const one = bridge.pull?.();
+  expect(reads).toBe(1);
+  await bridge.pull();
+  expect(reads).toBe(1);
+  pending.reject(new Error("offline"));
+  await expect(one).rejects.toThrow("offline");
+  expect(messages).toEqual([{ generation: 3, refreshing: true }, { generation: 3, refreshing: false }]);
+});

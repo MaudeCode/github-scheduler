@@ -57,6 +57,7 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
         return url.scheme == origin.scheme && url.host == origin.host && url.port == origin.port
     }
     private var web: WKWebView!
+    private let refreshIndicator = UIActivityIndicatorView(style: .medium)
     private var rail: RailState?
     private var generation = 0
     private var nextPageIsSignedIn = false
@@ -87,11 +88,20 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
         web.navigationDelegate = self
         web.scrollView.contentInsetAdjustmentBehavior = .never
         web.translatesAutoresizingMaskIntoConstraints = false
+        refreshIndicator.isUserInteractionEnabled = false
+        refreshIndicator.accessibilityLabel = "Refreshing Scheduler"
+        refreshIndicator.translatesAutoresizingMaskIntoConstraints = false
+        web.addSubview(refreshIndicator)
+        NSLayoutConstraint.activate([
+            refreshIndicator.centerXAnchor.constraint(equalTo: web.centerXAnchor),
+            refreshIndicator.topAnchor.constraint(equalTo: web.topAnchor, constant: 8)
+        ])
         showLogin()
         loadPage(origin)
     }
 
     func disconnect() {
+        refreshIndicator.stopAnimating()
         signInTask?.cancel()
         authentication?.cancel()
         web?.configuration.userContentController.removeScriptMessageHandler(forName: "schedulerRail")
@@ -192,6 +202,15 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
         guard message.frameInfo.isMainFrame, source.protocol == origin.scheme, source.host == origin.host,
               source.port == (origin.port ?? 0) || (origin.port == nil && source.port == 443),
               let body = message.body as? [String: Any], body["generation"] as? Int == generation else { return }
+        if let refreshing = body["refreshing"] as? Bool {
+            if refreshing, currentRail != nil {
+                web.bringSubviewToFront(refreshIndicator)
+                refreshIndicator.startAnimating()
+            } else {
+                refreshIndicator.stopAnimating()
+            }
+            return
+        }
         if let saved = body["position"] as? [String: Any] {
             guard currentRail != nil, let path = saved["url"] as? String,
                   let url = URL(string: path, relativeTo: origin)?.absoluteURL, isPage(url),
@@ -357,6 +376,7 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        refreshIndicator.stopAnimating()
         generation += 1
         position = nil
         defer { nextPageIsSignedIn = false }
@@ -413,6 +433,7 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
         // Only a signed-in page can supply a restorable address. Never reload an action or callback.
         let page = currentRail != nil ? webView.url.flatMap { isPage($0) ? $0 : nil } : nil
         let saved = (position?["url"] as? String).flatMap { URL(string: $0, relativeTo: origin)?.absoluteURL }
+        refreshIndicator.stopAnimating()
         generation += 1
         updateFilterSheet(nil)
         attach()
