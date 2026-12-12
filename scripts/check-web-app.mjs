@@ -64,7 +64,8 @@ try {
       await log.waitFor();
       await log.evaluate(node => node.dataset.kept = "1");
       const beforeWarning = (await log.boundingBox()).y;
-      await page.route("**/api/runs/*?*", r => r.fulfill({ status: 503, json: { error: "Run temporarily unavailable" } }), { times: 1 });
+      const selectedId = Number(new URL(page.url()).searchParams.get("run"));
+      h.fake.runs.find(run => run.id === selectedId).reads = [h.fake.runUnavailable()];
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
       await page.getByText(/Run temporarily unavailable/).first().waitFor();
       assert.equal((await log.boundingBox()).y, beforeWarning, "a read warning must not move an expanded log");
