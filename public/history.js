@@ -1,6 +1,6 @@
 // @ts-check
 // Every dispatch, newest first, by day. The server narrows it by schedule, repository and outcome; the search box narrows what was read.
-import { historyPage, refresh, start } from "./lib/api.js";
+import { historyPage, readGroup, refresh, start } from "./lib/api.js";
 import { dayLabel } from "./lib/format.js";
 import { $, button, el } from "./ui/elements.js";
 import { keyedList, skeletonList, updateRows } from "./ui/list.js";
@@ -14,6 +14,7 @@ let limit = PAGE;
 /** The dispatches last read, which the search box narrows without asking again. @type {any[]} */
 let occurrences = [];
 
+const reads = readGroup();
 let updatingChoices = false;
 let changingFilter = false;
 let filterError = "";
@@ -40,6 +41,7 @@ const filters = listFilters({
   onChange(_, key) {
     if (updatingChoices) return;
     if (key === "q") return renderHistory();
+    reads.cancel();
     limit = PAGE;
     filterError = "";
     changingFilter = true;
@@ -93,7 +95,7 @@ function renderHistory() {
 
 /** @param {import("./lib/api.js").Change[]} [changes] */
 async function load(changes) {
-  const next = await historyPage(filters.values, limit, renderChoices, changes).catch((error) => {
+  const next = await historyPage(filters.values, limit, renderChoices, changes, reads).catch((error) => {
     if (changingFilter || filterError) {
       changingFilter = false;
       filterError = error.message;

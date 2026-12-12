@@ -8,10 +8,28 @@ import { notify } from "../ui/notify.js";
  * @param {string} method
  * @param {string} path
  * @param {unknown} [body]
+ * @param {AbortSignal} [obsolete] Only GET requests can be superseded.
  */
-export async function api(method, path, body) {
+export async function api(method, path, body, obsolete) {
+  const lifetime = departure.signal;
+  const signal = method === "GET" && obsolete ? AbortSignal.any([lifetime, obsolete]) : lifetime;
+  try {
+    const result = await request(method, path, body, signal);
+    return signal.aborted ? cancelled() : result;
+  } catch (err) {
+    if (signal.aborted) return cancelled();
+    throw err;
+  }
+
+  // A restored page starts its own refresh. Superseded reads in this document must release their slot.
+  function cancelled() {
+    return lifetime.aborted ? new Promise(() => {}) : null;
+  }
+}
+
+/** @param {string} method @param {string} path @param {unknown} body @param {AbortSignal} signal */
+async function request(method, path, body, signal) {
   const unavailable = (/** @type {string} */ why) => Object.assign(new Error(`GitHub Scheduler is unavailable (${why}), probably restarting. Try again in a moment.`), { retryable: method === "GET" });
-  const { signal } = departure;
   let res;
   try {
     res = await fetch(path, {
@@ -21,10 +39,9 @@ export async function api(method, path, body) {
       signal,
     });
   } catch {
-    // Leaving the page cuts its requests off; that is not an outage, and there is no one left to tell.
-    if (signal.aborted) return new Promise(() => {});
     throw unavailable("no connection");
   }
+  if (signal.aborted) return null;
   if (res.status === 401) {
     location.reload();
     throw new Error("Signed out");
@@ -41,22 +58,36 @@ export async function api(method, path, body) {
   return res.headers.get("content-type")?.startsWith("text/plain") ? res.text() : res.json();
 }
 
+/** Reads for one selection share a lifetime, independently of writes and other panes. */
+export function readGroup() {
+  let controller = new AbortController();
+  return {
+    get: (/** @type {string} */ path) => api("GET", path, undefined, controller.signal),
+    cancel() {
+      controller.abort();
+      controller = new AbortController();
+    },
+  };
+}
+
 /**
  * Read dispatch history after resolving any changes to the schedule choices.
  * @param {Record<string, string>} values Mutable filter values, including a schedule that may have disappeared.
  * @param {number} limit
  * @param {(rows: any[]) => void} choices
  * @param {Change[]} [changes]
+ * @param {ReturnType<typeof readGroup>} [reads]
  */
-export async function historyPage(values, limit, choices, changes) {
+export async function historyPage(values, limit, choices, changes, reads = readGroup()) {
   if (!changes || changes.some((c) => c.resource === "schedules")) {
     const { schedules } = await api("GET", "/api/schedules");
     choices(schedules);
   }
   const { schedule, repository, outcome } = values;
   const query = new URLSearchParams({ limit: String(limit), ...(schedule && { scheduleId: schedule }), ...(repository && { repository }), ...(outcome && { outcome }) });
-  const { occurrences } = await api("GET", `/api/occurrences?${query}`);
-  return schedule === values.schedule && repository === values.repository && outcome === values.outcome ? occurrences : null;
+  const result = await reads.get(`/api/occurrences?${query}`);
+  if (!result) return null;
+  return schedule === values.schedule && repository === values.repository && outcome === values.outcome ? result.occurrences : null;
 }
 
 /** Start the chosen detail alongside the list, then follow the selection the new list actually kept.
