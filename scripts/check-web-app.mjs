@@ -56,6 +56,43 @@ try {
         await page.goto(origin + path);
         for (const sub of await page.locator(".subnav a").evaluateAll(links => links.map(a => a.getAttribute("href")))) if (!paths.includes(sub)) paths.push(sub);
       }
+      // An installed repository with no active runs must discover a new one even without a webhook.
+      const idle = await browser.newPage({ storageState: await context.storageState(), viewport: { width: 382, height: 580 } });
+      try {
+        const repository = "acme-labs/docs";
+        const clock = Date.now();
+        await idle.clock.install({ time: new Date(clock) });
+        await idle.clock.pauseAt(new Date(clock + 5_000));
+        await idle.route("**/api/events*", () => {});
+        await idle.addInitScript(() => {
+          const fetch = window.fetch;
+          window.listReads = 0;
+          window.fetch = (...args) => {
+            if (String(args[0]).startsWith("/api/runs?")) window.listReads++;
+            return fetch(...args);
+          };
+        });
+        await idle.goto(origin + "/runs?repository=" + repository);
+        await idle.locator("#runs-empty").waitFor();
+        const run = h.fake.addRun({ repository, workflow: "ci.yml", event: "push", ref: "main", status: "in_progress", conclusion: null, createdAt: Date.now() });
+        try {
+          await idle.clock.fastForward(60_000);
+          assert.equal(await idle.evaluate(() => window.listReads), 2, "one idle discovery read");
+          await idle.locator(`#run-list a[href*="run=${run.id}"]`).waitFor();
+          await idle.clock.fastForward(10_000);
+          assert.equal(await idle.evaluate(() => window.listReads), 3, "active following resumes");
+          await idle.evaluate(() => {
+            Object.defineProperty(document, "hidden", { configurable: true, value: true });
+            document.dispatchEvent(new Event("visibilitychange"));
+          });
+          await idle.clock.fastForward(300_000);
+          assert.equal(await idle.evaluate(() => window.listReads), 3, "no hidden follow-up");
+        } finally {
+          h.fake.runs.splice(h.fake.runs.indexOf(run), 1);
+        }
+      } finally {
+        await idle.close();
+      }
       // A second tab uses the real stream. A schedule change is a delivery barrier for the preceding token write.
       const live = await context.newPage();
       try {
