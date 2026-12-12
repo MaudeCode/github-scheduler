@@ -8,7 +8,7 @@ export async function checkDuo(context, origin, sizes, out, engine, h) {
   try {
     const installed = readFileSync(new URL("../ios/Scheduler/SchedulerRail.js", import.meta.url), "utf8");
     await page.addInitScript({ content: `
-      window.webkit = { messageHandlers: { schedulerRail: { postMessage(state) { window.railState = state; } } } };
+      window.webkit = { messageHandlers: { schedulerRail: { postMessage(state) { if (state.position) window.railPosition = state.position; else window.railState = state; } } } };
       ${installed}
       window.schedulerDuo.activate(1);
     ` });
@@ -76,6 +76,25 @@ export async function checkDuo(context, origin, sizes, out, engine, h) {
     await command("navigate", "/runs");
     await page.waitForURL(runLocation);
     await page.locator(".detail-title h2").first().waitFor();
+    // The installed bridge can restore an active detail independently of pagehide or session storage.
+    await page.setViewportSize({ width: 382, height: 368 });
+    await page.locator("#detail .job").first().waitFor();
+    await page.locator("#detail").evaluate(el => el.scrollTop = 80);
+    await page.waitForFunction(() => window.railPosition?.detail === 80);
+    const position = await page.evaluate(() => window.railPosition);
+    assert.equal(origin + position.url, runLocation);
+    await page.goto("about:blank");
+    await page.goto(runLocation);
+    await page.locator("#detail .job").first().waitFor();
+    await page.evaluate(saved => {
+      document.querySelector("#detail").scrollTop = 0;
+      window.schedulerDuo.activate(2, { ...saved, scroll: 72 });
+    }, position);
+    await page.waitForFunction(() => document.querySelector("#detail").scrollTop === 80);
+    assert.equal(page.url(), runLocation);
+    await command("back", "");
+    await page.locator(".list-pane").waitFor();
+    assert.equal(await page.locator(".list-pane").evaluate(el => el.scrollTop), 72, "Back restores the hidden list after recovery");
     // The shipped 1.8 rail and an unrecognized wrapper both retain reachable web filters.
     for (const version of [1, 0]) {
       const fallback = await context.newPage();
