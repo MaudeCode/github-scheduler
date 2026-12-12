@@ -315,20 +315,25 @@ function resume() {
  * page arrived with, so its first paint needs no request.
  * @param {(changes?: Change[]) => Promise<void>} load
  * @param {(count: number) => void} [review]
+ * @param {() => Promise<unknown> | undefined} [detailRead] Independent pane work started by the page loader.
  * @returns {any}
  */
-export function start(load, review) {
+export function start(load, review, detailRead) {
   onReview = review;
   review?.(Number(document.querySelector('.side nav a[href="/history"] .nav-count')?.textContent ?? 0));
   loadPage = load;
   startRail(async () => {
     // Join an existing read and its queued full refresh before ending the native indicator.
+    const previous = detailRead?.();
     const pending = refreshing;
     await refresh();
     if (pending) {
       await pending;
       await refreshing;
     }
+    // Keep the indicator up for new pane work without blocking later live or resume reads.
+    const detail = detailRead?.();
+    if (detail !== previous) await detail;
   });
   const first = firstView();
   revision = first.revision;

@@ -443,7 +443,6 @@ async function load(changes) {
     if (!changes) reloadDetail(true);
     else if (changes.some((c) => c.resource === "attempts" && (!c.id || c.id === chosen()?.id))) reloadDetail(false);
   }
-  await detailReady;
 }
 
 /** @param {any} [s] */
@@ -486,7 +485,7 @@ const editor = formDialog("editor", FIELDS, async (form) => {
 });
 
 function init() {
-  schedules = start(load).schedules;
+  schedules = start(load, undefined, () => detailReady).schedules;
   renderSchedules();
   for (const id of ["f-repeat", "f-weekday", "f-monthday", "f-time", "f-minute"]) $(id).addEventListener("input", syncCron);
   $("f-cron").addEventListener("input", previewCron);
