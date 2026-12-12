@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { MINUTE, OPERATOR_TOKEN, REPOS, harness, type Harness } from "./harness";
-import { TESTFLIGHT_PUBLIC } from "../src/fake-github";
+import { REBUILD_RELEASE, TESTFLIGHT_PUBLIC } from "../src/fake-github";
 
 let h: Harness;
 const clients: Client[] = [];
@@ -36,6 +36,7 @@ const TOOLS: Record<string, "read" | "destructive" | undefined> = {
   get_job_log: "read",
   get_release: "read",
   cut_release: undefined,
+  rebuild_release: undefined,
   make_release_public: undefined,
   list_release_repositories: "read",
   add_release_repository: undefined,
@@ -149,6 +150,19 @@ describe("the current protocol", () => {
     const { head, next } = (await tool(client, "get_release", { repository: REPOS[0] })).json();
     expect((await tool(client, "cut_release", { repository: REPOS[0], tag: next.minor, sha: head.sha })).json().release.tag).toBe("v1.1.0");
     expect((await tool(client, "get_release", { repository: REPOS[0] })).json().runs.map((r: { branch: string }) => r.branch)).toEqual(["v1.1.0"]);
+  });
+
+  test("rebuild_release uses the advertised stable version even after a newer candidate", async () => {
+    h = harness();
+    const repository = REPOS[0];
+    h.fake.setRefs(repository, { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0", "v1.1.0-rc.1"] });
+    h.fake.setWorkflows(repository, [REBUILD_RELEASE]);
+    const sha = h.fake.commit(repository, "Fix startup");
+    const client = await connect((await issue({ release: true })).secret);
+    const { rebuild } = (await tool(client, "get_release", { repository })).json();
+    expect(rebuild).toMatchObject({ tag: "v1.0.0", available: true });
+    const result = await tool(client, "rebuild_release", { repository, tag: rebuild.tag, sha });
+    expect(result.json().release.sha).toBe(sha);
   });
 
   test("make_release_public starts the TestFlight Public workflow for a version get_release shows, and get_release follows it", async () => {

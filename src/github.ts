@@ -63,12 +63,13 @@ export type ReleaseState = {
   workflow: string | null;
   /** The TestFlight Public workflow's file when the repository has one that takes `tag` by dispatch, else null. */
   publicWorkflow: string | null;
+  rebuild: boolean;
 };
 /**
  * What a workflow file declares: a workflow_dispatch trigger, one taking `tag` (`takesTag`, as TestFlight Public does)
  * and `sha` as well (a tag-last release), and its name.
  */
-type WorkflowFile = { dispatch: boolean; takesTag: boolean; release: boolean; name: string | null };
+type WorkflowFile = { dispatch: boolean; takesTag: boolean; release: boolean; rebuild: boolean; name: string | null };
 /** `message` is the first line; `body` is all of it. */
 export type UnreleasedCommit = { sha: string; message: string; body: string; author: string | null; committedAt: string | null; url: string | null };
 export type RunFilter = { workflow?: string; branch?: string; event?: string; /** Only runs created at or after this instant. */ since?: number; limit: number };
@@ -552,7 +553,7 @@ export class GitHubClient {
    * The workflow a repository releases through by dispatch (tag last): release.yml, or when there is none, a workflow
    * named Release, if it takes `tag` and `sha` by workflow_dispatch. Null when the repository releases by tag.
    */
-  private releaseWorkflow(target: Installed): Promise<string | null> {
+  private releaseWorkflow(target: Installed): Promise<{ file: string; rebuild: boolean } | null> {
     return this.workflowListing("release-workflow", target.fullName, async () => {
       const files = await this.workflowDirectory(target);
       // One file is read: release.yml, or the workflow GitHub itself lists as active under the name Release. The
@@ -560,7 +561,9 @@ export class GitHubClient {
       const named = () => this.listWorkflows(target.fullName).then((list) => list.workflows.find((w) => w.name === "Release")?.file);
       const file = files.some((f) => f.path === ".github/workflows/release.yml") ? "release.yml" : await named();
       const candidate = file && files.find((f) => f.path === `.github/workflows/${file}`);
-      return candidate && (await this.workflowFile(target, candidate.sha)).release ? file : null;
+      if (!candidate || !file) return null;
+      const definition = await this.workflowFile(target, candidate.sha);
+      return definition.release ? { file, rebuild: definition.rebuild } : null;
     });
   }
 
@@ -624,7 +627,8 @@ export class GitHubClient {
       htmlUrl: repo.html_url,
       head: { sha: commit.sha, message: commit.commit.message.split("\n")[0]!, committedAt: commit.commit.committer?.date ?? null, url: commit.html_url ?? null },
       tags: refs.items.map((r) => r.ref.replace(/^refs\/tags\//, "")),
-      workflow,
+      workflow: workflow?.file ?? null,
+      rebuild: workflow?.rebuild ?? false,
       publicWorkflow,
     };
   }
@@ -763,7 +767,7 @@ function readWorkflow(yaml: string): WorkflowFile {
   try {
     doc = Bun.YAML.parse(yaml) as typeof doc;
   } catch {
-    return { dispatch: false, takesTag: false, release: false, name: null };
+    return { dispatch: false, takesTag: false, release: false, rebuild: false, name: null };
   }
   const on = doc?.on;
   const trigger = typeof on === "object" && on !== null && !Array.isArray(on) ? (on as Record<string, unknown>).workflow_dispatch : undefined;
@@ -772,6 +776,7 @@ function readWorkflow(yaml: string): WorkflowFile {
   return {
     dispatch: typeof on === "string" ? on === "workflow_dispatch" : Array.isArray(on) ? on.includes("workflow_dispatch") : typeof on === "object" && on !== null && "workflow_dispatch" in on,
     takesTag,
+    rebuild: takesTag && (inputs as { rebuild?: { type?: string } }).rebuild?.type === "boolean",
     release: takesTag && "sha" in (inputs as object),
     name: typeof doc?.name === "string" ? doc.name : null,
   };

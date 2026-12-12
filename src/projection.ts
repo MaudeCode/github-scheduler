@@ -74,6 +74,7 @@ function titledVersion(r: WorkflowRun, name: string): string | null {
 
 /** The version a tag-last release run is for, from its title `Release <tag>`; null for any other run. */
 export const releaseRunTag = (r: WorkflowRun) => titledVersion(r, "Release");
+export const rebuildRunTag = (r: WorkflowRun) => titledVersion(r, "Rebuild");
 
 /** The version a TestFlight Public run makes public, from its title `TestFlight Public <tag>`; null for any other run. */
 export const promotionRunTag = (r: WorkflowRun) => titledVersion(r, "TestFlight Public");

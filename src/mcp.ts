@@ -33,6 +33,14 @@ type Tool = {
   view?(body: Args): unknown;
 };
 
+const releaseTarget = {
+  properties: {
+    repository: REPOSITORY,
+    tag: { type: "string", description: "The version tag, such as v1.2.3" },
+    sha: { type: "string", description: "Full commit SHA from get_release" },
+  },
+  required: ["repository", "tag", "sha"],
+};
 const byId = { properties: { id: ID }, required: ["id"] };
 const repositoryOnly = { properties: { repository: REPOSITORY }, required: ["repository"], readOnly: true };
 const inRepository = { properties: { id: ID, repository: REPOSITORY }, required: ["id", "repository"], readOnly: true };
@@ -104,18 +112,18 @@ const TOOLS: Record<string, Tool> = {
   get_run: { route: "GET /api/runs/:id", description: "One workflow run with its jobs and their steps. Needs the runs permission.", ...inRepository },
   get_release: {
     route: "GET /api/releases",
-    description: "The default branch's head, the latest vX.Y.Z release tag, how many commits are unreleased, suggested next tags, and the latest release's runs. mode says how the repository releases: \"tag\" (the tag starts its workflow) or \"dispatch\" (its release workflow is started and tags last). For dispatch, attempt is the newest release run for a later version that is running or failed ({tag, state, run}), or null. public is null unless the repository has a TestFlight Public workflow (testflight-public.yml taking tag); then it is {workflow, runs}, where runs holds the latest release's newest TestFlight Public run as {tag, state, run}, state being queued, running, succeeded or failed, and is empty when that version has not been made public. Needs the release permission.",
+    description: "The default branch's head, the latest vX.Y.Z release tag, how many commits are unreleased, suggested next tags, and the latest release's runs. mode says how the repository releases: \"tag\" (the tag starts its workflow) or \"dispatch\" (its release workflow is started and tags last). For dispatch, attempt is the newest release run for a later version that is running or failed ({tag, state, run}), or null. rebuild.available indicates whether to offer a new TestFlight build of rebuild.tag at head.sha. public is null unless the repository has a TestFlight Public workflow (testflight-public.yml taking tag); then it is {workflow, runs}, where runs holds the latest release's newest TestFlight Public run as {tag, state, run}, state being queued, running, succeeded or failed, and is empty when that version has not been made public. Needs the release permission.",
     ...repositoryOnly,
   },
   cut_release: {
     route: "POST /api/releases",
     description: "Release a commit of the default branch. In tag mode this creates the tag at the head, which starts the tag-triggered release workflow, and sha must be the head from get_release. In dispatch mode it starts the release workflow with tag and sha, and the workflow creates the tag when it succeeds; sha is the head or any commit since the latest release, and the release stays on it whatever is merged afterwards. tag is a version after the latest. Safe to retry: while a version's run is going, cutting it again returns that run; after it failed, cutting it again starts a new run. Needs the release permission.",
-    properties: {
-      repository: REPOSITORY,
-      tag: { type: "string", description: "vX.Y.Z, optionally with a prerelease such as v1.2.0-rc.1" },
-      sha: { type: "string", description: "The full SHA of the commit to release: the head get_release returned, or in dispatch mode any of its unreleased commits" },
-    },
-    required: ["repository", "tag", "sha"],
+    ...releaseTarget,
+  },
+  rebuild_release: {
+    route: "POST /api/releases/rebuild",
+    description: "Publish another TestFlight build without moving the tag. Only when get_release shows rebuild.available, use rebuild.tag and head.sha. Requires release permission. Public distribution is separate.",
+    ...releaseTarget,
   },
   make_release_public: {
     route: "POST /api/releases/public",

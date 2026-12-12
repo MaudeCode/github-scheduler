@@ -547,6 +547,13 @@ try {
             assert.equal(await page.locator("#cut-form code[data-tag]:visible, form code[data-tag]:visible").filter({ hasText: /^v0\.5\.0$/ }).count(), 1, `${engine} ${width}: the failed version is offered once`);
             assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), `${engine} ${width} /releases: retry overflows`);
             await page.screenshot({ path: `${out}/${engine}-${width}-release-retry.png`, fullPage: true });
+            await page.getByRole("button", { name: "Publish new build", exact: true }).click();
+            await page.locator("#ask h2", { hasText: "Publish another build of v0.4.0?" }).waitFor();
+            const buildHead = (await h.call("GET", "/api/releases?repository=acme-labs/cli")).body.head.sha;
+            assert((await page.locator("#ask .facts").innerText()).includes(buildHead.slice(0, 7)), "rebuild confirmation identifies the current head");
+            await atRest();
+            await page.screenshot({ path: `${out}/${engine}-${width}-rebuild.png` });
+            await page.locator("#ask .actions button", { hasText: "Cancel" }).click();
             // A repository with an automatic patch release: the hero says when it is due, and its dialog holds the days.
             await page.goto(origin + "/releases?repository=example-org/mobile");
             await page.locator("#d-facts dd", { hasText: "v0.8.1 in" }).waitFor();
