@@ -45,7 +45,7 @@ describe("Cowtail notifications", () => {
         title: "Nightly did not start",
         body: expect.stringContaining("workflow_dispatch"),
         links: [{ label: "Schedule", url: `https://scheduler.example.com/?schedule=${s.id}` }],
-        dedupeKey: expect.stringMatching(/^github-scheduler:dispatch_failed:\d+$/),
+        dedupeKey: expect.stringMatching(/^pipeline:dispatch_failed:\d+$/),
         context: { repository: "example-org/api", workflow: "nightly.yml", schedule: "Nightly" },
       },
     });
@@ -61,7 +61,7 @@ describe("Cowtail notifications", () => {
     await h.tick();
     await h.tick();
     expect(posts.map((p) => p.body)).toEqual([
-      expect.objectContaining({ kind: "fyi", urgency: "whenever", title: "Nightly missed a run", dedupeKey: expect.stringMatching(/^github-scheduler:missed:\d+$/), links: [{ label: "Schedule", url: `https://scheduler.example.com/?schedule=${s.id}` }] }),
+      expect.objectContaining({ kind: "fyi", urgency: "whenever", title: "Nightly missed a run", dedupeKey: expect.stringMatching(/^pipeline:missed:\d+$/), links: [{ label: "Schedule", url: `https://scheduler.example.com/?schedule=${s.id}` }] }),
     ]);
   });
 
@@ -103,7 +103,7 @@ describe("Cowtail notifications", () => {
         kind: "question",
         urgency: "today",
         title: "Nightly needs review",
-        dedupeKey: `github-scheduler:needs_review:${claim.attemptId}`,
+        dedupeKey: `pipeline:needs_review:${claim.attemptId}`,
         links: [{ label: "History", url: `https://scheduler.example.com/history?schedule=${s.id}` }],
       }),
     ]);
@@ -144,7 +144,7 @@ describe("Cowtail notifications", () => {
     expect(posts).toHaveLength(0);
   });
 
-  test("a deployment Scheduler started that fails posts one failure naming its commit, found by polling after a restart or by its delivery", async () => {
+  test("a deployment Pipeline started that fails posts one failure naming its commit, found by polling after a restart or by its delivery", async () => {
     const posts = withCowtail();
     h.fake.setWorkflows(REPOS[0], [DEPLOY_STAGING, PROMOTE_PRODUCTION]);
     const start = async (route: string) => (await h.call("POST", `/api/releases/${route}`, { repository: REPOS[0] })).body.deployment;
@@ -165,7 +165,7 @@ describe("Cowtail notifications", () => {
         urgency: "today",
         title: `api: Promote Production ${sha.slice(0, 7)} failure`,
         links: [{ label: "Run on GitHub", url: expect.stringContaining(`/runs/${run.id}`) }, { label: "Releases", url: "https://scheduler.example.com/releases?repository=example-org%2Fapi" }],
-        dedupeKey: `github-scheduler:deployment_failed:${run.id}`,
+        dedupeKey: `pipeline:deployment_failed:${run.id}`,
         context: { repository: "example-org/api", workflow: "promote-production.yml" },
       },
     ]);
@@ -175,7 +175,7 @@ describe("Cowtail notifications", () => {
     h.fake.completeRun(second.run.id, "failure");
     await deliver(h, secret, "workflow_run", { repository: { full_name: REPOS[0] }, workflow_run: { id: second.run.id, status: "completed", event: "workflow_dispatch" } });
     await h.app.drain();
-    expect(posts.map((p) => p.body.dedupeKey)).toEqual([run.id, second.run.id].map((id) => `github-scheduler:deployment_failed:${id}`));
+    expect(posts.map((p) => p.body.dedupeKey)).toEqual([run.id, second.run.id].map((id) => `pipeline:deployment_failed:${id}`));
   });
 
   test("a promotion whose start got no answer from GitHub is found by its title, and its failure is posted", async () => {
@@ -197,7 +197,7 @@ describe("Cowtail notifications", () => {
     h.fake.completeRun(lost.id, "failure");
     h.clock.advance(2 * MINUTE);
     await h.tick();
-    expect(posts.map((p) => p.body.dedupeKey)).toEqual([`github-scheduler:deployment_failed:${lost.id}`]);
+    expect(posts.map((p) => p.body.dedupeKey)).toEqual([`pipeline:deployment_failed:${lost.id}`]);
 
     // A start that never reached a run is given up.
     h.fake.faults.dispatch.push({ kind: "status", status: 502 });

@@ -1,5 +1,5 @@
 {
-  "name": "github-scheduler",
+  "name": "pipeline",
   "version": "0.0.0",
   "private": true,
   "type": "module",

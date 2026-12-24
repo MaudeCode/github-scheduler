@@ -24,7 +24,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  IMAGE: ghcr.io/maudecode/github-scheduler
+  IMAGE: ghcr.io/maudecode/pipeline
   # Source revisions of a published image, whether the registry holds one image or an index.
   REVISIONS: >-
     [if has("config") then .config.Labels else (to_entries[] | select(.key | startswith("linux/")) | .value.config.Labels) end
@@ -59,7 +59,7 @@ jobs:
           ref: ${{ steps.check.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Compare the packaged Scheduler client with the last release
+      - name: Compare the packaged Pipeline client with the last release
         id: client
         run: |
           set -euo pipefail
@@ -69,10 +69,10 @@ jobs:
           candidate=$(ios/release-inputs HEAD)
           if [[ "$candidate" == "$released" ]]; then
             echo 'changed=false' >> "$GITHUB_OUTPUT"
-            echo "Scheduler client matches $previous." >> "$GITHUB_STEP_SUMMARY"
+            echo "Pipeline client matches $previous." >> "$GITHUB_STEP_SUMMARY"
           else
             echo 'changed=true' >> "$GITHUB_OUTPUT"
-            echo "Scheduler client changed since $previous." >> "$GITHUB_STEP_SUMMARY"
+            echo "Pipeline client changed since $previous." >> "$GITHUB_STEP_SUMMARY"
           fi
 
   # A workflow change that merged now would leave this release published and untagged: GitHub refuses the workflow's
@@ -203,8 +203,8 @@ jobs:
           set -euo pipefail
           ref="$IMAGE:$VERSION-$ARCH"
           docker load --input release/image.tar.gz
-          labels="$(docker image inspect github-scheduler:local --format '{{json .Config.Labels}}')"
-          [[ "$(docker image inspect github-scheduler:local --format '{{.Architecture}}')" == "$ARCH" ]]
+          labels="$(docker image inspect pipeline:local --format '{{json .Config.Labels}}')"
+          [[ "$(docker image inspect pipeline:local --format '{{.Architecture}}')" == "$ARCH" ]]
           [[ "$(jq -r '."org.opencontainers.image.revision"' <<<"$labels")" == "$SHA" ]]
           [[ "$(jq -r '."org.opencontainers.image.version"' <<<"$labels")" == "$VERSION" ]]
           if existing="$(docker buildx imagetools inspect "$ref" --format '{{json .Image}}' 2>&1)"; then
@@ -212,7 +212,7 @@ jobs:
             jq -e --arg sha "$SHA" "($REVISIONS) == [\$sha]" <<<"$existing" >/dev/null \
               || { echo "$ref already exists from another commit." >&2; exit 1; }
           elif grep -qi 'not found' <<<"$existing"; then
-            docker tag github-scheduler:local "$ref"
+            docker tag pipeline:local "$ref"
             docker push "$ref"
           else
             echo "$existing" >&2

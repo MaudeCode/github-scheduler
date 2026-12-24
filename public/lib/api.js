@@ -33,7 +33,7 @@ export async function api(method, path, body, obsolete) {
 /** @param {string} method @param {string} path @param {unknown} body @param {AbortSignal} signal @param {FullRead | null} read */
 async function request(method, path, body, signal, read) {
   const answered = () => read?.revisions.push(res.headers.get("X-Scheduler-Revision") ?? "");
-  const unavailable = (/** @type {string} */ why) => Object.assign(new Error(`GitHub Scheduler is unavailable (${why}), probably restarting. Try again in a moment.`), { retryable: method === "GET" });
+  const unavailable = (/** @type {string} */ why) => Object.assign(new Error(`Pipeline is unavailable (${why}), probably restarting. Try again in a moment.`), { retryable: method === "GET" });
   /** @type {Response} */
   let res;
   try {

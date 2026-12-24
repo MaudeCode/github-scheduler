@@ -4,7 +4,7 @@ import { installedRepositories, repositoryChoices, repositoryLink } from "./ui/r
 import { showChecked } from "./ui/checked.js";
 import { listFilters } from "./ui/filters.js";
 import { readGroup, following, selectedRead, keepAnswer, newer, paintKept, recallAnswer, refresh, start } from "./lib/api.js";
-import { plural, when } from "./lib/format.js";
+import { pageTitle, plural, when } from "./lib/format.js";
 import { block, detailHead, factList } from "./ui/detail.js";
 import { $, badge, bone, button, durationEl, el, githubLink, relativeEl, show, toneDot } from "./ui/elements.js";
 import { runItem, skeletonItems, skeletonList } from "./ui/list.js";
@@ -172,13 +172,13 @@ function renderDetail() {
   const pane = $("detail");
   const idle = split.selected === null;
   pane.className = idle ? "detail-pane idle" : "detail-pane";
-  if (idle) document.title = "Runs · GitHub Scheduler";
+  if (idle) document.title = pageTitle("Runs");
   show(pane, [repository, split.selected, detail, [...logs.keys()], Boolean(runs?.length)], () => {
     if (idle) return [el("p", runs?.length ? "Choose a run" : "")];
     if (!detail) return [detailHead(bone("w2"), ""), block("Jobs", undefined, skeletonList("rows", 3))];
     if ("error" in detail) return [detailHead("Run", ""), el("p", detail.error, "error")];
     const { run, jobs } = detail;
-    document.title = `${run.workflow ?? "Run"} #${run.id} · GitHub Scheduler`;
+    document.title = pageTitle(`${run.workflow ?? "Run"} #${run.id}`);
 
     const { facts, fact } = factList();
     fact("Repository", [repositoryLink(run.repository)]);

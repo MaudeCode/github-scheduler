@@ -98,14 +98,14 @@ jobs:
           VERSION: ${{ inputs.version || '0.0.0-dev' }}
           REVISION: ${{ inputs.sha || github.sha }}
         run: |
-          docker build --platform "linux/$ARCH" --tag github-scheduler:local \
+          docker build --platform "linux/$ARCH" --tag pipeline:local \
             --build-arg "VERSION=$VERSION" --build-arg "REVISION=$REVISION" .
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       - name: Smoke-test the image with a mounted data directory
-        run: scripts/container-smoke.sh github-scheduler:local "${{ steps.build.outputs.version }}"
+        run: scripts/container-smoke.sh pipeline:local "${{ steps.build.outputs.version }}"
       - name: Save the tested release image
         if: inputs.version
-        run: docker save github-scheduler:local | gzip -1 > "$RUNNER_TEMP/image.tar.gz"
+        run: docker save pipeline:local | gzip -1 > "$RUNNER_TEMP/image.tar.gz"
       - if: inputs.version
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

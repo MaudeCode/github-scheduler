@@ -89,7 +89,7 @@ final class RailNavigationTests: XCTestCase {
         let back = app.buttons["Back"].firstMatch
         XCTAssertTrue(back.waitForExistence(timeout: 10))
         XCTAssertTrue(app.webViews.links["All history"].waitForExistence(timeout: 10))
-        // Home can leave Scheduler visible on Duo. Switch apps and verify the actual lifecycle state.
+        // Home can leave Pipeline visible on Duo. Switch apps and verify the actual lifecycle state.
         XCUIApplication(bundleIdentifier: "com.apple.Preferences").activate()
         let background = expectation(for: NSPredicate { _, _ in
             let state = app.state

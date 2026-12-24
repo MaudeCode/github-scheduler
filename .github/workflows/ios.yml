@@ -1,4 +1,4 @@
-name: Scheduler iOS
+name: Pipeline iOS
 on:
   workflow_dispatch:
   pull_request:
@@ -33,6 +33,6 @@ jobs:
           device_type=com.apple.CoreSimulator.SimDeviceType.iPhone-Duo
           runtime=$(xcrun simctl list runtimes -j | jq -er --arg type "$device_type" '
             [.runtimes[] | select(.isAvailable and any(.supportedDeviceTypes[]?; .identifier == $type))] | last.identifier')
-          device=$(xcrun simctl create "Scheduler CI $GITHUB_RUN_ID" "$device_type" "$runtime")
+          device=$(xcrun simctl create "Pipeline CI $GITHUB_RUN_ID" "$device_type" "$runtime")
           trap 'xcrun simctl delete "$device"' EXIT
           SCHEDULER_TEST_DEVICE="$device" bun ios/simulator-site.ts --test

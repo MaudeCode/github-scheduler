@@ -231,7 +231,7 @@ export class GitHubClient {
           ...(etag && { "If-None-Match": etag }),
           Authorization: `Bearer ${typeof auth === "string" ? auth : auth.value}`,
           "X-GitHub-Api-Version": API_VERSION,
-          "User-Agent": "github-scheduler",
+          "User-Agent": "pipeline",
           ...(body === undefined ? {} : { "Content-Type": "application/json" }),
         },
         body: body === undefined ? undefined : JSON.stringify(body),

@@ -29,7 +29,7 @@ const STATIC = new Map<string, string>(
 );
 /** Scripts and styles are linked under this prefix plus the version, so a release's files can be cached for good. */
 const VERSIONED = /^\/v\/[^/]+(\/.+)$/;
-const TITLE = "GitHub Scheduler";
+const TITLE = "Pipeline";
 const BRAND_ICON = '<img class="brand-icon" src="/icon-192.png" width="24" height="24" alt="" />';
 const SECURITY_HEADERS = {
   "X-Content-Type-Options": "nosniff",
@@ -49,7 +49,7 @@ const RELEASE = /^\d+\.\d+\.\d+$/;
 
 function signedInDocument(returnTo: string): string {
   const href = escapeHtml(returnTo);
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=${href}"><title>GitHub Scheduler</title></head><body><a href="${href}">Continue</a></body></html>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=${href}"><title>${TITLE}</title></head><body><a href="${href}">Continue</a></body></html>`;
 }
 /** Where the GitHub App sends its webhook deliveries. */
 export const WEBHOOK_PATH = "/webhooks/github";
@@ -210,7 +210,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   }
   const webhookSecret = store.getWebhook()?.secret;
   if (webhookSecret) log.addSecret(webhookSecret);
-  /** When each repository was last written to through Scheduler: a tag or a dispatch. */
+  /** When each repository was last written to through Pipeline: a tag or a dispatch. */
   const writtenAt = new Map<string, number>();
   const github = new GitHubClient({
     ...config.github, timeoutMs: config.dispatchTimeoutMs, now, log,
@@ -307,7 +307,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   const currentAnswer = (kind: SavedKind, repository: string) => store.currentAnswer(source, kind, repository, now(), webhooksWork() ? WEBHOOK_ANSWER_MS : IDLE_ANSWER_MS) as Answer | null;
 
   /**
-   * An answer about a repository. The saved one stands while it is current: read after the last change Scheduler heard
+   * An answer about a repository. The saved one stands while it is current: read after the last change Pipeline heard
    * of, and young enough. Otherwise, or when asked for a `fresh` one, GitHub is read and what it says is saved.
    */
   function answerAbout(kind: SavedKind, repository: string, fresh = false): Promise<Answer> {
@@ -518,7 +518,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   }
 
   /**
-   * A release view as it is given out. The operator's automatic patch release is Scheduler's own setting, so it is
+   * A release view as it is given out. The operator's automatic patch release is Pipeline's own setting, so it is
    * added here and never out of date: the days allowed without a release, and when the next is due. A repository with
    * no release yet has nothing to patch, so none is due.
    */
@@ -991,7 +991,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     `<nav class="subnav" aria-label="Settings">${SETTINGS_PAGES().map(([path, { label }]) => `<a href="${path}"${path === current ? ' aria-current="page"' : ""}>${label}</a>`).join("")}<span class="subnav-session">${VERSION}${SIGN_OUT}</span></nav>`;
 
   /** The running version, linked to its release notes once it is a release. */
-  const VERSION = RELEASE.test(config.version) ? `<a href="https://github.com/MaudeCode/github-scheduler/releases/tag/v${config.version}">v${config.version}</a>` : `v${escapeHtml(config.version)}`;
+  const VERSION = RELEASE.test(config.version) ? `<a href="https://github.com/MaudeCode/pipeline/releases/tag/v${config.version}">v${config.version}</a>` : `v${escapeHtml(config.version)}`;
   /** Signing out: in the sidebar, and where the navigation is a tab bar, at the end of the Settings tabs. */
   const SIGN_OUT = `<form method="post" action="/logout"><button type="submit" class="icon quiet" aria-label="Sign out" title="Sign out"><svg aria-hidden="true"><use href="#i-log-out"></use></svg></button></form>`;
 
@@ -1223,7 +1223,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   let catching: Promise<void> | undefined;
 
   /**
-   * GitHub sends a delivery once, so one that failed, as each does while Scheduler restarts, is found in GitHub's list
+   * GitHub sends a delivery once, so one that failed, as each does while Pipeline restarts, is found in GitHub's list
    * of them: at start, and then every `DELIVERIES_EVERY_MS` while the webhook is on.
    */
   async function catchUp(): Promise<void> {

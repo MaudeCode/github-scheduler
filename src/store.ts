@@ -110,7 +110,7 @@ export type StoreOutcome = OutcomeSubject &
   );
 
 /**
- * A deployment Scheduler started and still follows. `title` is its run's, which names the commit. `runId` is null until
+ * A deployment Pipeline started and still follows. `title` is its run's, which names the commit. `runId` is null until
  * the run is found when GitHub's answer to the start named none; it is newer than `afterRun`.
  */
 export type DeploymentRow = { id: number; repository: string; workflow: string; title: string; runId: number | null; afterRun: number; createdAt: number };
@@ -242,7 +242,7 @@ const MIGRATIONS: (string | ((db: Database) => void))[] = [
    CREATE TRIGGER IF NOT EXISTS forget_release AFTER DELETE ON release_repositories BEGIN
      DELETE FROM page_snapshots WHERE kind = 'release' AND repository = OLD.repository;
    END;`,
-  // Staging and production runs Scheduler started that have not finished, so a failure is reported after a restart too.
+  // Staging and production runs Pipeline started that have not finished, so a failure is reported after a restart too.
   `CREATE TABLE IF NOT EXISTS deployments (
      id INTEGER PRIMARY KEY, repository TEXT NOT NULL COLLATE NOCASE, workflow TEXT NOT NULL, title TEXT NOT NULL,
      run_id INTEGER, after_run INTEGER NOT NULL, created_at INTEGER NOT NULL, checks INTEGER NOT NULL DEFAULT 0, checked_at INTEGER
@@ -276,7 +276,7 @@ export type CatchUp = {
   /** Why GitHub could not be asked, or null. */
   error: string | null;
   failed: number;
-  /** Why every repository was read again: it was the first look, the list did not reach back to the last one, or a failed delivery was about a repository Scheduler does not know. */
+  /** Why every repository was read again: it was the first look, the list did not reach back to the last one, or a failed delivery was about a repository Pipeline does not know. */
   everything: "first" | "gap" | "unknown" | null;
   /** The newest delivery listed when the list was last read, and when that was. A look that failed keeps those before it. */
   seen: string | null;

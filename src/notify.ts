@@ -12,7 +12,7 @@ function item(o: Outcome): Item {
     case "dispatch_failed":
       return { kind: "failure", urgency: "today", title: `${o.schedule} did not start`, body: o.error ?? `The dispatch was ${o.state === "rejected" ? "rejected" : "not sent"}.` };
     case "needs_review":
-      return { kind: "question", urgency: "today", title: `${o.schedule} needs review`, body: "GitHub Scheduler cannot tell whether this dispatch started a run. Open its History to reconcile or resolve the attempt." };
+      return { kind: "question", urgency: "today", title: `${o.schedule} needs review`, body: "Pipeline cannot tell whether this dispatch started a run. Open its History to reconcile or resolve the attempt." };
     case "missed":
       return { kind: "fyi", urgency: "whenever", title: o.count === 1 ? `${o.schedule} missed a run` : `${o.schedule} missed ${o.count} runs` };
     case "run_failed":
@@ -53,14 +53,14 @@ export class CowtailNotifier {
     const body = {
       ...item(o),
       links,
-      dedupeKey: `github-scheduler:${o.type}:${key}`,
+      dedupeKey: `pipeline:${o.type}:${key}`,
       context: { repository: o.repository, workflow: o.workflow, ...("schedule" in o && { schedule: o.schedule }) },
     };
     return {
       url: `${this.config.url}/api/items`,
       init: {
         method: "POST",
-        headers: { Authorization: `Bearer ${this.config.token}`, "Content-Type": "application/json", "User-Agent": "github-scheduler" },
+        headers: { Authorization: `Bearer ${this.config.token}`, "Content-Type": "application/json", "User-Agent": "pipeline" },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(TIMEOUT_MS),
         redirect: "manual",

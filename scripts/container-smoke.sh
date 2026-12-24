@@ -8,7 +8,7 @@ version="$2"
 token=smoke-operator-token-0123456789
 data="$(mktemp -d)"
 chmod 777 "$data"
-name="github-scheduler-smoke-$$"
+name="pipeline-smoke-$$"
 cleanup() {
   status=$?
   if (( status != 0 )); then docker logs "$name" 2>&1 | tail -50 || true; fi

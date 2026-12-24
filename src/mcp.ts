@@ -153,7 +153,7 @@ const TOOLS: Record<string, Tool> = {
   },
   add_release_repository: {
     route: "POST /api/release-repositories",
-    description: "Put a repository on the Releases page, and optionally set its automatic patch release: how many days it may go without a release before Scheduler cuts the next patch from the head of its default branch (null for off; left out, the setting stays as it is). get_release returns it as patch. Safe to retry. Needs the release permission.",
+    description: "Put a repository on the Releases page, and optionally set its automatic patch release: how many days it may go without a release before Pipeline cuts the next patch from the head of its default branch (null for off; left out, the setting stays as it is). get_release returns it as patch. Safe to retry. Needs the release permission.",
     properties: {
       repository: REPOSITORY,
       patchAfterDays: { type: ["integer", "null"], minimum: 1, maximum: PATCH_AFTER_MAX_DAYS, description: "Whole days, such as 80 for a TestFlight build, which lasts 90; null turns it off" },
@@ -176,7 +176,7 @@ export function createMcp(respond: (req: Request) => Promise<Response>, version:
   }
   const { fetch } = createMcpHandler(
     ({ requestInfo }) => {
-      const server = new McpServer({ name: "github-scheduler", version }, { instructions: INSTRUCTIONS });
+      const server = new McpServer({ name: "pipeline", version }, { instructions: INSTRUCTIONS });
       for (const [name, { route, description, properties = {}, required = [], readOnly, destructive, view }] of Object.entries(TOOLS)) {
         const annotations = { ...(readOnly && { readOnlyHint: true }), ...(destructive && { destructiveHint: true }) };
         const inputSchema = fromJsonSchema<Args>({ type: "object", properties, required, additionalProperties: false });

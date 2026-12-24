@@ -9,7 +9,7 @@ import { listFilters } from "./ui/filters.js";
 import { splitPage } from "./ui/split.js";
 import { block, detailHead, factList, hero } from "./ui/detail.js";
 import { api, following, keepAnswer, newer, paintKept, recallAnswer, refresh, start } from "./lib/api.js";
-import { plural, repositoryName, repositoryOwner, runHref, sameName } from "./lib/format.js";
+import { pageTitle, plural, repositoryName, repositoryOwner, runHref, sameName } from "./lib/format.js";
 import { formDialog } from "./ui/dialog.js";
 import { $, badge, bone, button, el, externalLink, githubLink, relativeEl, show, showCount } from "./ui/elements.js";
 import { keyedList, pickItem, runItem, skeletonList } from "./ui/list.js";
@@ -239,7 +239,7 @@ function renderDetail() {
   $("release").hidden = !repository;
   $("detail-idle").hidden = Boolean(repository);
   $("detail-idle").textContent = repositories.length ? "Choose a repository" : "";
-  document.title = repository ? `${repositoryName(repository)} · Releases · GitHub Scheduler` : "Releases · GitHub Scheduler";
+  document.title = repository ? pageTitle(repositoryName(repository), "Releases") : pageTitle("Releases");
   if (!repository) return;
   const v = view();
   const error = read.get(repository)?.error;

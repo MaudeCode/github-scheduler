@@ -21,7 +21,7 @@ type Grant = { user: FakeUser; nonce: string; challenge: string; redirectUri: st
  * authorization endpoint is replaced by `approve`, which returns the callback URL.
  */
 export class FakeOidc {
-  readonly clientId = "github-scheduler-test";
+  readonly clientId = "pipeline-test";
   readonly clientSecret = `fake-oidc-client-secret-${randomBytes(12).toString("hex")}`;
   private server!: ReturnType<typeof Bun.serve>;
   private grants = new Map<string, Grant>();

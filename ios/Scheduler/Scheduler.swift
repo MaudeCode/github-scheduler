@@ -89,7 +89,7 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
         web.scrollView.contentInsetAdjustmentBehavior = .never
         web.translatesAutoresizingMaskIntoConstraints = false
         refreshIndicator.isUserInteractionEnabled = false
-        refreshIndicator.accessibilityLabel = "Refreshing Scheduler"
+        refreshIndicator.accessibilityLabel = "Refreshing Pipeline"
         refreshIndicator.translatesAutoresizingMaskIntoConstraints = false
         web.addSubview(refreshIndicator)
         NSLayoutConstraint.activate([
@@ -268,7 +268,7 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
                       fields.queryItems?.first(where: { $0.name == "state" })?.value == challenge,
                       let code = fields.queryItems?.first(where: { $0.name == "code" })?.value,
                       isScheduler(web.url) else { throw SignInError.denied }
-                // The POST runs in WebKit's cookie store. Only Scheduler sets the HttpOnly session cookie.
+                // The POST runs in WebKit's cookie store. Only Pipeline sets the HttpOnly session cookie.
                 _ = try await web.callAsyncJavaScript("""
                     const res = await fetch("/auth/native/exchange", {
                       method: "POST", credentials: "same-origin", redirect: "error",
@@ -281,7 +281,7 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
                     """, arguments: ["code": code, "verifier": verifier], in: nil, contentWorld: .defaultClient)
             } catch {
                 if Task.isCancelled || (error as? ASWebAuthenticationSessionError)?.code == .canceledLogin { return }
-                let message = (error as? SignInError)?.errorDescription ?? "Return to Scheduler and try signing in again."
+                let message = (error as? SignInError)?.errorDescription ?? "Return to Pipeline and try signing in again."
                 let alert = UIAlertController(title: "Couldn’t sign in", message: message, preferredStyle: .alert)
                 alert.addAction(UIAlertAction(title: "OK", style: .default))
                 present(alert, animated: true)
@@ -313,7 +313,7 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
         case serverUpdate, denied, presentation
         var errorDescription: String? {
             switch self {
-            case .serverUpdate: "This Scheduler server needs an update to support iPhone sign-in."
+            case .serverUpdate: "This Pipeline server needs an update to support iPhone sign-in."
             case .denied: "Pocket ID sign-in was denied or expired."
             case .presentation: "iOS couldn’t open the sign-in sheet. Try again."
             }
@@ -341,7 +341,7 @@ final class SchedulerController: UITabBarController, UITabBarControllerDelegate,
         } else { retryURL = origin }
         var config = UIContentUnavailableConfiguration.empty()
         config.image = UIImage(systemName: "network.slash")
-        config.text = "Scheduler is unreachable"
+        config.text = "Pipeline is unreachable"
         config.secondaryText = message ?? "Connect to your home network or Tailscale, then retry."
         config.button.title = "Retry connection"
         config.button.image = UIImage(systemName: "arrow.clockwise")
