@@ -94,7 +94,10 @@ class HttpError extends Error {
 
 const json = (data: unknown, status = 200, headers: Record<string, string> = {}) => Response.json(data, { status, headers });
 const MINUTE = 60_000;
-const DAY = 24 * 60 * MINUTE;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+/** How long the counts of requests to GitHub are kept, in hours. */
+const USAGE_HOURS = 30 * 24;
 /** How often a repository with an automatic patch release is checked, and so how soon a failed one is tried again. */
 const PATCH_CHECK_MS = DAY;
 /** How many unreleased commits a release view lists; its count and its suggested version cover them all. */
@@ -168,8 +171,8 @@ function operatorOnly(principal: Principal): void {
   if (principal.kind !== "operator") throw new HttpError(403, { error: "API tokens cannot use this route" });
 }
 
-/** The `limit` query parameter, between 1 and `max`. */
-const limitParam = (url: URL, fallback: number, max: number) => Math.min(Math.max(Number(url.searchParams.get("limit")) || fallback, 1), max);
+/** The `limit` query parameter, or another number, between 1 and `max`. */
+const limitParam = (url: URL, fallback: number, max: number, name = "limit") => Math.min(Math.max(Number(url.searchParams.get(name)) || fallback, 1), max);
 
 const inRepositories = (token: TokenRow, repository: string) => token.repositories === null || token.repositories.some((r) => r.toLowerCase() === repository.toLowerCase());
 const covers = (scope: Permissions[Action], token: TokenRow, schedule: ScheduleRow) => scope === true || scope === "all" || (scope === "own" && schedule.createdByTokenId === token.id);
@@ -814,8 +817,27 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   let dispatching: Promise<void> | undefined;
   let maintenance: Promise<void> | undefined;
 
-  /** One dispatch pass and one bounded maintenance pass may run side by side. */
   async function tick(): Promise<void> {
+    await pass();
+    saveUsage();
+  }
+
+  /** Save the requests to GitHub counted since the last save. Kept for the next one if the database refuses. */
+  function saveUsage(): void {
+    if (!github.usage.size) return;
+    // Open pages show no counts. They are told of everything written before these, and these are then taken as told.
+    publish();
+    try {
+      store.addUsage(github.usage.values(), now() - USAGE_HOURS * HOUR);
+      github.usage.clear();
+    } catch (err) {
+      log.error("Saving GitHub usage failed", { error: err });
+    }
+    writes = store.changes();
+  }
+
+  /** One dispatch pass and one bounded maintenance pass may run side by side. */
+  async function pass(): Promise<void> {
     if (dispatching) return;
     try {
       dispatching = scheduler.dispatchDue();
@@ -830,7 +852,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     }
     if (maintenance) return;
     try {
-      maintenance = scheduler.maintain().then(patchStale);
+      maintenance = scheduler.maintain().then(() => github.countAs("patch", patchStale));
       await maintenance;
     } catch (err) {
       log.error("Scheduler maintenance failed", { error: err });
@@ -845,6 +867,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     await dispatching?.catch(() => {});
     await maintenance?.catch(() => {});
     await checking;
+    saveUsage();
   }
 
   function scheduleOr404(scheduleId: number) {
@@ -1396,6 +1419,15 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       return json(webhookView(store.getWebhook()), method === "POST" ? 201 : 200);
     }
 
+    if (resource === "github-usage" && parts.length === 1 && method === "GET") {
+      operatorOnly(principal);
+      const hours = limitParam(url, 24, USAGE_HOURS, "hours");
+      return json({
+        usage: store.usageSince(now() - hours * HOUR).map((row) => ({ ...row, hour: new Date(row.hour).toISOString() })),
+        installations: [...github.remaining].map(([installation, { remaining, resetAt }]) => ({ installation, remaining, resetAt: new Date(resetAt).toISOString() })),
+      });
+    }
+
     if (resource === "tokens") operatorOnly(principal);
 
     if (resource === "tokens" && parts.length === 1) {
@@ -1531,7 +1563,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       headers.set("Location", "/");
       return new Response(null, { status: 303, headers });
     }
-    if (method === "POST" && path === WEBHOOK_PATH) return delivery(req);
+    if (method === "POST" && path === WEBHOOK_PATH) return github.countAs("webhook", () => delivery(req));
     const signedInPage = method === "GET" ? PAGES[path] : undefined;
     if (signedInPage) {
       // An API token can't load a page, only the operator can.
@@ -1561,7 +1593,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       if (principal.kind === "operator" && principal.via === "session" && method !== "GET" && !req.headers.get("content-type")?.startsWith("application/json")) {
         return json({ error: "Content-Type must be application/json" }, 415);
       }
-      return api(req, path, url, principal);
+      return github.countAs(principal.kind === "operator" && principal.via === "session" ? "page" : "api", () => api(req, path, url, principal));
     }
     return json({ error: "Not found" }, 404);
   }

@@ -43,6 +43,7 @@ test("an idle tick excludes future schedules and claims a run at its exact bound
   const due = await h.createSchedule();
   for (let i = 0; i < 20; i++) await h.createSchedule({ name: `Later ${i}`, cron: "0 4 * * *" });
   const store = h.app.store;
+  await h.tick(); // saves the counts of the GitHub requests made so far
   const before = store.changes();
   expect(store.enabledScheduleIds(h.clock.t)).toEqual([]);
   await h.tick();
