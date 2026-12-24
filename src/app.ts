@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { readdirSync } from "node:fs";
 import { extname, join } from "node:path";
-import { Auth, SESSION_COOKIE, mintTokenSecret, type Identity, type Principal } from "./auth";
+import { Auth, ProviderUnavailable, SESSION_COOKIE, mintTokenSecret, type Identity, type Principal } from "./auth";
 import type { Config } from "./config";
 import { DatabaseUnavailable, postgres, sqlite } from "./database";
 import { CI_WORKFLOW, GitHubClient, GitHubError, LOG_LIMIT_BYTES, PROMOTE_WORKFLOW, STAGING_WORKFLOW, type ReleaseState, type TagRef, type WorkflowRun } from "./github";
@@ -232,14 +232,8 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
     },
   });
   const scheduler = new Scheduler(store, github, now, log);
-  const oidc = config.oidc && new Oidc(config.oidc, config.cookieSecure, now, log);
-  const auth = new Auth(config.operatorToken, config.cookieSecure, now, store, config.sessionMs, oidc ? async (...args) => {
-    try {
-      return await oidc.recheck(...args);
-    } catch {
-      throw new HttpError(503, { error: "Pocket ID verification is temporarily unavailable" });
-    }
-  } : undefined);
+  const oidc = config.oidc && new Oidc(config.oidc, config.cookieSecure, now, log, store);
+  const auth = new Auth(config.operatorToken, config.cookieSecure, now, store, config.sessionMs, oidc ? (...args) => oidc.recheck(...args) : undefined);
   if (config.oidc) log.addSecret(config.oidc.clientSecret);
   // Everything comes from this server, except profile pictures, which the identity provider serves.
   const CONTENT_SECURITY_POLICY = `default-src 'self'; img-src 'self'${oidc ? ` ${oidc.origin}` : ""}; frame-ancestors 'none'; form-action 'self'; base-uri 'none'`;
@@ -917,6 +911,7 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
         await Promise.all([pass(leads), leads && catchUp()]);
         if (leads) await rereadMarked();
         await saveUsage();
+        await store.dropExpired(now());
       } catch (err) {
         // The database is away, and the next tick finds whether it is back.
         log.error("Tick failed", { error: err });
@@ -1786,6 +1781,7 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
       const { location, cookie } = await oidc!.begin(options);
       return new Response(null, { status: 302, headers: { Location: location, "Set-Cookie": cookie, "Cache-Control": "no-store" } });
     } catch (err) {
+      if (err instanceof DatabaseUnavailable) throw err;
       const code = (err as { code?: unknown }).code;
       log.warn("OIDC provider unavailable", { error: typeof code === "string" ? code : (err as Error).name });
       const res = await page("login", 502, "Pocket ID is unavailable. Sign in with the operator token.");
@@ -1840,7 +1836,7 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
     if (method === "POST" && path === "/auth/native/exchange" && oidc) {
       if (req.headers.get("content-type")?.split(";")[0] !== "application/json") return json({ error: "Expected JSON" }, 415);
       const { code, verifier } = await readJson(req);
-      const result = oidc.redeem(code, verifier);
+      const result = await oidc.redeem(code, verifier);
       if (!result) return json({ error: "Sign-in expired or invalid" }, 401);
       const headers = await auth.startSession(result.identity, result.provider);
       headers.set("Cache-Control", "no-store");
@@ -1858,7 +1854,7 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
       }
       if (result.nativeChallenge) {
         return new Response(null, { status: 302, headers: {
-          Location: oidc.handoff(result, result.nativeChallenge).href,
+          Location: (await oidc.handoff(result, result.nativeChallenge)).href,
           "Cache-Control": "no-store", "Set-Cookie": oidc.clearLoginCookie(),
         } });
       }
@@ -1951,6 +1947,7 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
       res = await route(req);
     } catch (err) {
       const signedInPage = req.method === "GET" && PAGES[new URL(req.url).pathname];
+      if (err instanceof ProviderUnavailable) err = new HttpError(503, { error: err.message });
       if (err instanceof HttpError && err.status === 503 && signedInPage) {
         res = await page("login", 503, "Pocket ID verification is temporarily unavailable. Try again or sign in with the operator token.");
       } else if (err instanceof HttpError) res = json(err.body, err.status);

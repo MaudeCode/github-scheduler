@@ -12,11 +12,11 @@ export const COPIED = [
 /**
  * The tables that are not. The change log goes on in both databases if someone goes back to the file, so the new one
  * keeps the log of its own that it was made with, and open pages read everything once. The copies of Pipeline that ran
- * on the file are gone, and an attempt one of them left pending becomes unknown.
+ * on the file are gone, and an attempt one of them left pending becomes unknown. A sign-in under way lasts minutes.
  */
-export const LEFT_OUT = ["changes", "change_counter", "migrations", "copies"];
+export const LEFT_OUT = ["changes", "change_counter", "migrations", "copies", "sign_ins"];
 /** Of those, the ones that can have rows in a database nothing has been written to. */
-const NEVER_EMPTY = ["change_counter", "migrations", "copies"];
+const NEVER_EMPTY = ["change_counter", "migrations", "copies", "sign_ins"];
 
 const ROWS_AT_ONCE = 100;
 

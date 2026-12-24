@@ -1,4 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { DatabaseUnavailable } from "./database";
 import type { Store, TokenRow } from "./store";
 
 export const SESSION_COOKIE = "gs_session";
@@ -13,8 +14,17 @@ const SSO_HINT_SECONDS = 365 * 24 * 60 * 60;
 
 const TOKEN_TOUCH_MS = 60_000;
 
+/** How long before the provider's tokens expire they are renewed, and how long its last word on an account stands. */
+const RENEW_BEFORE_MS = 30_000;
+const CHECKED_MS = 60_000;
+/** How long one process alone may renew a session's tokens. The provider takes each refresh token once. */
+const RENEWAL_CLAIM_MS = 30_000;
+/** How long a request waits for the tokens another process is getting, and how often it looks. */
+const RENEWAL_WAIT_MS = 5_000;
+const RENEWAL_POLL_MS = 100;
+
 const digest = (v: string) => createHash("sha256").update(v).digest();
-const digestHex = (v: string) => digest(v).toString("hex");
+export const digestHex = (v: string) => digest(v).toString("hex");
 
 /** A new API token secret and the hash to store; the secret is never kept. */
 export function mintTokenSecret(): { secret: string; hash: string } {
@@ -45,7 +55,18 @@ export function cookieHeader(
 
 export type ProviderSession = { issuer: string; clientId: string; accessToken: string; refreshToken: string; tokenExpires: number; checked: number };
 type Session = Identity & { provider?: ProviderSession };
-type Recheck = (session: ProviderSession, subject: string, save: (updated: ProviderSession) => Promise<boolean>) => Promise<boolean>;
+/** Ask the provider whether an account may still sign in, after getting new tokens when `renew`. `save` says whether the session still stands. */
+type Recheck = (session: ProviderSession, subject: string, renew: boolean, save: (updated: ProviderSession, renewed: boolean) => Promise<boolean>) => Promise<boolean>;
+
+/** A session the provider is to be asked about: as stored, and whether its tokens are to be renewed first. */
+type Due = { stored: string; session: Extract<Identity, { method: "oidc" }>; provider: ProviderSession; recheck: Recheck; renew: boolean };
+
+/** The provider can't be asked now, so whether the session still stands is not known. */
+export class ProviderUnavailable extends Error {
+  constructor() {
+    super("Pocket ID verification is temporarily unavailable");
+  }
+}
 
 export class Auth {
   private expected: Buffer;
@@ -66,16 +87,11 @@ export class Auth {
     return timingSafeEqual(digest(candidate), this.expected);
   }
 
-  private async session(idHash: string): Promise<Session | null> {
-    const stored = await this.store.getSession(idHash, this.now());
-    return stored ? JSON.parse(stored) as Session : null;
-  }
-
   async identity(req: Request): Promise<Identity | null> {
     const id = readCookie(req, COOKIE);
-    const session = id && (await this.session(digestHex(id)));
-    if (!session) return null;
-    const { provider: _provider, ...identity } = session;
+    const stored = id && (await this.store.getSession(digestHex(id), this.now()));
+    if (!stored) return null;
+    const { provider: _provider, ...identity } = JSON.parse(stored) as Session;
     return identity;
   }
 
@@ -83,26 +99,66 @@ export class Auth {
     const id = readCookie(req, COOKIE);
     if (!id) return false;
     const hash = digestHex(id);
-    // Asked before the session is read too: a check that ends in between may have replaced the tokens in what is read.
     const running = this.checking.get(hash);
     if (running) return running;
-    const session = await this.session(hash);
-    if (!session) return false;
-    if (session.method !== "oidc" || !session.provider) return true;
-    const recheck = this.recheck;
-    if (!recheck) return false;
-    const existing = this.checking.get(hash);
-    if (existing) return existing;
-    const provider = session.provider;
-    if (provider.checked + 60_000 > this.now() && provider.tokenExpires > this.now() + 30_000) return true;
-    const check = recheck(provider, session.subject, (updated) =>
-      this.store.updateSessionIdentity(hash, JSON.stringify({ ...session, provider: updated }), this.now()),
-    ).then(async (allowed) => {
-      if (!allowed) await this.store.deleteSession(hash);
-      return allowed;
-    }).finally(() => this.checking.delete(hash));
+    const read = await this.read(hash);
+    if (typeof read === "boolean") return read;
+    // It reads the session again: a check that ended since may have replaced the tokens in this one.
+    const check = this.checking.get(hash) ?? this.check(hash).finally(() => this.checking.delete(hash));
     this.checking.set(hash, check);
     return check;
+  }
+
+  /** Whether a session stands, or what to ask the provider with first. */
+  private async read(hash: string): Promise<boolean | Due> {
+    const stored = await this.store.getSession(hash, this.now());
+    if (!stored) return false;
+    const session = JSON.parse(stored) as Session;
+    if (session.method !== "oidc" || !session.provider) return true;
+    if (!this.recheck) return false;
+    const renew = session.provider.tokenExpires <= this.now() + RENEW_BEFORE_MS;
+    if (!renew && session.provider.checked + CHECKED_MS > this.now()) return true;
+    return { stored, session, provider: session.provider, recheck: this.recheck, renew };
+  }
+
+  /**
+   * Ask the provider whether a session still stands. Other processes may be asking about the same one, so only one at
+   * a time renews its tokens, and what another has changed meanwhile is read again rather than overwritten or ended.
+   */
+  private async check(hash: string): Promise<boolean> {
+    for (let waited = 0; waited <= RENEWAL_WAIT_MS; waited += RENEWAL_POLL_MS) {
+      const read = await this.read(hash);
+      if (typeof read === "boolean") return read;
+      const until = this.now() + RENEWAL_CLAIM_MS;
+      if (!read.renew || (await this.store.claimRenewal(hash, read.stored, this.now(), until))) {
+        const { allowed, stored } = await this.ask(hash, read, until);
+        if (allowed) return true;
+        // Refused with tokens another process has replaced says nothing about the session, which is then read again.
+        if (await this.store.endRefusedSession(hash, stored, this.now())) return false;
+      }
+      await Bun.sleep(RENEWAL_POLL_MS);
+    }
+    throw new ProviderUnavailable();
+  }
+
+  /** The provider's word on a session, and the session as this left it. `until` is when the claim to renew it ends. */
+  private async ask(hash: string, { stored, session, provider, recheck, renew }: Due, until: number): Promise<{ allowed: boolean; stored: string }> {
+    const save = async (updated: ProviderSession, renewed: boolean) => {
+      const identity = JSON.stringify({ ...session, provider: updated });
+      // New tokens always go in: the ones they replace are used up. A check alone must not put back tokens another replaced.
+      const saved = await this.store.updateSessionIdentity(hash, identity, this.now(), renewed ? null : stored);
+      if (saved) stored = identity;
+      return saved || (await this.store.getSession(hash, this.now())) !== null;
+    };
+    try {
+      const allowed = await recheck(provider, session.subject, renew, save);
+      return { allowed, stored };
+    } catch (err) {
+      throw err instanceof DatabaseUnavailable ? err : new ProviderUnavailable();
+    } finally {
+      // With the database away the claim lapses by itself.
+      if (renew) await this.store.releaseRenewal(hash, until).catch(() => {});
+    }
   }
 
   /** Who the request authenticated as, or null. A bearer is the operator token first, then an unrevoked API token. */

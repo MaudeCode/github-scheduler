@@ -1,49 +1,50 @@
 import { createHash, randomBytes } from "node:crypto";
 import * as client from "openid-client";
-import { cookieHeader, readCookie, type Identity, type ProviderSession } from "./auth";
+import { cookieHeader, digestHex, readCookie, type Identity, type ProviderSession } from "./auth";
 import { isSecureOrLoopback, type OidcConfig } from "./config";
 import type { Logger } from "./log";
+import type { Store } from "./store";
 
 const LOGIN_COOKIE = "gs_oidc";
 const LOGIN_TTL_MS = 10 * 60_000;
-// ponytail: pending sign-ins are capped in memory; abandoned ones expire after ten minutes.
+const HANDOFF_TTL_MS = 60_000;
+/** How many sign-ins may wait for the provider, and how many for the app; one more takes the oldest's place. */
 const MAX_PENDING = 1000;
 export const CALLBACK_PATH = "/auth/oidc/callback";
 
-type Pending = { state: string; nonce: string; verifier: string; createdAt: number; returnTo: string; silent: boolean; nativeChallenge?: string };
+type Pending = { state: string; nonce: string; verifier: string; returnTo: string; silent: boolean; nativeChallenge?: string };
+
+type SignedIn = { ok: true; identity: Extract<Identity, { method: "oidc" }>; returnTo: string; provider?: ProviderSession; nativeChallenge?: string };
+
+/** What a hand-off is kept under. The challenge is part of it, so a caller without its verifier neither gets the hand-off nor uses it up. */
+const handoffKey = (code: string, challenge: string) => digestHex(`${code}.${challenge}`);
 
 export type OidcResult =
-  | { ok: true; identity: Extract<Identity, { method: "oidc" }>; returnTo: string; provider?: ProviderSession; nativeChallenge?: string }
+  | SignedIn
   /** `interactive` is where a silent sign-in the provider answered with login_required should return after one interactive sign-in. */
   | { ok: false; status: 401 | 403; message: string; interactive?: string };
 
 /**
  * OpenID Connect sign-in (authorization code with PKCE) through openid-client, which owns
- * discovery and ID-token validation. Login state is server-side, single-use and short-lived.
+ * discovery and ID-token validation. Login state is server-side, single-use and short-lived, and in the database, so
+ * any process on it can finish what another started.
  */
 export class Oidc {
   private configuration?: Promise<client.Configuration>;
-  private pending = new Map<string, Pending>();
 
-  private handoffs = new Map<string, { expires: number; result: Extract<OidcResult, { ok: true }> }>();
-
-  /** The validated identity stays here until the original phone redeems its code. */
-  handoff(result: Extract<OidcResult, { ok: true }>, challenge: string): URL {
+  /** The validated identity stays in the database until the original phone redeems its code. */
+  async handoff(result: SignedIn, challenge: string): Promise<URL> {
     const code = randomBytes(32).toString("base64url");
-    for (const [key, item] of this.handoffs) if (item.expires <= this.now()) this.handoffs.delete(key);
-    if (this.handoffs.size >= MAX_PENDING) this.handoffs.delete(this.handoffs.keys().next().value!);
-    this.handoffs.set(code, { result, expires: this.now() + 60_000 });
+    await this.store.saveSignIn("handoff", handoffKey(code, challenge), JSON.stringify(result), this.now() + HANDOFF_TTL_MS, this.now(), MAX_PENDING);
     const callback = new URL("house.thezoo.githubscheduler://sign-in");
     callback.search = new URLSearchParams({ code, state: challenge }).toString();
     return callback;
   }
 
-  redeem(code: unknown, verifier: unknown) {
+  async redeem(code: unknown, verifier: unknown): Promise<SignedIn | undefined> {
     if (typeof code !== "string" || typeof verifier !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(verifier)) return;
-    const handoff = this.handoffs.get(code);
-    if (!handoff || handoff.expires <= this.now() || createHash("sha256").update(verifier).digest("base64url") !== handoff.result.nativeChallenge) return;
-    this.handoffs.delete(code);
-    return handoff.result;
+    const result = await this.store.takeSignIn("handoff", handoffKey(code, createHash("sha256").update(verifier).digest("base64url")), this.now());
+    return result ? JSON.parse(result) : undefined;
   }
 
   constructor(
@@ -51,6 +52,7 @@ export class Oidc {
     private cookieSecure: boolean,
     private now: () => number,
     private log: Logger,
+    private store: Store,
   ) {}
 
   private get redirectUri(): string {
@@ -93,21 +95,16 @@ export class Oidc {
   /** Start a sign-in: returns the authorization URL and the cookie that ties the callback to it. */
   async begin(options: { returnTo?: string; silent?: boolean; nativeChallenge?: string } = {}): Promise<{ location: string; cookie: string }> {
     const config = await this.config();
-    const now = this.now();
-    for (const [id, p] of this.pending) if (now - p.createdAt > LOGIN_TTL_MS) this.pending.delete(id);
-    if (this.pending.size >= MAX_PENDING) this.pending.delete(this.pending.keys().next().value!);
-
     const pending: Pending = {
       state: client.randomState(),
       nonce: client.randomNonce(),
       verifier: client.randomPKCECodeVerifier(),
-      createdAt: now,
       returnTo: options.returnTo ?? "/",
       silent: options.silent ?? false,
       nativeChallenge: options.nativeChallenge,
     };
     const id = randomBytes(32).toString("base64url");
-    this.pending.set(id, pending);
+    await this.store.saveSignIn("login", digestHex(id), JSON.stringify(pending), this.now() + LOGIN_TTL_MS, this.now(), MAX_PENDING);
     const url = client.buildAuthorizationUrl(config, {
       redirect_uri: this.redirectUri,
       scope: "openid profile email groups offline_access",
@@ -123,14 +120,13 @@ export class Oidc {
   /** Finish a sign-in from the callback request. Every outcome consumes the login state. */
   async complete(req: Request): Promise<OidcResult> {
     const id = readCookie(req, LOGIN_COOKIE);
-    const pending = id ? this.pending.get(id) : undefined;
-    if (id) this.pending.delete(id);
+    const waiting = id && (await this.store.takeSignIn("login", digestHex(id), this.now()));
     const fail = (reason: string, status: 401 | 403 = 401, message = "Sign-in failed. Start again."): OidcResult => {
       this.log.warn("Sign-in", { method: "oidc", outcome: "rejected", reason });
       return { ok: false, status, message };
     };
-    if (!pending) return fail("missing or used login state");
-    if (this.now() - pending.createdAt > LOGIN_TTL_MS) return fail("login state expired", 401, "Sign-in expired. Start again.");
+    if (!waiting) return fail("missing, used or expired login state");
+    const pending = JSON.parse(waiting) as Pending;
 
     let claims: client.IDToken | undefined;
     let provider: ProviderSession | undefined;
@@ -178,11 +174,11 @@ export class Oidc {
     return { ok: true, identity: { method: "oidc", subject: claims.sub, name: label ?? claims.sub, email, picture: this.picture(claims.picture) }, nativeChallenge: pending.nativeChallenge, returnTo: pending.returnTo, provider };
   }
 
-  async recheck(provider: ProviderSession, subject: string, save: (session: ProviderSession) => Promise<boolean>): Promise<boolean> {
+  async recheck(provider: ProviderSession, subject: string, renew: boolean, save: (session: ProviderSession, renewed: boolean) => Promise<boolean>): Promise<boolean> {
     if (provider.issuer !== this.settings.issuer.href || provider.clientId !== this.settings.clientId) return false;
     try {
       const config = await this.config();
-      if (provider.tokenExpires <= this.now() + 30_000) {
+      if (renew) {
         const tokens = await client.refreshTokenGrant(config, provider.refreshToken);
         provider = {
           ...provider,
@@ -192,12 +188,12 @@ export class Oidc {
           tokenExpires: this.now() + (tokens.expires_in ?? 300) * 1000,
         };
         // Record rotation before UserInfo, which can fail independently.
-        if (!(await save(provider))) return false;
+        if (!(await save(provider, true))) return false;
       }
       const info = await client.fetchUserInfo(config, provider.accessToken, subject);
       return Array.isArray(info.groups) && info.groups.some((group) =>
         typeof group === "string" && this.settings.allowedGroups.includes(group),
-      ) && await save({ ...provider, checked: this.now() });
+      ) && await save({ ...provider, checked: this.now() }, false);
     } catch (err) {
       if (err instanceof client.WWWAuthenticateChallengeError && err.status === 401) return false;
       if (err instanceof client.ResponseBodyError && ["invalid_grant", "invalid_token", "access_denied"].includes(err.error)) return false;

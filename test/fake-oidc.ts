@@ -30,6 +30,9 @@ export class FakeOidc {
   refreshable = false;
   groupsOverride?: string[];
   userInfoUnavailable = false;
+  /** Requests to renew a session's tokens, granted or not. */
+  renewals = 0;
+  private held = new Map<string, { captured(): void; resume: Promise<void> }>();
   private signing!: CryptoKey;
   private foreign!: CryptoKey;
   private jwk!: Record<string, unknown>;
@@ -56,6 +59,20 @@ export class FakeOidc {
 
   stop(): void {
     this.server.stop(true);
+  }
+
+  /** Leave the next request to `path` unread until released; those after it are answered. */
+  holdNext(path: string) {
+    const captured = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    this.held.set(path, { captured: captured.resolve, resume: resume.promise });
+    return { captured: captured.promise, release: resume.resolve };
+  }
+
+  /** End every session at the provider, as its administrator can. */
+  endSessions(): void {
+    this.refreshTokens.clear();
+    this.accessTokens.clear();
   }
 
   /** Approve an authorization request as `user`; returns the redirect back to the client. */
@@ -86,6 +103,10 @@ export class FakeOidc {
 
   private async handle(req: Request): Promise<Response> {
     const path = new URL(req.url).pathname;
+    const held = this.held.get(path);
+    this.held.delete(path);
+    held?.captured();
+    await held?.resume;
     if (path === "/.well-known/openid-configuration") {
       return Response.json({
         issuer: this.issuer,
@@ -125,6 +146,7 @@ export class FakeOidc {
     if (id !== this.clientId || secret !== this.clientSecret) return Response.json({ error: "invalid_client" }, { status: 401 });
     const form = new URLSearchParams(await req.text());
     if (form.get("grant_type") === "refresh_token") {
+      this.renewals++;
       const token = form.get("refresh_token") ?? "";
       const user = this.refreshTokens.get(token);
       if (!user) return Response.json({ error: "invalid_grant" }, { status: 400 });

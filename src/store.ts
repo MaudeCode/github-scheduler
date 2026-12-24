@@ -287,6 +287,9 @@ const MIGRATIONS: (string | ((sql: SQL) => Promise<void>))[] = [
   `CREATE TABLE IF NOT EXISTS copies (id TEXT PRIMARY KEY, expires_at BIGINT NOT NULL, lease BIGINT UNIQUE);
    ALTER TABLE attempts ADD COLUMN copy_id TEXT;
    ALTER TABLE webhook ADD COLUMN every_event BIGINT;`,
+  // Sign-ins under way, each used once, and until when one process alone renews a session's provider tokens.
+  `CREATE TABLE IF NOT EXISTS sign_ins (key_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, contents TEXT NOT NULL, expires_at BIGINT NOT NULL);
+   ALTER TABLE sessions ADD COLUMN renewing_until BIGINT NOT NULL DEFAULT 0;`,
 ];
 
 /** The number of migrations a database this release has opened has had. */
@@ -306,6 +309,9 @@ export async function migrate(on: Database, sql: SQL): Promise<void> {
     await on.migrated(sql, ++version);
   }
 }
+
+/** What a sign-in waits for: the provider's answer, or the app to redeem its hand-off. */
+export type SignInKind = "login" | "handoff";
 
 /** One look through GitHub's list of deliveries for those that failed. */
 export type CatchUp = {
@@ -564,11 +570,33 @@ export class Store {
     return await this.all("SELECT hour, cause, answer, n FROM github_usage WHERE hour > ? ORDER BY hour, cause, answer", after) as UsageRow[];
   }
 
-  // Sessions
+  // Sign-ins and sessions
+
+  /** Drop the sessions and sign-ins that have expired. */
+  async dropExpired(now: number): Promise<void> {
+    await this.run("DELETE FROM sessions WHERE expires_at <= ?", now);
+    await this.run("DELETE FROM sign_ins WHERE expires_at <= ?", now);
+  }
+
+  /** Keep a sign-in until it is taken or expires, in place of the oldest of its kind past `most`. */
+  async saveSignIn(kind: SignInKind, keyHash: string, contents: string, expiresAt: number, now: number, most: number): Promise<void> {
+    await this.locked(async () => {
+      await this.dropExpired(now);
+      await this.run(`DELETE FROM sign_ins WHERE kind = ?1 AND key_hash NOT IN (
+        SELECT key_hash FROM sign_ins WHERE kind = ?1 ORDER BY expires_at DESC LIMIT ?2)`, kind, most - 1);
+      await this.run("INSERT INTO sign_ins (key_hash, kind, contents, expires_at) VALUES (?, ?, ?, ?)", keyHash, kind, contents, expiresAt);
+    });
+  }
+
+  /** The contents of a sign-in, which nobody gets again; null when there is none, or it expired. */
+  async takeSignIn(kind: SignInKind, keyHash: string, now: number): Promise<string | null> {
+    const row = await this.get(`DELETE FROM sign_ins WHERE key_hash = ? AND kind = ? RETURNING contents, expires_at AS "expiresAt"`, keyHash, kind) as { contents: string; expiresAt: number } | null;
+    return row && row.expiresAt > now ? row.contents : null;
+  }
 
   /** Stores a session and drops expired ones. */
   async insertSession(idHash: string, identity: string, expiresAt: number, now: number): Promise<void> {
-    await this.run("DELETE FROM sessions WHERE expires_at <= ?", now);
+    await this.dropExpired(now);
     await this.run("INSERT INTO sessions (id_hash, identity, expires_at) VALUES (?, ?, ?)", idHash, identity, expiresAt);
   }
 
@@ -578,8 +606,24 @@ export class Store {
     return row?.identity ?? null;
   }
 
-  async updateSessionIdentity(idHash: string, identity: string, now: number): Promise<boolean> {
-    return (await this.run("UPDATE sessions SET identity = ? WHERE id_hash = ? AND expires_at > ?", identity, idHash, now)) === 1;
+  /** Replace a live session's identity JSON, only while it is still `was` when that is given. True when it did. */
+  async updateSessionIdentity(idHash: string, identity: string, now: number, was: string | null = null): Promise<boolean> {
+    return (await this.run("UPDATE sessions SET identity = ?1 WHERE id_hash = ?2 AND expires_at > ?3 AND identity = COALESCE(?4, identity)", identity, idHash, now, was)) === 1;
+  }
+
+  /** Be the one to renew a session's provider tokens until `until`. False when another is, or the session is no longer `was`. */
+  async claimRenewal(idHash: string, was: string, now: number, until: number): Promise<boolean> {
+    return (await this.run("UPDATE sessions SET renewing_until = ? WHERE id_hash = ? AND identity = ? AND expires_at > ? AND renewing_until <= ?", until, idHash, was, now, now)) === 1;
+  }
+
+  /** Give up the claim made `until` then, so the next request need not wait for it. */
+  async releaseRenewal(idHash: string, until: number): Promise<void> {
+    await this.run("UPDATE sessions SET renewing_until = 0 WHERE id_hash = ? AND renewing_until = ?", idHash, until);
+  }
+
+  /** End a session the provider refused, unless it is no longer `was` or is being renewed. True when it ended. */
+  async endRefusedSession(idHash: string, was: string, now: number): Promise<boolean> {
+    return (await this.run("DELETE FROM sessions WHERE id_hash = ? AND identity = ? AND renewing_until <= ?", idHash, was, now)) === 1;
   }
 
   /** Move a live session's expiry out to `expiresAt`, unless it already runs past `unless`. True when it moved. */

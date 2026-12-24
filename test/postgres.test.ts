@@ -84,7 +84,7 @@ describe.if(Boolean(POSTGRES))("on Postgres", () => {
     after.push(drop);
     const copies = await Promise.all([h.start({ DATABASE_URL: url }), h.start({ DATABASE_URL: url })]);
     after.push(() => Promise.all(copies.map((copy) => copy.close())));
-    expect([...(await copies[0]!.store.query("SELECT version FROM migrations", []))]).toEqual([{ version: 18 }, { version: 19 }]);
+    expect([...(await copies[0]!.store.query("SELECT version FROM migrations", []))]).toEqual([{ version: 18 }, { version: 19 }, { version: 20 }]);
     await copies[0]!.store.addReleaseRepository(REPOS[0], 1);
     expect(await copies[1]!.store.listReleaseRepositories()).toEqual([REPOS[0]]);
     expect(copies[0]!.store.database).toBe(copies[1]!.store.database);
