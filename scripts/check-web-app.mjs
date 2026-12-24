@@ -771,6 +771,29 @@ try {
         }
         h.fake.latencyMs = 150;
         await page.locator("#detail .job").first().waitFor();
+        // The page's copy and the browser's can each be the newer one. Whichever GitHub was asked for later is painted.
+        const embeddedView = path => page.evaluate(async path => {
+          const html = new DOMParser().parseFromString(await (await fetch(path)).text(), "text/html");
+          return JSON.parse(html.getElementById("first-view").textContent);
+        }, path);
+        for (const [path, key, content, copy] of [
+          ["/releases?repository=example-org/api", "releases.views", "#d-hero .big", (known, checkedAt) => ({ "example-org/api": { ...known["example-org/api"], checkedAt, latest: { ...known["example-org/api"].latest, tag: "v9.9.9" } } })],
+          ["/runs?repository=example-org/api", "runs.view", "#run-list a .name", (known, checkedAt) => ({ ...known, repository: "example-org/api", checkedAt, runs: known.runs.map(r => ({ ...r, workflow: "v9.9.9" })) })],
+        ]) {
+          for (const [age, hours] of [["newer", 1], ["older", -1]]) {
+            h.fake.latencyMs = 0;
+            // Tokens keeps neither copy, so nothing rewrites the one put there.
+            await page.goto(origin + "/tokens");
+            const { version, known } = await embeddedView(path);
+            const answer = copy(known, new Date(Date.now() + hours * 3_600_000).toISOString());
+            await page.evaluate(([key, value]) => localStorage.setItem(key, value), [key, JSON.stringify({ build: String(version), answer })]);
+            h.fake.latencyMs = 4_000;
+            await page.goto(origin + path, { waitUntil: "commit" });
+            const painted = await page.locator(content).first().textContent({ timeout: 3_000 });
+            assert.equal(painted === "v9.9.9", age === "newer", `${engine} ${path}: the browser's ${age} copy, painted ${painted}`);
+          }
+        }
+        h.fake.latencyMs = 150;
         // What the browser kept can go stale: an answer in a shape this build no longer draws, and a list of
         // repositories that has since changed. Both are replaced, and neither leaves the page stuck or showing an error.
         await page.evaluate(() => {

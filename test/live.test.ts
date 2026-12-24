@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { MINUTE, OPERATOR_TOKEN, REPOS, harness, type Harness } from "./harness";
+import { MINUTE, OPERATOR_TOKEN, REPOS, deliver, harness, type Harness } from "./harness";
 
 let h: Harness;
 let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
@@ -29,13 +29,15 @@ function firstView(html: string) {
 }
 const names = (list: { name: string }[]) => list.map((x) => x.name);
 
-test("first paint after restart retains releases through a failed refresh and replaces them on success", async () => {
+test("first paint after an upgrade retains releases through a failed refresh and replaces them on success", async () => {
   h = harness({ demo: true });
   const repository = REPOS[0];
   const path = `/api/releases?repository=${repository}`;
   const latest = async () => firstView((await h.call("GET", "/releases")).text).known[repository]?.latest.tag;
   expect((await h.call("GET", path)).body.latest.tag).toBe("v1.4.0");
 
+  // The version before snapshots carried the time of their read.
+  h.app.store.db.exec("ALTER TABLE page_snapshots DROP COLUMN checked_at; PRAGMA user_version = 13;");
   h.restart({ GITHUB_SCHEDULER_VERSION: "2.0.0" });
   const before = h.fake.requests.length;
   expect(await latest()).toBe("v1.4.0");
@@ -63,6 +65,59 @@ test("first paint after restart keeps global and repository run lists separate",
   h.restart();
   expect(firstView((await h.call("GET", "/runs")).text).known?.runs).toEqual(global.runs);
   expect(firstView((await h.call("GET", path)).text).known?.runs).toEqual(scoped.runs);
+});
+
+test("a page embeds the answer whose read started last, whatever a webhook or a slower read does meanwhile", async () => {
+  h = harness();
+  const repository = REPOS[0];
+  const { secret } = (await h.call("POST", "/api/webhook")).body;
+  await h.call("POST", "/api/release-repositories", { repository });
+  const push = () => deliver(h, secret, "push", { repository: { full_name: repository } });
+  const run = () => h.fake.addRun({ repository, workflow: "ci.yml", event: "push", ref: "main", status: "completed", conclusion: "success", createdAt: h.clock.now() });
+  const kinds = [
+    {
+      // The held answer is the one that says which version is the latest.
+      path: "/api/releases", held: `/repos/${repository}/git/matching-refs/tags/v`,
+      change: (n: number) => h.fake.setRefs(repository, { defaultBranch: "main", branches: ["main"], tags: Array.from({ length: n }, (_, i) => `v1.${i}.0`) }),
+      told: (answer: any) => answer.latest.tag,
+      embedded: async () => firstView((await h.call("GET", "/releases")).text).known[repository],
+    },
+    {
+      path: "/api/runs", held: `/repos/${repository}/actions/runs`,
+      change: run,
+      told: (answer: any) => answer.runs.length,
+      embedded: async () => firstView((await h.call("GET", `/runs?repository=${repository}`)).text).known,
+    },
+  ];
+  for (const { path, held, change, told, embedded } of kinds) {
+    const read = async () => (await h.call("GET", `${path}?repository=${repository}`)).body;
+    change(1);
+    await read();
+
+    // Overtaken by a webhook, the read is still newer than what was saved.
+    h.clock.advance(1_000);
+    change(2);
+    const overtaken = h.fake.holdNext(held);
+    const answer = read();
+    await overtaken.captured;
+    await push();
+    overtaken.release();
+    const newer = await answer;
+    expect([path, told(await embedded())]).toEqual([path, told(newer)]);
+
+    // Of two reads at once, the first to start finishes last and replaces nothing.
+    h.clock.advance(1_000);
+    const slow = h.fake.holdNext(held);
+    const first = read();
+    await slow.captured;
+    await push();
+    h.clock.advance(1_000);
+    change(3);
+    const last = await read();
+    slow.release();
+    expect(told(await first)).toEqual(told(newer));
+    expect([path, await embedded()]).toEqual([path, last]);
+  }
 });
 
 test("/history arrives with schedules and runs embedded, with stored text unable to break out of the script element", async () => {

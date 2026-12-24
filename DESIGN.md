@@ -34,6 +34,7 @@ Every piece of shared UI has one implementation. Find it here and call it; if wh
 | One dispatch on a timeline | `dispatchItem` | `ui/timeline.js` |
 | API call, page start and live reload, follow GitHub every 10 s | `api`, `start`, `refresh`, `following` | `lib/api.js` |
 | What the page showed last visit | `recall`, `keep` | `lib/api.js` |
+| The later of this browser's copy of an answer and the page's | `newer` | `lib/api.js` |
 | Moments, durations, plurals, cron sentences, repository names | `when`, `relative`, `duration`, `plural`, `describeCron`, `repositoryName`, `repositoryOwner`, `groupRepositories` | `lib/format.js` |
 
 The server owns the document: `public/layout.html` is the one shell, `public/pages/<name>.html` holds a page's `<main>` and dialogs, and `PAGES` in `src/app.ts` lists the pages (the sidebar, titles and script tags come from it). Scripts and the stylesheet are linked under `/v/<version>/`, cached for good in a release.

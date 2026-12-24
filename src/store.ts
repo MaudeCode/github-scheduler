@@ -251,6 +251,8 @@ const MIGRATIONS: (string | ((db: Database) => void))[] = [
   `CREATE TABLE IF NOT EXISTS github_usage (
      hour INTEGER NOT NULL, cause TEXT NOT NULL, answer TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (hour, cause, answer)
    ) WITHOUT ROWID;`,
+  // When each snapshot's GitHub read started. Those saved before this are the oldest, so any read replaces them.
+  `ALTER TABLE page_snapshots ADD COLUMN checked_at INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 export type WebhookRow = { secret: string; createdAt: number; deliveredAt: number | null; event: string | null; repository: string | null };
@@ -449,13 +451,17 @@ export class Store {
     this.db.query("UPDATE api_tokens SET token_hash = ? WHERE id = ? AND revoked_at IS NULL").run(hash, id);
   }
 
-  /** Only the signed-in page reads these. Never use a snapshot to answer an API request. */
-  remember(source: string, kind: "runs" | "release", repository: string, answer: unknown): void {
-    this.db.query(`INSERT INTO page_snapshots (kind, repository, source, answer)
-      SELECT ?, ?, ?, ? WHERE ? = 'runs' OR EXISTS (SELECT 1 FROM release_repositories WHERE repository = ?)
-      ON CONFLICT (kind, repository) DO UPDATE SET source = excluded.source, answer = excluded.answer
-      WHERE source != excluded.source OR answer != excluded.answer`)
-      .run(kind, repository, source, JSON.stringify(answer), kind, repository);
+  /**
+   * Save an answer over one whose GitHub read (`checkedAt`) started earlier. Reads can finish out of order.
+   * Only the signed-in page reads these. Never use a snapshot to answer an API request.
+   */
+  // ponytail: trusts the wall clock; if it is set back, saved answers stay until it passes them again.
+  remember(source: string, kind: "runs" | "release", repository: string, answer: { checkedAt: string }): void {
+    this.db.query(`INSERT INTO page_snapshots (kind, repository, source, answer, checked_at)
+      SELECT ?, ?, ?, ?, ? WHERE ? = 'runs' OR EXISTS (SELECT 1 FROM release_repositories WHERE repository = ?)
+      ON CONFLICT (kind, repository) DO UPDATE SET source = excluded.source, answer = excluded.answer, checked_at = excluded.checked_at
+      WHERE checked_at < excluded.checked_at`)
+      .run(kind, repository, source, JSON.stringify(answer), Date.parse(answer.checkedAt), kind, repository);
   }
 
   knownRuns(source: string, repository: string) {
