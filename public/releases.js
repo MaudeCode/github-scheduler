@@ -49,13 +49,21 @@ let cutting = "";
  * is the previous run it replaces: still seeing that run is not the new one arriving.
  */
 let promoted = { repository: "", tag: "", until: 0, after: /** @type {number | null} */ (null) };
+/** @typedef {"staging" | "production"} Environment */
+/** The commit just sent to each environment, whose run is awaited in the same way. @type {Record<Environment, typeof promoted>} */
+const deploying = { staging: { ...promoted }, production: { ...promoted } };
+/** Whether GitHub has yet to list the run a start on the chosen repository waits for. @param {typeof promoted} start @param {number | undefined} run the newest run shown */
+const pending = (start, run) => Date.now() < start.until && start.repository === split.selected && (run ?? null) === start.after;
+/** The commit on its way to an environment without a run to show yet. @param {any} v @param {Environment} environment */
+const awaitingDeployment = (v, environment) => (pending(deploying[environment], v?.deployment?.[environment].latestRun?.id) ? deploying[environment].tag : "");
+/** Whether a deployment to an environment is on its way. @param {any} v @param {Environment} environment */
+const deploymentActive = (v, environment) => Boolean(v?.deployment?.[environment].latestRun?.active || awaitingDeployment(v, environment));
 /** The version eligible for public testing. @param {any} v */
 const publicTag = (v) => v?.rebuild?.publicTag ?? v?.latest?.tag;
 /** The promotion run the view shows for the latest release, if any. @param {any} v */
 const promotion = (v) => v?.public?.runs.find((/** @type {any} */ p) => p.tag === publicTag(v)) ?? null;
 /** Whether the submission is still waiting for GitHub to list its run. @param {any} v */
-const awaitingPromotion = (v) =>
-  Date.now() < promoted.until && promoted.repository === split.selected && promoted.tag === publicTag(v) && (promotion(v)?.run.id ?? null) === promoted.after;
+const awaitingPromotion = (v) => promoted.tag === publicTag(v) && pending(promoted, promotion(v)?.run.id);
 /**
  * Whether the page is still waiting on the tag it cut: GitHub can take a moment to list a new tag and to start its
  * runs, and until both show, the view is still the release before it, whose finished runs must not end the wait.
@@ -305,6 +313,30 @@ function renderDetail() {
     return [facts];
   });
 
+  const deployment = v?.deployment;
+  $("d-deployment").hidden = !deployment;
+  const waits = deployment && [awaitingDeployment(v, "staging"), awaitingDeployment(v, "production")];
+  show($("d-deployment"), [repository, deployment, v?.head.sha, v?.htmlUrl, waits, fresh()], () => {
+    if (!deployment) return [];
+    const { facts, fact } = factList();
+    const list = el("ul", undefined, "pick-list flush");
+    for (const environment of /** @type {Environment[]} */ (["staging", "production"])) {
+      const { workflow, deployedSha, latestRun, badge: status } = deployment[environment];
+      const waiting = awaitingDeployment(v, environment);
+      const parts = /** @type {(Node | string)[]} */ ([deployedSha ? externalLink(`${v.htmlUrl}/commit/${deployedSha}`, deployedSha.slice(0, 7)) : "—"]);
+      parts.push(waiting ? el("span", `Waiting for GitHub to start ${waiting.slice(0, 7)}…`, "muted") : badge(status));
+      const sha = environment === "staging" ? v.head.sha : deployment.staging.deployedSha;
+      if (environment === "staging" ? workflow && !deploymentActive(v, environment) : deployment.canPromote && !waiting) {
+        const start = environment === "staging" ? button("Deploy staging", "rocket", () => deploy(environment, sha), "quiet") : button(`Promote ${sha.slice(0, 7)}`, null, () => deploy(environment, sha));
+        start.disabled = !fresh();
+        parts.push(start);
+      }
+      fact(environment === "staging" ? "Staging" : "Production", parts);
+      if (latestRun) list.append(runItem(latestRun).li);
+    }
+    return [...block("Deployment").children, facts, ...(list.childElementCount ? [list] : [])];
+  });
+
   show($("d-commits"), [repository, v?.commits, v?.unreleased, v?.compareUrl, v?.latest, v?.head, v?.mode, cutting, fresh()], () => {
     if (!v) return [...block("Unreleased").children, skeletonList("rows", 3)];
     const rows = el("ol", undefined, "rows");
@@ -366,7 +398,9 @@ function progressOf(v) {
   if (!v) return "";
   const releasing = v.rebuild?.run?.active || v.runs.some((/** @type {any} */ r) => r.active) || v.attempt?.state === "running" || awaiting(v);
   const promoting = promotion(v)?.run.active || awaitingPromotion(v);
-  return releasing && promoting ? "1" : promoting ? "public" : releasing ? "release" : "";
+  const deployments = deploymentActive(v, "staging") || deploymentActive(v, "production");
+  const kinds = [releasing && "release", promoting && "public", deployments && "deployment"].filter((k) => k !== false);
+  return kinds.length > 1 ? "1" : (kinds[0] ?? "");
 }
 
 /** Read one repository's release state and show it. @param {string} repository */
@@ -482,6 +516,27 @@ async function makePublic(repository, tag) {
     await api("POST", "/api/releases/public", { repository, tag });
     notify(`Started the TestFlight submission workflow for ${repository} ${tag}`);
     promoted = { repository, tag, until: Date.now() + AWAIT_RUNS_MS, after };
+  } finally {
+    await refresh();
+  }
+}
+
+/** Start the chosen repository's deployment of a commit: its head to staging, or what staging runs to production. @param {Environment} environment @param {string} sha */
+async function deploy(environment, sha) {
+  const v = view();
+  const repository = split.selected;
+  if (!v || !repository) return;
+  const short = sha.slice(0, 7);
+  const facts = /** @type {[string, (Node | string)[]][]} */ ([["Repository", [repository]], ["Commit", [el("code", sha)]]]);
+  const staging = environment === "staging";
+  const body = staging ? "Starts the staging deployment workflow." : "Starts the production deployment workflow. Production changes when it succeeds.";
+  if (!(await confirmAction({ title: staging ? `Deploy ${short} to staging?` : `Promote ${short} to production?`, facts, body, action: staging ? "Deploy" : `Promote ${short}` }))) return;
+  const after = v.deployment[environment].latestRun?.id ?? null;
+  try {
+    const { deployment } = await api("POST", `/api/releases/${staging ? "staging" : "promote"}`, { repository, sha });
+    notify(staging ? `Started deploying ${short} of ${repository} to staging` : `Started promoting ${short} of ${repository} to production`);
+    // A run already shown, such as one started elsewhere meanwhile, is not waited for.
+    if (deployment.run?.id !== after) deploying[environment] = { repository, tag: sha, until: Date.now() + AWAIT_RUNS_MS, after };
   } finally {
     await refresh();
   }

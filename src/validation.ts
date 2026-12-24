@@ -141,6 +141,8 @@ export function validateToken(
 
 /** A release tag: `v`, a semantic version with an optional prerelease, and no build metadata. */
 const RELEASE_TAG = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?$/;
+/** A commit as a deployment's run title and the deployment routes name it. */
+export const FULL_SHA = /^[0-9a-f]{40}$/;
 const COMMIT = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
 
 type Version = { core: [number, number, number]; pre: string[] };
@@ -232,14 +234,20 @@ export function validatePatchAfterDays(body: unknown): Validation<{ patchAfterDa
   return { ok: false, errors: { patchAfterDays: `Enter a whole number of days from 1 to ${PATCH_AFTER_MAX_DAYS}, or turn it off` } };
 }
 
-/** The repository and version tag a release request names, and what is wrong with them. */
-function releaseTarget(body: unknown, canonicalRepository: (r: string) => string | null, errors: FieldErrors<ReleaseFields>) {
+/** The repository a release or deployment request names, and what is wrong with it. */
+function repositoryTarget(body: unknown, canonicalRepository: (r: string) => string | null, errors: { repository?: string }) {
   const input = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
   const repository = canonicalRepository(text(input.repository));
   if (!repository) errors.repository = "Choose a repository the GitHub App is installed on";
+  return { input, repository: repository! };
+}
+
+/** The repository and version tag a release request names, and what is wrong with them. */
+function releaseTarget(body: unknown, canonicalRepository: (r: string) => string | null, errors: FieldErrors<ReleaseFields>) {
+  const { input, repository } = repositoryTarget(body, canonicalRepository, errors);
   const tag = text(input.tag);
   if (!parseVersion(tag)) errors.tag = "Enter a version tag such as v1.2.3 or v1.2.3-rc.1";
-  return { input, repository: repository!, tag };
+  return { input, repository, tag };
 }
 
 /** The shape of a release request; whether it is the head and a later version is checked against GitHub. */
@@ -258,4 +266,16 @@ export function validatePromotion(body: unknown, canonicalRepository: (r: string
   const { repository, tag } = releaseTarget(body, canonicalRepository, errors);
   if (Object.keys(errors).length) return { ok: false, errors };
   return { ok: true, value: { repository, tag } };
+}
+
+export type DeploymentFields = { repository: string; /** Null when the request leaves the commit to the route. */ sha: string | null };
+
+/** The shape of a staging or promotion request; whether the commit can be deployed is checked against GitHub. */
+export function validateDeployment(body: unknown, canonicalRepository: (r: string) => string | null): Validation<DeploymentFields> {
+  const errors: FieldErrors<DeploymentFields> = {};
+  const { input, repository } = repositoryTarget(body, canonicalRepository, errors);
+  const sha = input.sha === undefined || input.sha === null ? null : text(input.sha).toLowerCase();
+  if (sha !== null && !FULL_SHA.test(sha)) errors.sha = "Send the full 40-character commit SHA, or leave it out";
+  if (Object.keys(errors).length) return { ok: false, errors };
+  return { ok: true, value: { repository, sha } };
 }

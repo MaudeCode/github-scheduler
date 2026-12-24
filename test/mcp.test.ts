@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { MINUTE, OPERATOR_TOKEN, REPOS, harness, type Harness } from "./harness";
-import { REBUILD_RELEASE, TESTFLIGHT_PUBLIC } from "../src/fake-github";
+import { DEPLOY_STAGING, PROMOTE_PRODUCTION, REBUILD_RELEASE, TESTFLIGHT_PUBLIC } from "../src/fake-github";
 
 let h: Harness;
 const clients: Client[] = [];
@@ -38,6 +38,8 @@ const TOOLS: Record<string, "read" | "destructive" | undefined> = {
   cut_release: undefined,
   rebuild_release: undefined,
   make_release_public: undefined,
+  deploy_staging: undefined,
+  promote_release: undefined,
   list_release_repositories: "read",
   add_release_repository: undefined,
 };
@@ -175,6 +177,19 @@ describe("the current protocol", () => {
     expect(promotion).toEqual({ workflow: "testflight-public.yml", runs: [] });
     expect((await tool(client, "make_release_public", { repository: REPOS[0], tag: latest.tag })).json().promotion.tag).toBe("v1.0.0");
     expect((await tool(client, "get_release", { repository: REPOS[0] })).json().public.runs).toMatchObject([{ tag: "v1.0.0", state: "queued" }]);
+  });
+
+  test("deploy_staging and promote_release take the head to staging and what staging runs to production, as get_release shows", async () => {
+    h = harness();
+    h.fake.setWorkflows(REPOS[0], [DEPLOY_STAGING, PROMOTE_PRODUCTION]);
+    const client = await connect((await issue({ release: true })).secret);
+    const deployment = async () => (await tool(client, "get_release", { repository: REPOS[0] })).json().deployment;
+    expect(await deployment()).toMatchObject({ staging: { deployedSha: null }, canPromote: false });
+    const { sha, run } = (await tool(client, "deploy_staging", { repository: REPOS[0] })).json().deployment;
+    h.fake.completeRun(run.id);
+    expect(await deployment()).toMatchObject({ staging: { deployedSha: sha }, canPromote: true });
+    expect((await tool(client, "promote_release", { repository: REPOS[0] })).json().deployment).toMatchObject({ environment: "production", sha });
+    expect(await deployment()).toMatchObject({ production: { latestRun: { title: `Promote Production ${sha}`, active: true } }, canPromote: false });
   });
 
   test("the release list tools put a repository on the Releases page with its automatic patch days", async () => {

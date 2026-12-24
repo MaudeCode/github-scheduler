@@ -1,13 +1,13 @@
 import type { CowtailConfig } from "./config";
 import type { Logger } from "./log";
-import type { StoreOutcome } from "./store";
+import type { Outcome } from "./store";
 
 const TIMEOUT_MS = 10_000;
 
 type Item = { kind: "failure" | "question" | "fyi"; urgency: "today" | "whenever"; title: string; body?: string };
 
 /** What Cowtail shows for each outcome. */
-function item(o: StoreOutcome): Item {
+function item(o: Outcome): Item {
   switch (o.type) {
     case "dispatch_failed":
       return { kind: "failure", urgency: "today", title: `${o.schedule} did not start`, body: o.error ?? `The dispatch was ${o.state === "rejected" ? "rejected" : "not sent"}.` };
@@ -17,6 +17,9 @@ function item(o: StoreOutcome): Item {
       return { kind: "fyi", urgency: "whenever", title: o.count === 1 ? `${o.schedule} missed a run` : `${o.schedule} missed ${o.count} runs` };
     case "run_failed":
       return { kind: "failure", urgency: "today", title: `${o.schedule} ${o.conclusion ?? "failed"}` };
+    case "deployment_failed":
+      // The run's title names the commit in full; its first seven characters are what a person reads.
+      return { kind: "failure", urgency: "today", title: `${o.repository.split("/")[1]}: ${o.title.replace(/[0-9a-f]{40}$/, (sha) => sha.slice(0, 7))} ${o.conclusion ?? "failed"}` };
   }
 }
 
@@ -32,24 +35,26 @@ export class CowtailNotifier {
   ) {}
 
   /** The request for one outcome. */
-  private request(o: StoreOutcome): { url: string; init: RequestInit } {
+  private request(o: Outcome): { url: string; init: RequestInit } {
     const { publicUrl } = this.config;
     const links: { label: string; url: string }[] = [];
-    if (o.type === "run_failed" && o.htmlUrl) links.push({ label: "Run on GitHub", url: o.htmlUrl });
+    if ((o.type === "run_failed" || o.type === "deployment_failed") && o.htmlUrl) links.push({ label: "Run on GitHub", url: o.htmlUrl });
     if (publicUrl) {
       links.push(
-        o.type === "needs_review"
+        o.type === "deployment_failed"
+          ? { label: "Releases", url: `${publicUrl}/releases?${new URLSearchParams({ repository: o.repository })}` }
+          : o.type === "needs_review"
           ? { label: "History", url: `${publicUrl}/history?schedule=${o.scheduleId}` }
           : { label: "Schedule", url: `${publicUrl}/?schedule=${o.scheduleId}` },
       );
     }
     // Retries of one occurrence collapse into one item; the other outcomes happen once per attempt or occurrence.
-    const key = o.type === "dispatch_failed" || o.type === "missed" ? o.occurrenceId : o.attemptId;
+    const key = o.type === "dispatch_failed" || o.type === "missed" ? o.occurrenceId : o.type === "deployment_failed" ? o.runId : o.attemptId;
     const body = {
       ...item(o),
       links,
       dedupeKey: `github-scheduler:${o.type}:${key}`,
-      context: { repository: o.repository, workflow: o.workflow, schedule: o.schedule },
+      context: { repository: o.repository, workflow: o.workflow, ...("schedule" in o && { schedule: o.schedule }) },
     };
     return {
       url: `${this.config.url}/api/items`,
@@ -63,8 +68,8 @@ export class CowtailNotifier {
     };
   }
 
-  notify = (o: StoreOutcome): void => {
-    const fields = { type: o.type, scheduleId: o.scheduleId };
+  notify = (o: Outcome): void => {
+    const fields = { type: o.type, ...("scheduleId" in o ? { scheduleId: o.scheduleId } : { runId: o.runId }) };
     let sent: Promise<Response>;
     try {
       const { url, init } = this.request(o);

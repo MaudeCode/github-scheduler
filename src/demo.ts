@@ -13,7 +13,8 @@ const DAY = 24 * HOUR;
  * - Schedules: one daily, one hourly, one weekly, and one paused.
  * - History: dispatches that succeeded, one whose workflow failed, one running now, one GitHub rejected, one whose
  *   outcome is unknown and waits for review, and a skipped occurrence.
- * - Releases: five of the six demo repositories, one of them releasing tag last and one with an automatic patch release.
+ * - Releases: five of the six demo repositories, one of them releasing tag last, one with an automatic patch release and
+ *   two that deploy to staging and production.
  * - Tokens: three, with narrow, release and read-only reach; one of them created a schedule.
  * - Webhook: set up, its last delivery a job starting moments ago.
  */

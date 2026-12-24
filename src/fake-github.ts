@@ -20,6 +20,8 @@ export type FakeRun = {
   status: string;
   conclusion: string | null;
   createdAt: number;
+  /** A deployment that had no credentials: it succeeds with its deploying job skipped. */
+  undeployed?: boolean;
   /** Individual GET results in order. A null slot uses the current run. */
   reads?: (Extract<Fault, { kind: "status" }> | null)[];
 };
@@ -58,6 +60,15 @@ export const TESTFLIGHT_PUBLIC: FakeWorkflow = {
   path: ".github/workflows/testflight-public.yml",
   content: "name: TestFlight Public\nrun-name: TestFlight Public ${{ inputs.tag }}\non:\n  workflow_dispatch:\n    inputs:\n      tag: { required: true, type: string }\n",
 };
+
+const deploys = (name: string, file: string, runName: string, automatic: string): FakeWorkflow => ({
+  name,
+  path: `.github/workflows/${file}`,
+  content: `name: ${name}\nrun-name: ${name} \${{ ${runName} }}\non:\n${automatic}  workflow_dispatch:\n    inputs:\n      sha: { required: true, type: string }\n`,
+});
+/** The hosted deployment workflows, by the same contract: staging deploys each commit CI passes on, production only when dispatched. */
+export const DEPLOY_STAGING = deploys("Deploy Staging", "deploy-staging.yml", "inputs.sha || github.event.workflow_run.head_sha", "  workflow_run: { workflows: [CI], types: [completed], branches: [main] }\n");
+export const PROMOTE_PRODUCTION = deploys("Promote Production", "promote-production.yml", "inputs.sha", "");
 
 /**
  * Local stand-in for the GitHub REST endpoints the scheduler uses: App installation tokens,
@@ -170,7 +181,9 @@ export class FakeGitHub {
    * - `example-org/web`: v2.0.0 is being released right now (its run is in progress for the next 40 seconds).
    * - `example-org/mobile`: its last release run failed, and one commit is unreleased. Making v0.8.0 public on
    *   TestFlight failed, so it is offered again.
-   * - `acme-labs/site`: commits but no release yet, and a run on a branch with a very long name.
+   *   It is hosted too: production runs what staging last deployed, and deploying the commit after it to staging failed.
+   * - `acme-labs/site`: commits but no release yet, and a run on a branch with a very long name. It deploys without
+   *   releases: staging runs its head, and production the commit before, so there is one to promote.
    * Commits follow Conventional Commits, and each release is dated when its run was, by its tagged commit.
    * - `acme-labs/docs`: a comparison beyond the 250-commit limit, and no runs.
    * - `acme-labs/cli`: releases tag last, by dispatching its release workflow; v0.4.0 shipped, and the run for v0.5.0
@@ -184,6 +197,8 @@ export class FakeGitHub {
       this.addRun({ repository, workflow, event, ref, status: "completed", conclusion, createdAt: ago(minutes) });
     const madePublic = (repository: string, tag: string, conclusion: string, minutes: number) =>
       this.addRun({ repository, workflow: "testflight-public.yml", ref: "main", inputs: { tag }, status: "completed", conclusion, createdAt: ago(minutes) });
+    const deployed = (repository: string, workflow: string, sha: string, conclusion: string, minutes: number) =>
+      this.addRun({ repository, workflow, event: workflow === "deploy-staging.yml" ? "workflow_run" : "workflow_dispatch", ref: "main", inputs: { sha }, status: "completed", conclusion, createdAt: ago(minutes) });
     for (const r of DEMO_REPOSITORIES) {
       this.setWorkflows(r, DEMO_WORKFLOWS);
       this.setRefs(r, { defaultBranch: "main", branches: ["main", "develop"], tags: [] });
@@ -209,6 +224,11 @@ export class FakeGitHub {
     this.setRefs(web, { defaultBranch: "main", branches: ["main"], tags: ["v1.9.0", "v2.0.0"] });
     this.addRun({ repository: web, workflow: "release.yml", event: "push", ref: "v2.0.0", status: "in_progress", conclusion: null, createdAt: this.now() - 20_000 });
     done(web, "ci.yml", "push", "main", "success", 30);
+    this.setWorkflows(web, [...DEMO_WORKFLOWS, DEPLOY_STAGING, PROMOTE_PRODUCTION]);
+    const live = this.head(web).sha;
+    deployed(web, "deploy-staging.yml", live, "success", 6 * 60);
+    deployed(web, "promote-production.yml", live, "success", 5 * 60);
+    deployed(web, "deploy-staging.yml", this.commit(web, "fix: load the dashboard fonts once", ago(28)), "failure", 26);
 
     headAt(mobile, 5 * 24 * 60);
     this.setRefs(mobile, { defaultBranch: "main", branches: ["main"], tags: ["v0.8.0"] });
@@ -217,8 +237,12 @@ export class FakeGitHub {
     madePublic(mobile, "v0.8.0", "failure", 4 * 24 * 60);
     this.commit(mobile, "chore: bump the base image", ago(26 * 60));
 
-    this.commit(site, "feat: add the pricing page", ago(4 * 60));
-    this.commit(site, "fix: tighten the hero copy", ago(3 * 60));
+    const pricing = this.commit(site, "feat: add the pricing page", ago(4 * 60));
+    const hero = this.commit(site, "fix: tighten the hero copy", ago(3 * 60));
+    this.setWorkflows(site, [...DEMO_WORKFLOWS, DEPLOY_STAGING, PROMOTE_PRODUCTION]);
+    deployed(site, "deploy-staging.yml", pricing, "success", 3 * 60 + 50);
+    deployed(site, "promote-production.yml", pricing, "success", 3 * 60 + 30);
+    deployed(site, "deploy-staging.yml", hero, "success", 2 * 60 + 50);
     // Open retry-demo, refresh and retry to see a temporary read failure without dispatching.
     const retry = done(site, "ci.yml", "push", "retry-demo", "failure", 24 * 60);
     retry.reads = [null, this.runUnavailable()];
@@ -369,7 +393,9 @@ export class FakeGitHub {
   private runName(run: FakeRun): string | null {
     const content = this.workflowOf(run)?.content;
     const name = content ? (Bun.YAML.parse(content) as { "run-name"?: unknown } | null)?.["run-name"] : undefined;
-    return typeof name === "string" ? name.replace("${{ inputs.rebuild && 'Rebuild' || 'Release' }}", String(run.inputs.rebuild) === "true" ? "Rebuild" : "Release").replace(/\$\{\{\s*inputs\.(\w+)\s*\}\}/g, (_, key: string) => String(run.inputs[key] ?? "")) : null;
+    return typeof name === "string" ? name.replace("${{ inputs.rebuild && 'Rebuild' || 'Release' }}", String(run.inputs.rebuild) === "true" ? "Rebuild" : "Release")
+      // A staging run CI started carries its commit in the same input, in place of the event that started it.
+      .replace(/\$\{\{\s*inputs\.(\w+)(?: \|\| [\w.]+)?\s*\}\}/g, (_, key: string) => String(run.inputs[key] ?? "")) : null;
   }
 
   private reposOf(installation: number): string[] {
@@ -433,16 +459,21 @@ export class FakeGitHub {
     return { id, run_id: run.id, name: "build", status, conclusion, started_at: status === "queued" ? null : at(0), completed_at: done ? at(60_000) : null, html_url: `${this.web}/${run.repository}/actions/runs/${run.id}/job/${id}`, steps };
   }
 
-  /** A run's jobs: `build`, which follows the run, and `lint` (ID `run.id * 10 + 2`), which is quick and passes. */
+  /**
+   * A run's jobs: `build`, which follows the run, and `lint` (ID `run.id * 10 + 2`), which is quick and passes. A
+   * deployment's are its deploying job, named after its workflow, and its check of the commit.
+   */
   private jobs(run: FakeRun) {
-    const build = this.job(run);
+    const workflow = this.workflowOf(run);
+    const deploying = [DEPLOY_STAGING.path, PROMOTE_PRODUCTION.path].includes(workflow?.path ?? "");
+    const build = { ...this.job(run), ...(deploying && { name: workflow!.name }), ...(run.undeployed && { conclusion: "skipped", steps: [] }) };
     const started = build.status !== "queued";
     const at = (ms: number) => new Date(run.createdAt + ms).toISOString();
     const step = (number: number, name: string) => ({ number, name, status: "completed", conclusion: "success", started_at: at(number * 1000), completed_at: at(number * 2000) });
     const lint = {
       ...build,
       id: run.id * 10 + 2,
-      name: "lint",
+      name: deploying ? "Check commit" : "lint",
       status: started ? "completed" : "queued",
       conclusion: started ? "success" : null,
       completed_at: started ? at(15_000) : null,
