@@ -1,4 +1,5 @@
-import { createHmac } from "node:crypto";
+import { SQL } from "bun";
+import { createHmac, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +12,26 @@ import { Logger } from "../src/log";
 export const OPERATOR_TOKEN = "op-token-0123456789abcdef";
 export const REPOS: [string, string] = ["example-org/api", "example-org/web"];
 export const MINUTE = 60_000;
+
+/** The Postgres server every harness gets a database of its own on, as a user who may create them; unset, each has an SQLite file. */
+export const POSTGRES = process.env.TEST_DATABASE_URL;
+
+/** Run one statement on that server. */
+export async function onServer(statement: string): Promise<void> {
+  const server = new SQL(POSTGRES!, { adapter: "postgres", max: 1 });
+  try {
+    await server.unsafe(statement);
+  } finally {
+    await server.close();
+  }
+}
+
+/** An empty Postgres database. */
+export async function emptyDatabase() {
+  const name = `pipeline_test_${randomBytes(6).toString("hex")}`;
+  await onServer(`CREATE DATABASE ${name}`);
+  return { url: Object.assign(new URL(POSTGRES!), { pathname: `/${name}` }).href, drop: () => onServer(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`) };
+}
 
 /** Deterministic clock shared by the app and the fake GitHub API. */
 export class Clock {
@@ -30,12 +51,13 @@ export class Clock {
 export type Harness = Awaited<ReturnType<typeof harness>>;
 
 /** A disposable database, a fake GitHub API, and a running app wired to both. */
-export async function harness(opts: { start?: string; realTime?: boolean; repositories?: string[]; env?: Record<string, string>; /** Use the demo world (`FakeGitHub.demo`) and its Releases list. */ demo?: boolean; /** Reaches Cowtail. */ fetch?: typeof fetch } = {}) {
+export async function harness(opts: { start?: string; realTime?: boolean; repositories?: string[]; env?: Record<string, string>; /** Use the demo world (`FakeGitHub.demo`) and its Releases list. */ demo?: boolean; /** Reaches Cowtail. */ fetch?: typeof fetch; /** Always SQLite, for what is about a database of an earlier release. */ sqlite?: boolean } = {}) {
   const clock = new Clock(opts.start ?? "2026-11-02T12:00:00Z");
   const now = opts.realTime ? Date.now : clock.now;
   const repositories = opts.repositories ?? REPOS;
   const fake = opts.demo ? FakeGitHub.demo(now) : FakeGitHub.start(repositories, now);
   const dir = mkdtempSync(join(tmpdir(), "ghs-test-"));
+  const postgres = POSTGRES && !opts.sqlite ? await emptyDatabase() : null;
   const logs: string[] = [];
   const env = {
     OPERATOR_TOKEN,
@@ -43,6 +65,7 @@ export async function harness(opts: { start?: string; realTime?: boolean; reposi
     GITHUB_APP_PRIVATE_KEY: fake.privateKeyPem,
     GITHUB_API_URL: fake.url,
     DATA_DIR: dir,
+    ...(postgres && { DATABASE_URL: postgres.url }),
     DISPATCH_TIMEOUT_SECONDS: "0.3",
     COOKIE_SECURE: "false",
     ...opts.env,
@@ -85,9 +108,14 @@ export async function harness(opts: { start?: string; realTime?: boolean; reposi
     },
     call,
     /** Run SQL on the app's database as it stands, while the app has nothing of its own running. */
-    sql: async (text: string, ...values: unknown[]): Promise<any[]> => [...(await app.store.db.unsafe(text, values))],
-    /** Rows the app has written since it opened its database. */
-    writes: async (): Promise<number> => (await app.store.db.unsafe("SELECT total_changes() AS n"))[0].n,
+    sql: async (text: string, ...values: unknown[]): Promise<any[]> => [...(await app.store.query(text, values))],
+    /** Differs once anything has been written to the database. */
+    async writes(): Promise<unknown> {
+      if (!postgres) return (await app.store.query("SELECT total_changes() AS n", []))[0]!.n;
+      const tables = await app.store.query("SELECT tablename AS name FROM pg_tables WHERE schemaname = 'public'", []);
+      // The transaction that wrote each row, which an update to the same values changes too.
+      return app.store.query(tables.map(({ name }) => `SELECT '${name}' AS name, COUNT(*) AS n, MAX(xmin::text::bigint) AS last FROM ${name}`).join(" UNION ALL ") + " ORDER BY name", []).then((rows) => JSON.stringify([...rows]));
+    },
     tick: () => app.tick(),
     async createSchedule(fields: Record<string, unknown> = {}) {
       const res = await call("POST", "/api/schedules", {
@@ -108,6 +136,7 @@ export async function harness(opts: { start?: string; realTime?: boolean; reposi
     },
     async cleanup() {
       for (const a of apps) await a.close().catch(() => {});
+      await postgres?.drop();
       fake.stop();
       rmSync(dir, { recursive: true, force: true });
     },

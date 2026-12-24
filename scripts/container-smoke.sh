@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs IMAGE in fake-GitHub mode with a mounted data directory and checks readiness, the reported
 # version, an authenticated API call, a manual dispatch, the MCP endpoint, and that the database
-# lands on the mount.
+# lands on the mount. Run by with-postgres.sh, it uses that Postgres, and nothing lands there.
 set -euo pipefail
 image="$1"
 version="$2"
@@ -9,6 +9,11 @@ token=smoke-operator-token-0123456789
 data="$(mktemp -d)"
 chmod 777 "$data"
 name="pipeline-smoke-$$"
+database=()
+if [[ -n "${CONTAINER_DATABASE_URL:-}" ]]; then
+  printf '%s\n' "$CONTAINER_DATABASE_URL" > "$data/database-url"
+  database=(-e DATABASE_URL_FILE=/data/database-url)
+fi
 cleanup() {
   status=$?
   if (( status != 0 )); then docker logs "$name" 2>&1 | tail -50 || true; fi
@@ -17,7 +22,7 @@ cleanup() {
 }
 trap cleanup EXIT
 docker run -d --name "$name" -p 127.0.0.1:18080:8080 -v "$data:/data" \
-  -e FAKE_GITHUB=1 -e OPERATOR_TOKEN="$token" -e COOKIE_SECURE=false "$image" >/dev/null
+  -e FAKE_GITHUB=1 -e OPERATOR_TOKEN="$token" -e COOKIE_SECURE=false ${database[@]+"${database[@]}"} "$image" >/dev/null
 for _ in $(seq 30); do curl -fsS http://127.0.0.1:18080/readyz >/dev/null 2>&1 && break; sleep 1; done
 ready="$(curl -fsS http://127.0.0.1:18080/readyz)"
 echo "$ready"
@@ -31,5 +36,5 @@ state="$("${api[@]}" -X POST "http://127.0.0.1:18080/api/schedules/$(cat "$data/
 tools="$("${api[@]}" -H "Accept: application/json, text/event-stream" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
   http://127.0.0.1:18080/mcp | sed -n 's/^data: //p' | jq -r '.result.tools[].name')"
 grep -qx create_schedule <<<"$tools" || { echo "MCP listed: $tools" >&2; exit 1; }
-test -s "$data/scheduler.sqlite"
+if (( ${#database[@]} )); then test ! -e "$data/scheduler.sqlite"; else test -s "$data/scheduler.sqlite"; fi
 echo "Smoke test passed for $image ($version)"

@@ -1,7 +1,6 @@
-import { SQL } from "bun";
+import type { SQL } from "bun";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import type { Database, Raw, Rows } from "./database";
 import type { Answer, Cause } from "./github";
 
 export type ScheduleFields = {
@@ -193,7 +192,11 @@ async function renameRepeatedTokenNames(sql: SQL): Promise<void> {
   }
 }
 
-/** Schema changes in order, as SQL or a function; user_version counts how many have run. */
+/**
+ * Schema changes in order, as SQL or a function; the database records how many it has had. The first 18 are SQLite's
+ * alone, and a Postgres database starts from what they make (its `baseline`). A later one runs on both, and adds: the
+ * release before it goes on using the database while an update rolls out.
+ */
 const MIGRATIONS: (string | ((sql: SQL) => Promise<void>))[] = [
   SCHEMA,
   // UI sessions survive restarts. Only a hash of the cookie value is stored.
@@ -294,18 +297,16 @@ export type CatchUp = {
 export type WebhookRow = { secret: string; createdAt: number; deliveredAt: number | null; event: string | null; repository: string | null; catchUp: CatchUp | null };
 
 const SCHEDULE_SELECT = `SELECT s.id, s.name, s.repository, s.workflow, s.ref, s.inputs, s.cron, s.timezone, s.enabled,
-  s.cursor_at AS cursorAt, s.next_run_at AS nextRunAt, s.created_at AS createdAt, s.updated_at AS updatedAt,
-  s.created_by_token_id AS createdByTokenId, t.name AS creatorName, t.revoked_at AS creatorRevokedAt
+  s.cursor_at AS "cursorAt", s.next_run_at AS "nextRunAt", s.created_at AS "createdAt", s.updated_at AS "updatedAt",
+  s.created_by_token_id AS "createdByTokenId", t.name AS "creatorName", t.revoked_at AS "creatorRevokedAt"
   FROM schedules s LEFT JOIN api_tokens t ON t.id = s.created_by_token_id`;
-const TOKEN_COLUMNS = `id, name, permissions, repositories, limits, created_at AS createdAt, last_used_at AS lastUsedAt`;
-const OCCURRENCE_COLUMNS = `o.id, o.schedule_id AS scheduleId, s.name AS scheduleName, s.repository, o.kind, o.scheduled_at AS scheduledAt,
-  o.status, o.retry_at AS retryAt, o.created_at AS createdAt`;
-const ATTEMPT_COLUMNS = `a.id, a.occurrence_id AS occurrenceId, a.state, a.request, a.created_at AS createdAt,
-  a.finished_at AS finishedAt, a.http_status AS httpStatus, a.error, a.run_id AS runId, a.run_url AS runUrl,
-  a.html_url AS htmlUrl, a.workflow_status AS workflowStatus, a.workflow_conclusion AS workflowConclusion,
-  a.workflow_checked_at AS workflowCheckedAt, a.reconcile_count AS reconcileCount, a.reconciled_at AS reconciledAt`;
-
-type Raw = Record<string, unknown>;
+const TOKEN_COLUMNS = `id, name, permissions, repositories, limits, created_at AS "createdAt", last_used_at AS "lastUsedAt"`;
+const OCCURRENCE_COLUMNS = `o.id, o.schedule_id AS "scheduleId", s.name AS "scheduleName", s.repository, o.kind, o.scheduled_at AS "scheduledAt",
+  o.status, o.retry_at AS "retryAt", o.created_at AS "createdAt"`;
+const ATTEMPT_COLUMNS = `a.id, a.occurrence_id AS "occurrenceId", a.state, a.request, a.created_at AS "createdAt",
+  a.finished_at AS "finishedAt", a.http_status AS "httpStatus", a.error, a.run_id AS "runId", a.run_url AS "runUrl",
+  a.html_url AS "htmlUrl", a.workflow_status AS "workflowStatus", a.workflow_conclusion AS "workflowConclusion",
+  a.workflow_checked_at AS "workflowCheckedAt", a.reconcile_count AS "reconcileCount", a.reconciled_at AS "reconciledAt"`;
 
 /** What a page shows of a token: itself, and its name on the schedules it created. */
 const TOKEN_AND_CREATOR: Change[] = [{ resource: "tokens" }, { resource: "schedules" }];
@@ -326,7 +327,7 @@ function token(raw: Raw): TokenRow {
     limits: JSON.parse(raw.limits as string),
   };
 }
-const DEPLOYMENT_COLUMNS = "id, repository, workflow, title, run_id AS runId, after_run AS afterRun, created_at AS createdAt";
+const DEPLOYMENT_COLUMNS = `id, repository, workflow, title, run_id AS "runId", after_run AS "afterRun", created_at AS "createdAt"`;
 
 function attempt(raw: Raw): AttemptRow {
   return { ...(raw as AttemptRow), request: JSON.parse(raw.request as string) };
@@ -352,71 +353,57 @@ const UNREAD = "null";
 
 /** How many of the log's entries are kept. A page that last heard of an older one reads everything. */
 export const CHANGES_KEPT = 10_000;
-/** How long to wait for another process to let go of the database, and how often to try. */
-const BUSY_MS = 5_000;
-const BUSY_RETRY_MS = 10;
 
 /** A transaction under way. `open` ends with it, so work it left behind does not take it for its own. */
 type Transaction = { sql: SQL; open: boolean; /** What it changed, each once. */ changes: Map<string, Change>; /** What to tell the listener. */ outcomes: Outcome[] };
 
 /**
- * Persistence through Bun's SQL client, on SQLite. Every state transition that guards against duplicate dispatch is a
+ * Persistence through Bun's SQL client, on SQLite or Postgres. Every state transition that guards against duplicate dispatch is a
  * single guarded write. A write that open pages show enters the change log in its own transaction.
  */
 export class Store {
   /** Hears each outcome once, after its write commits. A throwing listener never fails the write. */
   onOutcome?: (outcome: Outcome) => void;
   private readonly transaction = new AsyncLocalStorage<Transaction>();
-  /** The statement or transaction that has, or waits last for, the connection. */
-  private last: Promise<unknown> = Promise.resolve();
 
   /** Names this database's change log, so its revisions are not compared with another's. */
   database = "";
 
-  private constructor(readonly db: SQL) {}
+  private constructor(private readonly on: Database) {}
 
-  static async open(path: string): Promise<Store> {
-    if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
-    const store = new Store(new SQL({ adapter: "sqlite", filename: path }));
-    // SQLite's own wait for a busy database would hold up everything else this process does; `inTurn` waits instead.
-    for (const pragma of ["busy_timeout = 0", "journal_mode = WAL", "foreign_keys = ON"]) await store.run(`PRAGMA ${pragma}`);
-    await store.locked(async () => {
-      const { user_version } = (await store.get("PRAGMA user_version")) as { user_version: number };
-      const { sql } = store.transaction.getStore()!;
-      for (const migration of MIGRATIONS.slice(user_version)) await (typeof migration === "string" ? sql.unsafe(migration) : migration(sql));
-      await sql.unsafe(`PRAGMA user_version = ${MIGRATIONS.length}`);
-    });
+  static async open(on: Database): Promise<Store> {
+    await on.open();
+    await on.transaction(async (sql) => {
+      let version = await on.version(sql);
+      if (!version && on.baseline) {
+        await sql.unsafe(on.baseline.schema);
+        await on.migrated(sql, (version = on.baseline.version));
+      }
+      // A database a later release has been at has had more than these, and keeps its number.
+      while (version < MIGRATIONS.length) {
+        const migration = MIGRATIONS[version]!;
+        await (typeof migration === "string" ? sql.unsafe(migration) : migration(sql));
+        await on.migrated(sql, ++version);
+      }
+    }, true);
+    const store = new Store(on);
     store.database = ((await store.get("SELECT database FROM change_counter")) as { database: string }).database;
     return store;
   }
 
+  /** The connection to the database, for tests. */
+  get db(): SQL {
+    return this.on.db;
+  }
+
   close(): Promise<void> {
-    return this.inTurn(() => this.db.close());
+    return this.on.close();
   }
 
-  /**
-   * Run `work` once everything before it is done. SQLite has one connection here, and a statement sent to it while a
-   * transaction is open would become part of that transaction, and be undone with it.
-   */
-  private inTurn<T>(work: () => Promise<T>): Promise<T> {
-    const turn = this.last.then(async () => {
-      for (const giveUpAt = performance.now() + BUSY_MS; ; await Bun.sleep(BUSY_RETRY_MS)) {
-        try {
-          return await work();
-        } catch (err) {
-          // Another process has the write lock. Nothing of this was kept, so it can be done again.
-          if (!String((err as { code?: unknown }).code).startsWith("SQLITE_BUSY") || performance.now() > giveUpAt) throw err;
-        }
-      }
-    });
-    this.last = turn.catch(() => {});
-    return turn;
-  }
-
-  /** One statement: part of the caller's transaction, or in turn on its own. */
-  private async query(text: string, values: unknown[]): Promise<Raw[] & { count: number }> {
+  /** One statement: part of the caller's transaction, or on its own. */
+  query(text: string, values: unknown[]): Promise<Rows> {
     const tx = this.transaction.getStore();
-    return tx?.open ? await tx.sql.unsafe(text, values) : await this.inTurn(async () => await this.db.unsafe(text, values));
+    return tx?.open ? this.on.send(tx.sql, text, values) : this.on.statement(text, values);
   }
 
   private async all(text: string, ...values: unknown[]): Promise<Raw[]> {
@@ -434,11 +421,11 @@ export class Store {
 
   /**
    * Run `fn` in a transaction holding the database's write lock, so concurrent ticks and processes serialize. Called
-   * inside another, it is part of that one. Everything else waits meanwhile, so `fn` asks nothing of the network.
+   * inside another, it is part of that one. Other writes wait meanwhile, so `fn` asks nothing of the network.
    */
   async locked<T>(fn: () => Promise<T>): Promise<T> {
     if (this.transaction.getStore()?.open) return fn();
-    const { result, outcomes } = await this.inTurn(() => this.db.begin("immediate", async (sql) => {
+    const { result, outcomes } = await this.on.transaction(async (sql) => {
       const tx: Transaction = { sql, open: true, changes: new Map(), outcomes: [] };
       try {
         return await this.transaction.run(tx, async () => {
@@ -449,7 +436,7 @@ export class Store {
       } finally {
         tx.open = false;
       }
-    }));
+    });
     for (const outcome of outcomes) this.tell(outcome);
     return result;
   }
@@ -505,7 +492,7 @@ export class Store {
   async addUsage(rows: Iterable<UsageRow>, keepSince: number): Promise<void> {
     await this.locked(async () => {
       for (const { hour, cause, answer, n } of rows) {
-        await this.run("INSERT INTO github_usage (hour, cause, answer, n) VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET n = n + excluded.n", hour, cause, answer, n);
+        await this.run("INSERT INTO github_usage (hour, cause, answer, n) VALUES (?, ?, ?, ?) ON CONFLICT (hour, cause, answer) DO UPDATE SET n = github_usage.n + excluded.n", hour, cause, answer, n);
       }
       await this.run("DELETE FROM github_usage WHERE hour < ?", keepSince);
     });
@@ -586,7 +573,7 @@ export class Store {
    * after the mark it answers. Usually it is just `now`.
    */
   async readStart(kind: SavedKind, repository: string, now: number): Promise<number> {
-    const row = await this.get("SELECT MAX(checked_at, marked_at + 1) AS after FROM page_snapshots WHERE kind = ? AND repository = ?", kind, repository) as { after: number } | null;
+    const row = await this.get(`SELECT ${this.on.greatest}(checked_at, marked_at + 1) AS after FROM page_snapshots WHERE kind = ? AND repository = ?`, kind, repository) as { after: number } | null;
     return Math.max(now, row?.after ?? 0);
   }
 
@@ -597,11 +584,12 @@ export class Store {
    */
   async remember(source: string, kind: SavedKind, repository: string, answer: { checkedAt: string }, { active, outdated }: { active: boolean; outdated: boolean }): Promise<void> {
     const checkedAt = Date.parse(answer.checkedAt);
-    await this.run(`INSERT INTO page_snapshots (kind, repository, source, answer, checked_at, active, marked_at)
-      SELECT ?, ?, ?, ?, ?, ?, ? WHERE ? = 'runs' OR EXISTS (SELECT 1 FROM release_repositories WHERE repository = ?)
+    // In a transaction, so the repository does not leave the page between its being looked for and the answer's being saved.
+    await this.locked(() => this.run(`INSERT INTO page_snapshots (kind, repository, source, answer, checked_at, active, marked_at)
+      SELECT ?, ?, ?, ?, CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT) WHERE ? = 'runs' OR EXISTS (SELECT 1 FROM release_repositories WHERE repository = ?)
       ON CONFLICT (kind, repository) DO UPDATE SET source = excluded.source, answer = excluded.answer, checked_at = excluded.checked_at,
-        active = excluded.active, marked_at = MAX(marked_at, excluded.marked_at)
-      WHERE checked_at <= excluded.checked_at`, kind, repository, source, JSON.stringify(answer), checkedAt, active ? 1 : 0, outdated ? checkedAt : 0, kind, repository);
+        active = excluded.active, marked_at = ${this.on.greatest}(page_snapshots.marked_at, excluded.marked_at)
+      WHERE page_snapshots.checked_at <= excluded.checked_at`, kind, repository, source, JSON.stringify(answer), checkedAt, active ? 1 : 0, outdated ? checkedAt : 0, kind, repository));
   }
 
   /**
@@ -612,7 +600,7 @@ export class Store {
     await this.locked(async () => {
       if (kinds.includes("release")) await this.run(`INSERT INTO page_snapshots (kind, repository, source, answer)
         SELECT 'release', repository, ?, ? FROM release_repositories WHERE repository = ? ON CONFLICT DO NOTHING`, source, UNREAD, repository);
-      await this.run("UPDATE page_snapshots SET marked_at = MAX(?, checked_at, marked_at + 1) WHERE repository = ? AND kind IN (SELECT value FROM json_each(?))", now, repository, JSON.stringify(kinds));
+      await this.run(`UPDATE page_snapshots SET marked_at = ${this.on.greatest}(?, checked_at, marked_at + 1) WHERE repository = ? AND kind IN (SELECT value FROM ${this.on.entries("?")})`, now, repository, JSON.stringify(kinds));
     });
   }
 
@@ -633,7 +621,7 @@ export class Store {
 
   /** A saved answer that may stand for reading GitHub: nothing marked it since, and it is young enough, `idleMs` with nothing in it running. */
   async currentAnswer(source: string, kind: SavedKind, repository: string, now: number, idleMs: number): Promise<unknown> {
-    const row = await this.get("SELECT answer, checked_at AS checkedAt, active FROM page_snapshots WHERE kind = ? AND repository = ? AND source = ? AND checked_at > marked_at", kind, repository, source) as { answer: string; checkedAt: number; active: number } | null;
+    const row = await this.get(`SELECT answer, checked_at AS "checkedAt", active FROM page_snapshots WHERE kind = ? AND repository = ? AND source = ? AND checked_at > marked_at`, kind, repository, source) as { answer: string; checkedAt: number; active: number } | null;
     // Dated further ahead than its lifetime, it was read before the clock was set back, and its age is unknown.
     return row && Math.abs(now - row.checkedAt) < (row.active ? ACTIVE_ANSWER_MS : idleMs) ? JSON.parse(row.answer) : null;
   }
@@ -641,7 +629,7 @@ export class Store {
   /** The saved run lists, however old: one repository's, or those of every repository `rememberAllRuns` named. */
   async savedRuns(source: string, repository: string): Promise<unknown[]> {
     const rows = await this.all(`SELECT answer FROM page_snapshots WHERE kind = 'runs' AND source = ?1 AND repository <> '' AND (repository = ?2 OR (?2 = '' AND repository IN (
-        SELECT value FROM page_snapshots a, json_each(a.answer) WHERE a.kind = 'runs' AND a.repository = '' AND a.source = ?1)))`, source, repository) as { answer: string }[];
+        SELECT value FROM page_snapshots a, ${this.on.entries("a.answer")} WHERE a.kind = 'runs' AND a.repository = '' AND a.source = ?1)))`, source, repository) as { answer: string }[];
     return rows.map((row) => JSON.parse(row.answer));
   }
 
@@ -649,7 +637,7 @@ export class Store {
   async rememberAllRuns(source: string, repositories: string[]): Promise<void> {
     await this.run(`INSERT INTO page_snapshots (kind, repository, source, answer) VALUES ('runs', '', ?, ?)
       ON CONFLICT (kind, repository) DO UPDATE SET source = excluded.source, answer = excluded.answer
-      WHERE source <> excluded.source OR answer <> excluded.answer`, source, JSON.stringify(repositories));
+      WHERE page_snapshots.source <> excluded.source OR page_snapshots.answer <> excluded.answer`, source, JSON.stringify(repositories));
   }
 
   /** A repository's saved release view, however old; null without one. */
@@ -678,7 +666,8 @@ export class Store {
   /** Save an answer that cannot change, for a repository on the Releases page, in place of the oldest past the limit. */
   async keepFixed(source: string, kind: FixedKind, repository: string, key: string, answer: unknown): Promise<void> {
     await this.locked(async () => {
-      await this.run(`INSERT OR REPLACE INTO fixed_answers (repository, kind, key, source, answer)
+      await this.run("DELETE FROM fixed_answers WHERE repository = ? AND kind = ? AND key = ?", repository, kind, key);
+      await this.run(`INSERT INTO fixed_answers (repository, kind, key, source, answer)
         SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM release_repositories WHERE repository = ?1)`, repository, kind, key, source, JSON.stringify(answer));
       await this.run(`DELETE FROM fixed_answers WHERE repository = ?1 AND kind = ?2 AND id NOT IN (
         SELECT id FROM fixed_answers WHERE repository = ?1 AND kind = ?2 ORDER BY id DESC LIMIT ?3)`, repository, kind, FIXED_KEPT);
@@ -739,7 +728,7 @@ export class Store {
 
   /** The webhook's secret, its last delivery and the last catch-up; null while it is off. */
   async getWebhook(): Promise<WebhookRow | null> {
-    const row = await this.get("SELECT secret, created_at AS createdAt, delivered_at AS deliveredAt, event, repository, catch_up AS catchUp FROM webhook") as Raw | null;
+    const row = await this.get(`SELECT secret, created_at AS "createdAt", delivered_at AS "deliveredAt", event, repository, catch_up AS "catchUp" FROM webhook`) as Raw | null;
     return row && ({ ...row, catchUp: JSON.parse((row.catchUp as string | null) ?? "null") } as WebhookRow);
   }
 
@@ -754,7 +743,10 @@ export class Store {
 
   /** A new secret replaces the old one, and with it the record of deliveries signed by the old one. */
   async setWebhookSecret(secret: string, now: number): Promise<void> {
-    await this.write([{ resource: "webhook" }], "INSERT OR REPLACE INTO webhook (id, secret, created_at) VALUES (1, ?, ?)", secret, now);
+    await this.locked(async () => {
+      await this.deleteWebhook();
+      await this.write([{ resource: "webhook" }], "INSERT INTO webhook (id, secret, created_at) VALUES (1, ?, ?)", secret, now);
+    });
   }
 
   async recordDelivery(event: string, repository: string | null, now: number): Promise<void> {
@@ -873,7 +865,7 @@ export class Store {
     });
   }
 
-  /** Record the dispatch outcome. A retryable outcome hands the occurrence back for a later attempt. */
+  /** Record the dispatch outcome. A retryable outcome hands the occurrence back for a later attempt, unless it has had one. Recording it twice changes nothing. */
   async finishAttempt(attemptId: number, outcome: AttemptOutcome, now: number): Promise<void> {
     await this.locked(async () => {
       const finished = await this.run(
@@ -882,7 +874,8 @@ export class Store {
         outcome.state, outcome.httpStatus ?? null, outcome.error ?? null, outcome.runId ?? null, outcome.runUrl ?? null, outcome.htmlUrl ?? null, now, attemptId,
       );
       if (outcome.retryAt !== undefined) {
-        await this.run("UPDATE occurrences SET status = 'claimed', retry_at = ? WHERE id = (SELECT occurrence_id FROM attempts WHERE id = ?)", outcome.retryAt, attemptId);
+        await this.run(`UPDATE occurrences SET status = 'claimed', retry_at = ? WHERE id = (SELECT occurrence_id FROM attempts WHERE id = ?)
+          AND NOT EXISTS (SELECT 1 FROM attempts WHERE occurrence_id = occurrences.id AND id > ?)`, outcome.retryAt, attemptId, attemptId);
       }
       if (finished || outcome.retryAt !== undefined) await this.attemptChanged(attemptId, finished === 1);
       if (!finished) return;
@@ -897,7 +890,7 @@ export class Store {
 
   /** Enter an attempt in the log. With `linked` it may have gained its run, which its repository's run list then shows. */
   private async attemptChanged(attemptId: number, linked = false): Promise<void> {
-    const row = await this.get("SELECT o.schedule_id AS scheduleId, a.state, a.request FROM attempts a JOIN occurrences o ON o.id = a.occurrence_id WHERE a.id = ?", attemptId);
+    const row = await this.get(`SELECT o.schedule_id AS "scheduleId", a.state, a.request FROM attempts a JOIN occurrences o ON o.id = a.occurrence_id WHERE a.id = ?`, attemptId);
     if (!row) return;
     this.changed({ resource: "attempts", id: row.scheduleId as number });
     if (linked && row.state === "accepted") this.changed({ resource: "runs", repository: JSON.parse(row.request as string).repository });
@@ -907,14 +900,14 @@ export class Store {
   private async emit(attemptId: number, build: (subject: OutcomeSubject, occurrenceId: number) => StoreOutcome): Promise<void> {
     if (!this.onOutcome) return;
     const row = (await this.get(
-      `SELECT o.schedule_id AS scheduleId, s.name AS schedule, json_extract(a.request, '$.repository') AS repository,
-         json_extract(a.request, '$.workflow') AS workflow, a.occurrence_id AS occurrenceId
+      `SELECT o.schedule_id AS "scheduleId", s.name AS schedule, a.request, a.occurrence_id AS "occurrenceId"
        FROM attempts a JOIN occurrences o ON o.id = a.occurrence_id JOIN schedules s ON s.id = o.schedule_id WHERE a.id = ?`,
       attemptId,
-    )) as (OutcomeSubject & { occurrenceId: number }) | null;
+    )) as { scheduleId: number; schedule: string; request: string; occurrenceId: number } | null;
     if (!row) return;
-    const { occurrenceId, ...subject } = row;
-    this.tell(build(subject, occurrenceId));
+    const { scheduleId, schedule, occurrenceId } = row;
+    const { repository, workflow } = JSON.parse(row.request) as DispatchRequest;
+    this.tell(build({ scheduleId, schedule, repository, workflow }, occurrenceId));
   }
 
   private tell(outcome: Outcome): void {
@@ -957,7 +950,7 @@ export class Store {
     await this.locked(async () => {
       if ((await this.run("UPDATE occurrences SET status = 'missed', retry_at = NULL WHERE id = ? AND status = 'claimed'", occurrenceId)) !== 1) return;
       const subject = (await this.get(
-        "SELECT s.id AS scheduleId, s.name AS schedule, s.repository, s.workflow FROM occurrences o JOIN schedules s ON s.id = o.schedule_id WHERE o.id = ?",
+        `SELECT s.id AS "scheduleId", s.name AS schedule, s.repository, s.workflow FROM occurrences o JOIN schedules s ON s.id = o.schedule_id WHERE o.id = ?`,
         occurrenceId,
       )) as OutcomeSubject;
       this.changed({ resource: "attempts", id: subject.scheduleId });
@@ -983,10 +976,11 @@ export class Store {
   async latestOccurrences(scheduleIds: number[]): Promise<OccurrenceRow[]> {
     return await this.all(`SELECT ${OCCURRENCE_COLUMNS} FROM schedules s JOIN occurrences o ON o.id = (
            SELECT id FROM occurrences WHERE schedule_id = s.id ORDER BY scheduled_at DESC, id DESC LIMIT 1
-         ) WHERE s.id IN (SELECT value FROM json_each(?))`, JSON.stringify(scheduleIds)) as OccurrenceRow[];
+         ) WHERE s.id IN (SELECT CAST(value AS BIGINT) FROM ${this.on.entries("?")})`, JSON.stringify(scheduleIds)) as OccurrenceRow[];
   }
 
   async listOccurrences(opts: { scheduleIds?: number[]; limit: number }): Promise<OccurrenceRow[]> {
+    if (opts.scheduleIds?.length === 0) return [];
     const where = opts.scheduleIds ? `WHERE o.schedule_id IN (${opts.scheduleIds.map(() => "?").join(",")})` : "";
     return await this.all(`SELECT ${OCCURRENCE_COLUMNS} FROM occurrences o JOIN schedules s ON s.id = o.schedule_id ${where}
          ORDER BY o.scheduled_at DESC, o.id DESC LIMIT ?`, ...(opts.scheduleIds ?? []), opts.limit) as OccurrenceRow[];
@@ -1096,7 +1090,7 @@ export class Store {
 
   /** Match the immutable dispatch request, even if its schedule has since changed repositories. */
   async openRun(repository: string, runId: number): Promise<AttemptRow | null> {
-    const row = await this.get(`SELECT ${ATTEMPT_COLUMNS} FROM attempts a WHERE a.run_id = ? AND a.workflow_status IS NOT 'completed'`, runId);
+    const row = await this.get(`SELECT ${ATTEMPT_COLUMNS} FROM attempts a WHERE a.run_id = ? AND a.workflow_status IS DISTINCT FROM 'completed'`, runId);
     if (!row) return null;
     const linked = attempt(row);
     return linked.request.repository.toLowerCase() === repository.toLowerCase() ? linked : null;
@@ -1114,17 +1108,13 @@ export class Store {
   /** A null status records a failed check: the last known status stays, the check time advances. */
   async recordWorkflowStatus(attemptId: number, status: string | null, conclusion: string | null, now: number): Promise<void> {
     await this.locked(async () => {
-      const before = (await this.get("SELECT workflow_status AS status, html_url AS htmlUrl FROM attempts WHERE id = ?", attemptId)) as
+      const before = (await this.get(`SELECT workflow_status AS status, html_url AS "htmlUrl" FROM attempts WHERE id = ?`, attemptId)) as
         | { status: string | null; htmlUrl: string | null }
         | null;
       // A slower periodic read may arrive after a webhook already recorded completion.
       if (!before || before.status === "completed") return;
-      await this.run(
-        `UPDATE attempts SET workflow_status = COALESCE(?1, workflow_status),
-           workflow_conclusion = CASE WHEN ?1 IS NULL THEN workflow_conclusion ELSE ?2 END, workflow_checked_at = ?3
-         WHERE id = ?4`,
-        status, conclusion, now, attemptId,
-      );
+      if (status === null) await this.run("UPDATE attempts SET workflow_checked_at = ? WHERE id = ?", now, attemptId);
+      else await this.run("UPDATE attempts SET workflow_status = ?, workflow_conclusion = ?, workflow_checked_at = ? WHERE id = ?", status, conclusion, now, attemptId);
       await this.attemptChanged(attemptId);
       if (status === "completed" && !QUIET_CONCLUSIONS.has(conclusion ?? "")) {
         await this.emit(attemptId, (subject) => ({ ...subject, type: "run_failed", attemptId, conclusion, htmlUrl: before.htmlUrl }));

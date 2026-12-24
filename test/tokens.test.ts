@@ -614,7 +614,7 @@ describe("retrying a create", () => {
   });
 
   test("a database with repeated names opens: the operator's stay, and a token's repeats get a unique name and keep running", async () => {
-    h = await harness();
+    h = await harness({ sqlite: true });
     const t = await issue(CREATES);
     const operators = [await h.createSchedule({ name: "Same" }), await h.createSchedule({ name: "Same" })];
     const first = (await t.send("POST", "/api/schedules", { ...FIELDS, name: "Mine" })).body.schedule;
@@ -636,7 +636,7 @@ describe("retrying a create", () => {
 
 describe("the operator", () => {
   test("a database from before tokens opens with its schedules intact and no creator", async () => {
-    h = await harness();
+    h = await harness({ sqlite: true });
     const s = await h.createSchedule({ name: "Old" });
     await h.call("POST", `/api/schedules/${s.id}/trigger`);
     await h.sql(`
