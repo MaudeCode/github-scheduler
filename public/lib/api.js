@@ -63,7 +63,11 @@ async function request(method, path, body, signal, read) {
   answered();
   if (res.status === 204) return {};
   // A job log is the one plain-text answer.
-  return res.headers.get("content-type")?.startsWith("text/plain") ? res.text() : res.json();
+  if (res.headers.get("content-type")?.startsWith("text/plain")) return res.text();
+  const result = await res.json();
+  // GitHub did not answer for some repositories, so the list may be missing what changed.
+  if (result.unavailable?.length) read?.revisions.push("");
+  return result;
 }
 
 /** Reads for one selection share a lifetime, independently of writes and other panes. */

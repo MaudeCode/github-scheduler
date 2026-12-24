@@ -35,6 +35,7 @@ export async function checkReturnReads(signedIn, origin, h, schedule) {
     { path: "/", read: "/api/schedules", loads: false, change: rename, shown: named },
     runs,
     { ...runs, path: `${runs.path}&run=1` }, // a chosen run that is gone: its 404 is an answer, not a failed read
+    { ...runs, path: "/runs", partial: { repository: null, runs: [], unavailable: [RUNS] } }, // a list GitHub answered only in part
     {
       path: `/releases?repository=${RELEASES}`, read: `/api/releases?repository=${encodeURIComponent(RELEASES)}`, loads: true,
       change: (/** @type {number} */ n) => h.call("PUT", `/api/release-repositories?repository=${RELEASES}`, { patchAfterDays: 30 + n }),
@@ -100,7 +101,11 @@ export async function checkReturnReads(signedIn, origin, h, schedule) {
       // An answer that failed is not what the stream's revision promises, whether or not the page reports it as its own failure.
       await returning(view, async ({ tab, isRead, show }) => {
         const connect = await holdStream(tab);
-        await tab.route((url) => isRead(url.href), (route) => route.fulfill({ status: 503, json: { error: "Read interrupted" } }), { times: 1 });
+        await tab.route((url) => isRead(url.href), async (route) => {
+          // The server's own answer, headers included, with less in it.
+          if ("partial" in view) await route.fulfill({ response: await route.fetch(), json: view.partial });
+          else await route.fulfill({ status: 503, json: { error: "Read interrupted" } });
+        }, { times: 1 });
         const change = ++changes;
         await view.change(change);
         const failed = tab.waitForResponse((r) => isRead(r.url()));
