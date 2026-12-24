@@ -7,11 +7,11 @@ import { GitHubClient, GitHubError, LOG_LIMIT_BYTES, PROMOTE_WORKFLOW, STAGING_W
 import { Logger } from "./log";
 import { createMcp } from "./mcp";
 import { CALLBACK_PATH, Oidc } from "./oidc";
-import { DEPLOY_JOBS, OUTCOMES, deployedRunSha, environmentView, jobView, occurrenceViews, promotionRunTag, promotionView, rebuildRunTag, releaseAttempt, releaseRunTag, runView, scheduleView, scheduleViews, tokenView, webhookEventsView, webhookView, type Environment, type Outcome } from "./projection";
+import { DEPLOY_JOBS, OUTCOMES, deployedRunSha, environmentView, jobView, occurrenceViews, promotionRunTag, promotionView, rebuildRunTag, releaseAttempt, releaseRunTag, runView, scheduleView, scheduleViews, tokenView, webhookEventsView, webhookView, webhookWorks, type Environment, type Outcome, type WebhookCheck } from "./projection";
 import { TIME_ZONES, occurrences, parseCron, runsCloserThan } from "./cron";
 import { CowtailNotifier } from "./notify";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
-import { SAVED_KINDS, Store, type Change, type FixedKind, type Permissions, type SavedKind, type ScheduleFields, type ScheduleRow, type TokenRow } from "./store";
+import { IDLE_ANSWER_MS, SAVED_KINDS, Store, WEBHOOK_ANSWER_MS, type CatchUp, type Change, type FixedKind, type Permissions, type SavedKind, type ScheduleFields, type ScheduleRow, type TokenRow, type WebhookRow } from "./store";
 import { compareVersions, latestRelease, nextReleases, parseVersion, suggestRelease, validateDeployment, validatePatchAfterDays, validatePromotion, validateRelease, validateSchedule, validateTiming, validateToken, workflowReference, type DeploymentFields, type ReleaseFields, type Validation } from "./validation";
 import { madeStale, type Delivery, type SavedRelease } from "./webhook";
 
@@ -55,6 +55,11 @@ function signedInDocument(returnTo: string): string {
 export const WEBHOOK_PATH = "/webhooks/github";
 /** Run and job deliveries are a few kilobytes; GitHub's own cap is 25 MB. */
 const WEBHOOK_LIMIT_BYTES = 1024 * 1024;
+/** How often GitHub's list of deliveries is looked through for those that failed. */
+const DELIVERIES_EVERY_MS = 15 * 60_000;
+/** How long GitHub keeps a delivery in that list, and how many pages of 100 are read to get back to the last one seen. */
+const DELIVERIES_KEPT_MS = 3 * 24 * 60 * 60_000;
+const DELIVERY_PAGES = 10;
 /** Comment lines on the event stream, so neither Bun's idle timeout nor a proxy closes a quiet stream. */
 const HEARTBEAT_MS = 5_000;
 const HISTORY_LIMIT = 100;
@@ -213,7 +218,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       writtenAt.set(repository.toLowerCase(), now());
       // What GitHub did stands whether or not this can be noted, and its answer must reach whoever asked for it.
       try {
-        markChanged(repository, SAVED_KINDS.map((resource) => ({ resource, repository })));
+        markEverything(repository);
       } catch (err) {
         log.error("Marking saved answers failed", { error: err, repository });
       }
@@ -298,6 +303,9 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   const overtaken = new WeakSet<Promise<Answer>>();
   const readKey = (kind: SavedKind, repository: string) => `${kind} ${repository.toLowerCase()}`;
 
+  /** What is saved while it is current. Deliveries that are working say when it no longer is, so it then stands for longer. */
+  const currentAnswer = (kind: SavedKind, repository: string) => store.currentAnswer(source, kind, repository, now(), webhooksWork() ? WEBHOOK_ANSWER_MS : IDLE_ANSWER_MS) as Answer | null;
+
   /**
    * An answer about a repository. The saved one stands while it is current: read after the last change Scheduler heard
    * of, and young enough. Otherwise, or when asked for a `fresh` one, GitHub is read and what it says is saved.
@@ -305,7 +313,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   function answerAbout(kind: SavedKind, repository: string, fresh = false): Promise<Answer> {
     const key = readKey(kind, repository);
     if (!fresh) {
-      const saved = store.currentAnswer(source, kind, repository, now()) as Answer | null;
+      const saved = currentAnswer(kind, repository);
       if (saved) return Promise.resolve(saved);
       const reading = reads.get(key);
       if (reading) return reading;
@@ -330,7 +338,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     const fresh = asksFresh(url);
     const name = url.searchParams.get("repository")?.trim() ?? "";
     // A current answer was read a moment ago, so the App is installed there, and GitHub need not be asked that either.
-    const saved = !fresh && (principal.kind === "operator" || inRepositories(principal.token, name)) ? (store.currentAnswer(source, kind, name, now()) as Answer | null) : null;
+    const saved = !fresh && (principal.kind === "operator" || inRepositories(principal.token, name)) ? currentAnswer(kind, name) : null;
     return saved ?? answerAbout(kind, await repositoryFor(principal, action, url), fresh);
   }
   const asksFresh = (url: URL) => url.searchParams.get("fresh") === "1";
@@ -836,7 +844,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   let maintenance: Promise<void> | undefined;
 
   async function tick(): Promise<void> {
-    await pass();
+    await Promise.all([pass(), catchUp()]);
     rereadMarked();
     saveUsage();
   }
@@ -885,6 +893,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   async function drain(): Promise<void> {
     await dispatching?.catch(() => {});
     await maintenance?.catch(() => {});
+    await catching;
     for (const key of settling.keys()) settled(key);
     await checking;
     saveUsage();
@@ -972,7 +981,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     "/runs": { name: "runs", label: "Runs", icon: "activity", data: (url) => ({ known: knownRuns(url.searchParams.get("repository")?.trim() ?? "") }) },
     "/releases": { name: "releases", label: "Releases", icon: "tag", data: () => releasesView() },
     "/tokens": { name: "tokens", label: "Tokens", icon: "key-round", settings: true, data: () => ({ tokens: store.listTokens().map(tokenView) }) },
-    "/webhook": { name: "webhook", label: "Webhook", icon: "webhook", settings: true, data: () => ({ webhook: webhookView(store.getWebhook()), path: WEBHOOK_PATH }) },
+    "/webhook": { name: "webhook", label: "Webhook", icon: "webhook", settings: true, data: () => ({ webhook: webhook(), path: WEBHOOK_PATH }) },
   };
 
   const SETTINGS_PAGES = () => Object.entries(PAGES).filter(([, p]) => p.settings);
@@ -1031,7 +1040,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     const previous = revision;
     if (changes.length) revision = `${instance}:${++sequence}`;
     const review = changes.some((c) => c.resource === "attempts" || c.resource === "schedules") ? reviewBadge() : null;
-    const scoped = changes.length ? JSON.stringify({ previous, revision, changes, ...review }) : null;
+    const scoped = changes.length ? JSON.stringify({ previous, revision, changes, webhooks: webhooksWork(), ...review }) : null;
     for (const stream of streams) stream.change(scoped);
   }
 
@@ -1070,7 +1079,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         };
         streams.add(stream);
         req.signal.addEventListener("abort", () => stream.end());
-        send("retry: 3000\n\n" + (scoped ? `event: sync\ndata: ${JSON.stringify({ revision, ...reviewBadge() })}\n\n` : ""));
+        send("retry: 3000\n\n" + (scoped ? `event: sync\ndata: ${JSON.stringify({ revision, webhooks: webhooksWork(), ...reviewBadge() })}\n\n` : ""));
       },
       cancel: () => stream.end(),
     });
@@ -1116,6 +1125,11 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     clearTimeout(entry.timer);
     entry.timer = setTimeout(() => settled(key), Math.max(0, Math.min(SETTLE_MS, entry.since + SETTLE_LIMIT_MS - performance.now())));
     return entry;
+  }
+
+  /** Anything may have changed in a repository. */
+  function markEverything(repository: string): void {
+    markChanged(repository, SAVED_KINDS.map((resource) => ({ resource, repository })));
   }
 
   /** A repository went quiet, or was heard of for long enough. */
@@ -1174,6 +1188,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
    */
   async function reread(key: string, { repository, changes, seen }: Reread): Promise<void> {
     if (github.limited) return;
+    // One the App has left can't be read, and its mark would have it tried for good.
+    if ((await github.canonicalRepository(repository).catch(() => repository)) === null) return store.unmark(repository);
     const marked = store.markedAnswers(source).filter((m) => m.repository.toLowerCase() === key);
     const results = await Promise.allSettled(marked.map((m) => answerAbout(m.kind, m.repository)));
     const failed = marked.filter((_, i) => results[i]!.status === "rejected").map((m): string => m.kind);
@@ -1184,6 +1200,71 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     for (const { kind } of marked) if (!told.some((c) => c.resource === kind)) told.push({ resource: kind, repository });
     const readable = told.filter((c) => !failed.includes(c.resource));
     if (readable.length) publish(readable.map((c) => ({ ...c, ...(seen && { seen }) })));
+  }
+
+  const check: WebhookCheck = { caughtUp: false, everyEvent: null };
+  const webhook = () => webhookView(store.getWebhook(), check);
+  /** Whether deliveries can be relied on to tell of every change, so GitHub need not be asked as often. */
+  const webhooksWork = () => webhookWorks(store.getWebhook(), check);
+
+  /** The events the App sends, as GitHub says now. */
+  async function readEvents() {
+    const view = webhookEventsView(await github.appEvents());
+    check.everyEvent = view.events.every((e) => e.late === null);
+    return view;
+  }
+
+  let catching: Promise<void> | undefined;
+
+  /**
+   * GitHub sends a delivery once, so one that failed, as each does while Scheduler restarts, is found in GitHub's list
+   * of them: at start, and then every `DELIVERIES_EVERY_MS` while the webhook is on.
+   */
+  async function catchUp(): Promise<void> {
+    const hook = store.getWebhook();
+    const due = hook && (!check.caughtUp || !hook.catchUp || Math.abs(now() - hook.catchUp.at) >= DELIVERIES_EVERY_MS);
+    if (!due || catching || github.limited) return;
+    try {
+      await (catching = github.countAs("webhook", () => findMissed(hook)));
+    } catch (err) {
+      log.error("Catching up on webhook deliveries failed", { error: err });
+    } finally {
+      catching = undefined;
+      publish();
+    }
+  }
+
+  /**
+   * Have what the deliveries failed since the last look were about read again. When they can't all be known, that is
+   * every repository, once: a list that still can't be read a look later says nothing new.
+   */
+  async function findMissed({ secret, catchUp: last }: WebhookRow): Promise<void> {
+    const found: CatchUp = { at: now(), error: null, failed: 0, everything: null, seen: last?.seen ?? null, reachedAt: last?.reachedAt ?? null };
+    let missed: string[] | null = null;
+    try {
+      const { deliveries, newest, reached } = await github.deliveriesSince(found.seen, found.reachedAt === null ? 1 : DELIVERY_PAGES);
+      await readEvents();
+      const failed = deliveries.filter((d) => !d.received);
+      // Read to its end, the list holds all there was since a look no older than what GitHub keeps.
+      const gap = reached === "limit" || (reached === "end" && found.at - (found.reachedAt ?? 0) >= DELIVERIES_KEPT_MS);
+      if (gap || failed.some((d) => madeStale(d.event, null, null, null).length)) github.invalidateInstalled();
+      const about = await Promise.all([...new Set(failed.flatMap((d) => d.repositoryId ?? []))].map((id) => github.repositoryById(id)));
+      const known = about.filter((r) => r !== null);
+      found.failed = failed.length;
+      found.everything = found.reachedAt === null ? "first" : gap ? "gap" : known.length < about.length ? "unknown" : null;
+      if (!found.everything) missed = known;
+      Object.assign(found, { seen: newest, reachedAt: found.at });
+    } catch (err) {
+      found.error = (err as Error).message;
+      log.warn("Catching up on webhook deliveries failed", { error: err });
+      if (last?.error) missed = [];
+    }
+    // Turned off or given a new secret meanwhile, it is a webhook this says nothing of.
+    if (store.getWebhook()?.secret !== secret) return;
+    for (const repository of missed ?? store.knownRepositories(source)) markEverything(repository);
+    store.recordCatchUp(found);
+    check.caughtUp = true;
+    if (found.failed) log.info("Found failed webhook deliveries", { failed: found.failed, repositories: missed });
   }
 
   /**
@@ -1504,7 +1585,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       }
     }
 
-    if (resource === "webhook" && parts.length === 1 && (method === "GET" || method === "POST")) {
+    if (resource === "webhook" && parts.length === 1 && ["GET", "POST", "DELETE"].includes(method)) {
       operatorOnly(principal);
       // Making a secret replaces the one before; deliveries signed with the old one are refused from then on.
       if (method === "POST") {
@@ -1513,12 +1594,20 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         store.setWebhookSecret(secret, now());
         log.info("Webhook secret made", { by: who(principal) });
       }
-      return json(webhookView(store.getWebhook()), method === "POST" ? 201 : 200);
+      if (method === "DELETE") {
+        store.deleteWebhook();
+        log.info("Webhook turned off", { by: who(principal) });
+      }
+      return json(webhook(), method === "POST" ? 201 : 200);
     }
 
     if (resource === "webhook" && rawId === "events" && parts.length === 2 && method === "GET") {
       operatorOnly(principal);
-      return json(webhookEventsView(await fromGitHub("the App's events", () => github.appEvents())));
+      const worked = webhooksWork();
+      const events = await fromGitHub("the App's events", readEvents);
+      // Someone back from the App's settings may have turned on the last one missing, or turned one off.
+      if (webhooksWork() !== worked) publish([{ resource: "webhook" }]);
+      return json(events);
     }
 
     if (resource === "github-usage" && parts.length === 1 && method === "GET") {

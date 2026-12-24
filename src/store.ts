@@ -266,9 +266,23 @@ const MIGRATIONS: (string | ((db: Database) => void))[] = [
    CREATE TRIGGER IF NOT EXISTS forget_fixed AFTER DELETE ON release_repositories BEGIN
      DELETE FROM fixed_answers WHERE repository = OLD.repository;
    END;`,
+  // How the last look through GitHub's list of deliveries went, as JSON (`CatchUp`). A new secret starts without one.
+  `ALTER TABLE webhook ADD COLUMN catch_up TEXT;`,
 ];
 
-export type WebhookRow = { secret: string; createdAt: number; deliveredAt: number | null; event: string | null; repository: string | null };
+/** One look through GitHub's list of deliveries for those that failed. */
+export type CatchUp = {
+  at: number;
+  /** Why GitHub could not be asked, or null. */
+  error: string | null;
+  failed: number;
+  /** Why every repository was read again: it was the first look, the list did not reach back to the last one, or a failed delivery was about a repository Scheduler does not know. */
+  everything: "first" | "gap" | "unknown" | null;
+  /** The newest delivery listed when the list was last read, and when that was. A look that failed keeps those before it. */
+  seen: string | null;
+  reachedAt: number | null;
+};
+export type WebhookRow = { secret: string; createdAt: number; deliveredAt: number | null; event: string | null; repository: string | null; catchUp: CatchUp | null };
 
 const SCHEDULE_SELECT = `SELECT s.id, s.name, s.repository, s.workflow, s.ref, s.inputs, s.cron, s.timezone, s.enabled,
   s.cursor_at AS cursorAt, s.next_run_at AS nextRunAt, s.created_at AS createdAt, s.updated_at AS updatedAt,
@@ -318,7 +332,9 @@ export type FixedKind = "comparison" | "tag" | "deployment";
 const FIXED_KEPT = 20;
 /** How long a saved answer is given out before GitHub is asked again: while something in it runs, and otherwise. */
 const ACTIVE_ANSWER_MS = 10_000;
-const IDLE_ANSWER_MS = 60_000;
+export const IDLE_ANSWER_MS = 60_000;
+/** The second of those while webhooks are working, and so say when one no longer stands. */
+export const WEBHOOK_ANSWER_MS = 10 * 60_000;
 /** The answer of a row that so far only carries a mark. */
 const UNREAD = "null";
 
@@ -360,7 +376,7 @@ export class Store {
     track("api_tokens", ["UPDATE OF name, revoked_at"], "schedules");
     track("release_repositories", ["INSERT", "UPDATE OF repository, patch_after_days, patch_cut_at"], "releases", "NEW.repository");
     track("release_repositories", ["DELETE"], "releases", "OLD.repository");
-    track("webhook", ["INSERT", "UPDATE"], "webhook");
+    track("webhook", ["INSERT", "UPDATE", "DELETE"], "webhook");
   }
 
   takeChanges(): Change[] {
@@ -517,12 +533,22 @@ export class Store {
     return this.db.query("SELECT kind, repository FROM page_snapshots WHERE source = ? AND marked_at > 0 AND marked_at >= checked_at").all(source) as { kind: SavedKind; repository: string }[];
   }
 
-  /** A saved answer that may stand for reading GitHub: nothing marked it since, and it is young enough. */
-  currentAnswer(source: string, kind: SavedKind, repository: string, now: number): unknown {
+  /** The repositories something is saved of, and those on the Releases page. */
+  knownRepositories(source: string): string[] {
+    return (this.db.query("SELECT repository FROM release_repositories UNION SELECT repository FROM page_snapshots WHERE source = ? AND repository <> ''").all(source) as { repository: string }[]).map((r) => r.repository);
+  }
+
+  /** Nothing of this repository is to be read again. */
+  unmark(repository: string): void {
+    this.db.query("UPDATE page_snapshots SET marked_at = 0 WHERE repository = ?").run(repository);
+  }
+
+  /** A saved answer that may stand for reading GitHub: nothing marked it since, and it is young enough, `idleMs` with nothing in it running. */
+  currentAnswer(source: string, kind: SavedKind, repository: string, now: number, idleMs: number): unknown {
     const row = this.db.query("SELECT answer, checked_at AS checkedAt, active FROM page_snapshots WHERE kind = ? AND repository = ? AND source = ? AND checked_at > marked_at")
       .get(kind, repository, source) as { answer: string; checkedAt: number; active: number } | null;
     // Dated further ahead than its lifetime, it was read before the clock was set back, and its age is unknown.
-    return row && Math.abs(now - row.checkedAt) < (row.active ? ACTIVE_ANSWER_MS : IDLE_ANSWER_MS) ? JSON.parse(row.answer) : null;
+    return row && Math.abs(now - row.checkedAt) < (row.active ? ACTIVE_ANSWER_MS : idleMs) ? JSON.parse(row.answer) : null;
   }
 
   /** The saved run lists, however old: one repository's, or those of every repository `rememberAllRuns` named. */
@@ -618,9 +644,18 @@ export class Store {
     });
   }
 
-  /** The webhook's secret and its last delivery; null until a secret is made. */
+  /** The webhook's secret, its last delivery and the last catch-up; null while it is off. */
   getWebhook(): WebhookRow | null {
-    return (this.db.query("SELECT secret, created_at AS createdAt, delivered_at AS deliveredAt, event, repository FROM webhook").get() as WebhookRow | null) ?? null;
+    const row = this.db.query("SELECT secret, created_at AS createdAt, delivered_at AS deliveredAt, event, repository, catch_up AS catchUp FROM webhook").get() as Raw | null;
+    return row && ({ ...row, catchUp: JSON.parse((row.catchUp as string | null) ?? "null") } as WebhookRow);
+  }
+
+  deleteWebhook(): void {
+    this.db.query("DELETE FROM webhook").run();
+  }
+
+  recordCatchUp(catchUp: CatchUp): void {
+    this.db.query("UPDATE webhook SET catch_up = ?").run(JSON.stringify(catchUp));
   }
 
   /** A new secret replaces the old one, and with it the record of deliveries signed by the old one. */

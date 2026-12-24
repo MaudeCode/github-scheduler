@@ -141,6 +141,7 @@ const heard = async () => JSON.parse(new TextDecoder().decode((await reader!.rea
 test("open pages are told of a release read again after a restart, though no delivery follows", async () => {
   const { send } = await saved([TAG_LAST_RELEASE]);
   await send("workflow_run", { workflow: "release.yml" });
+  await h.call("DELETE", "/api/webhook"); // so what that delivery marked is all there is to read, with no catch-up
   h.app.close();
   h.restart();
   await listen();
@@ -181,7 +182,7 @@ test("a signed delivery is recorded, refreshes the all-repositories run list at 
   expect((await deliver(secret, "workflow_run", started)).status).toBe(204);
   expect((await h.call("GET", "/api/runs")).body.runs).toHaveLength(1);
   expect(new TextDecoder().decode((await reader.read()).value)).toStartWith("event: change\n");
-  expect((await h.call("GET", "/api/webhook")).body).toMatchObject({ badge: { label: "Receiving" }, delivery: { at: new Date(h.clock.now()).toISOString(), event: "workflow_run", repository: REPOS[0] } });
+  expect((await h.call("GET", "/api/webhook")).body).toMatchObject({ badge: { label: "Catching up" }, delivery: { at: new Date(h.clock.now()).toISOString(), event: "workflow_run", repository: REPOS[0] } });
 });
 
 test("a webhook supersedes any run list captured before its delivery", async () => {

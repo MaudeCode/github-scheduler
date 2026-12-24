@@ -217,6 +217,16 @@ function updateReview({ reviewCount, reviewTitle }) {
 /** @type {ReturnType<typeof setTimeout> | undefined} */
 let pendingNotice;
 let synced = false;
+/** Whether the server says webhooks are working. While they are, and the stream is connected, it tells of every change. */
+let webhooks = false;
+let onTold = () => {};
+
+/** @param {boolean} connected @param {boolean} [working] What the server last said when left out. */
+function hearing(connected, working = webhooks) {
+  synced = connected;
+  webhooks = working;
+  onTold();
+}
 
 function connection(/** @type {string} */ message) {
   clearTimeout(pendingNotice);
@@ -237,7 +247,7 @@ async function retryLive() {
 function stopListening() {
   events?.close();
   events = null;
-  synced = false;
+  hearing(false);
   connection("");
 }
 
@@ -255,7 +265,7 @@ function listen() {
     const known = revision === current;
     const read = full;
     revision = current;
-    synced = true;
+    hearing(true, sync.webhooks);
     const missed = () => !known && !asNewAs(read, current);
     if (refreshError || missed()) connection("Catching up…");
     else if (!refreshing) connection("");
@@ -274,6 +284,7 @@ function listen() {
     if (events !== stream) return;
     const data = JSON.parse(/** @type {MessageEvent} */ (event).data);
     updateReview(data);
+    hearing(synced, data.webhooks);
     if (!Array.isArray(data.changes) || data.previous !== revision) {
       revision = data.revision;
       void refresh();
@@ -287,7 +298,7 @@ function listen() {
     // The browser retries a dropped stream by itself. It gives up on an error response
     // (signed out, or the proxy's 503 during a rollout): refresh() shows why, then listen again.
     if (events !== stream) return;
-    synced = false;
+    hearing(false);
     connection("Reconnecting…");
     if (stream.readyState !== EventSource.CLOSED) return;
     if (events === stream) events = null;
@@ -450,13 +461,16 @@ const FOLLOW_MS = 10_000;
 const IDLE_MS = 60_000;
 const MAX_IDLE_MS = 4 * IDLE_MS;
 
-/** One timer for active steps and idle discovery. An unrelated event cannot postpone a pending poll.
+/** One timer for active steps and idle discovery. An unrelated event cannot postpone a pending poll. Idle discovery
+ * stops while the server tells of every change, unless something on the page could not be read.
  * @param {(changes?: Change[], fresh?: boolean) => Promise<boolean>} read
+ * @param {() => boolean} [incomplete] Whether what the last read got is missing something GitHub or the server failed to give.
  */
-export function following(read) {
+export function following(read, incomplete = () => false) {
   /** @type {ReturnType<typeof setTimeout> | undefined} */
   let timer;
   let active = false;
+  let failed = false;
   let delay = IDLE_MS;
 
   function stop() {
@@ -468,6 +482,7 @@ export function following(read) {
   window.addEventListener("pagehide", stop);
 
   function schedule() {
+    if (synced && webhooks && !active && !failed && !incomplete()) return stop();
     if (timer !== undefined || document.hidden || leaving) return;
     timer = setTimeout(() => {
       timer = undefined;
@@ -477,13 +492,16 @@ export function following(read) {
     }, active ? FOLLOW_MS : delay);
   }
 
+  onTold = schedule;
   return async (/** @type {Change[] | undefined} */ changes = undefined, fresh = false) => {
     const generation = departure;
+    failed = true;
     try {
       const next = await read(changes, fresh);
       if (generation.signal.aborted) return;
       if (next !== active) stop();
       active = next;
+      failed = false;
     } finally {
       if (!generation.signal.aborted) schedule();
     }

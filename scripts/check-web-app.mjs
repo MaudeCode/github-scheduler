@@ -2,6 +2,7 @@
 import { checkAnswerAge } from "../test/answer-age.mjs";
 import { checkLiveRetry } from "../test/live-retry.mjs";
 import { checkReturnReads } from "../test/return-reads.mjs";
+import { checkWebhooksWorking } from "../test/webhooks-working.mjs";
 import { checkDuo } from "./check-duo.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
@@ -22,6 +23,7 @@ h = harness({ realTime: true, demo: true, env: {
   OIDC_ISSUER_URL: idp.issuer, OIDC_CLIENT_ID: idp.clientId, OIDC_CLIENT_SECRET: idp.clientSecret,
   PUBLIC_URL: origin, OIDC_ALLOWED_GROUPS: "admins",
 } });
+h.fake.allEventsAt = Infinity; // however long this takes, the App goes on missing events
 const schedule = await h.createSchedule({ name: "Talaria Nightly" });
 const nightly = await h.call("POST", `/api/schedules/${schedule.id}/trigger`);
 const sizes = [[382, 580], [594, 368], [385, 571], [669, 867], [951, 585], [1440, 900]];
@@ -413,6 +415,7 @@ try {
       page.off("request", record);
       assert.deepEqual(runReads, [runPath], "only the selected run is requested on the round trip");
       await checkDuo(context, origin, sizes, out, engine, h);
+      await checkWebhooksWorking(browser, sizes, (state, width) => `${out}/${engine}-${width}-webhook-${state}.png`);
       for (const [width, height] of sizes) {
         await page.setViewportSize({ width, height });
         for (const path of paths) {

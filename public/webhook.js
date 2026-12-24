@@ -1,6 +1,7 @@
 // @ts-check
-// The GitHub App's webhook: the URL and secret to give the App, the events it sends, and its last delivery. A
-// delivery tells every open page to read GitHub again, so a job starting or a release finishing shows at once.
+// The GitHub App's webhook: whether it is working, the URL and secret to give the App, the events it sends, its last
+// delivery and the last look for ones that were missed. A delivery tells every open page to read GitHub again, so a
+// job starting or a release finishing shows at once.
 import { confirmAction } from "./ui/confirm.js";
 import { block, factList, hero } from "./ui/detail.js";
 import { api, start } from "./lib/api.js";
@@ -8,7 +9,7 @@ import { $, badge, bone, button, copyValue, el, externalLink, relativeEl, show }
 import { notify } from "./ui/notify.js";
 import { repositoryLink } from "./ui/repositories.js";
 
-/** @type {{ badge: { label: string, tone: string }, events: string[], secret: string | null, delivery: { at: string, event: string, repository: string | null } | null }} */
+/** @type {{ badge: { label: string, tone: string }, events: string[], secret: string | null, delivery: { at: string, event: string, repository: string | null } | null, catchUp: { at: string, found: string } | null }} */
 let webhook;
 /**
  * Which events the App sends and where on GitHub to turn on the rest, or why GitHub could not be asked. Null until it has answered.
@@ -36,7 +37,7 @@ function render() {
   const on = webhook.secret !== null;
   $("webhook-off").hidden = on;
   $("webhook").hidden = !on;
-  $("new-secret").hidden = !on;
+  $("new-secret").hidden = $("turn-off").hidden = !on;
   if (!on) return;
   const { delivery } = webhook;
   show($("w-hero"), [delivery], () =>
@@ -47,9 +48,10 @@ function render() {
       { off: !delivery },
     ),
   );
-  show($("w-facts"), [webhook.secret, webhook.badge], () => {
+  show($("w-facts"), [webhook.secret, webhook.badge, webhook.catchUp], () => {
     const { facts, fact } = factList();
     fact("Status", [badge(webhook.badge)]);
+    if (webhook.catchUp) fact("Last catch-up", [relativeEl(webhook.catchUp.at), el("span", webhook.catchUp.found, "sub")]);
     fact("Content type", [el("code", "application/json")]);
     fact("Payload URL", [copyField("Payload URL", `${location.origin}${first.path}`)], "wide");
     fact("Secret", [copyField("Secret", webhook.secret ?? "")], "wide");
@@ -95,6 +97,14 @@ async function newSecret() {
   await checkEvents();
 }
 
+async function turnOff() {
+  if (!(await confirmAction({ title: "Turn off the webhook?", body: "Its secret is deleted and deliveries are refused. GitHub is checked every minute instead.", action: "Turn off", danger: true }))) return;
+  webhook = await api("DELETE", "/api/webhook");
+  subscribed = null;
+  render();
+  notify("Webhook off");
+}
+
 // A delivery says nothing of what the App is subscribed to; someone coming back from its settings may have changed that.
 const first = start(async (changes) => {
   webhook = await api("GET", "/api/webhook");
@@ -104,4 +114,5 @@ const first = start(async (changes) => {
 webhook = first.webhook;
 render();
 void checkEvents();
+$("turn-off").addEventListener("click", () => void turnOff().catch((err) => notify(err.message, true)));
 for (const b of document.querySelectorAll("#new-secret, [data-new-secret]")) b.addEventListener("click", () => void newSecret().catch((err) => notify(err.message, true)));

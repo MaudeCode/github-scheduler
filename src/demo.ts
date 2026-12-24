@@ -19,7 +19,8 @@ const DAY = 24 * HOUR;
  * - Releases: six of the seven demo repositories, one of them releasing tag last, one with an automatic patch release,
  *   two that deploy to staging and production, and one whose view was saved three hours ago and can't be read again.
  * - Tokens: three, with narrow, release and read-only reach; one of them created a schedule.
- * - Webhook: set up, its last delivery a job starting moments ago, with three of the events it needs missing in the App.
+ * - Webhook: set up, its last delivery a job starting moments ago, with three of the events it needs missing in the App
+ *   until five minutes in. Its first catch-up finds the one delivery that failed since the last.
  */
 export function seedDemo({ store, source }: Pick<App, "store" | "source">, fake: FakeGitHub, now: number): void {
   const [api, web, mobile, site, , cli, worker] = DEMO_REPOSITORIES as [string, string, string, string, string, string, string];
@@ -66,6 +67,8 @@ export function seedDemo({ store, source }: Pick<App, "store" | "source">, fake:
 
   store.setWebhookSecret(randomBytes(32).toString("base64url"), now - 9 * DAY);
   store.recordDelivery("workflow_job", web, now - 20_000);
+  const seen = fake.deliveries.findLast((d) => d.status === 204 && d.event === "workflow_run")!;
+  store.recordCatchUp({ at: now - 15 * MINUTE, error: null, failed: 0, everything: null, seen: `${new Date(seen.at).toISOString()} ${seen.guid}`, reachedAt: now - 15 * MINUTE });
 
   const nightly = schedule("API nightly", api, "nightly.yml", "0 3 * * *", { suite: "full" });
   for (const [days, outcome] of [[1, "success"], [2, "failure"], [3, "success"], [4, "skipped"], [5, "success"]] as const) dispatch(nightly, days * DAY - 9 * HOUR, outcome);
