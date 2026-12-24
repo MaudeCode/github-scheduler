@@ -185,8 +185,8 @@ function asNewAs(read, wanted) {
 /** @param {Change} change */
 function relevant({ resource, repository }) {
   if (resource === "attempts" || resource === "schedules") return pageName === "schedules" || pageName === "history";
-  if (resource === "runs") {
-    if (pageName === "releases") return true;
+  if (resource === "release") return pageName === "releases";
+  if (resource === "runs" || resource === "run") {
     const selected = new URLSearchParams(location.search).get("repository");
     return pageName === "runs" && (!selected || !repository || selected.toLowerCase() === repository.toLowerCase());
   }

@@ -223,9 +223,9 @@ async function read(changes, fresh) {
   const one = async (/** @type {string} */ id, replacement = false) => {
     const from = home(id);
     if (!from) return;
-    // A named delivery for another run affects the list, not the jobs already on screen.
+    // A change named for another run is not about the jobs already on screen.
     if (!replacement && detail && "run" in detail && detail.jobs && String(detail.run.id) === id && changes?.every((c) =>
-      c.resource === "runs" && ((c.id && String(c.id) !== id) || (c.repository && c.repository.toLowerCase() !== from.toLowerCase()))
+      (c.resource === "runs" || c.resource === "run") && ((c.id && String(c.id) !== id) || (c.repository && c.repository.toLowerCase() !== from.toLowerCase()))
     )) return;
     const next = await detailReads.get(`/api/runs/${id}?${new URLSearchParams({ repository: from })}`)
       .catch((err) => ({ error: err.message, retryable: err.retryable }));
@@ -246,10 +246,11 @@ async function read(changes, fresh) {
     }
     renderDetail();
   };
-  const selectionOnly = listCurrent && changes?.every((c) => c.resource === "selection");
+  // A run's jobs change nothing in the list.
+  const detailOnly = listCurrent && changes?.every((c) => c.resource === "selection" || c.resource === "run");
   const initial = split.selected;
   const chosen = selectedRead(initial && home(initial) ? initial : null, one);
-  if (!selectionOnly) {
+  if (!detailOnly) {
     // A failure for a repository the page has since left is not this page's news; that happens when the remembered
     // repository is gone and the fresh list picks another.
     const list = await listReads.get(`/api/runs?${new URLSearchParams({ ...(listed && { repository: listed }), ...(fresh && { fresh: "1" }) })}`).catch((err) => (current() ? Promise.reject(err) : null));

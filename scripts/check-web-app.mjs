@@ -77,7 +77,7 @@ try {
       await page.getByRole("button", { name: "Retry run details" }).waitFor({ state: "detached" });
       assert.equal(await log.getAttribute("data-kept"), "1");
       assert.equal(await page.locator("#status").textContent(), "", "retry clears its own warning");
-      // Signed job events identify which detail needs a refresh, even on the aggregate list.
+      // Signed events identify what needs a refresh, even on the aggregate list: a job's its run's detail, a run's the list too.
       const runsTab = await context.newPage();
       try {
         const repository = "example-org/web";
@@ -91,23 +91,22 @@ try {
           const path = new URL(req.url()).pathname;
           if (path.startsWith("/api/runs")) reads.push(path);
         });
-        const hint = id => deliver(h, h.app.store.getWebhook().secret, "workflow_job", {
-          repository: { full_name: repository }, workflow_job: { run_id: id },
-        });
+        const hint = (run, event = "workflow_run") => deliver(h, h.app.store.getWebhook().secret, event, h.fake.webhookPayload(event, run));
         const listed = runsTab.waitForResponse(r => new URL(r.url()).pathname === "/api/runs");
-        await hint(other.id);
+        await hint(other);
         await listed;
         assert.deepEqual(reads, ["/api/runs"], "a different run needs only the list");
         const detail = runsTab.waitForResponse(r => new URL(r.url()).pathname === "/api/runs/" + selected.id);
-        await hint(selected.id);
+        await hint(selected, "workflow_job");
         await detail;
+        assert.deepEqual(reads, ["/api/runs", "/api/runs/" + selected.id], "a job of the open run needs only its detail");
         // The old detail can still be in flight when a newer list chooses another run.
         const index = h.fake.runs.indexOf(selected);
         assert.ok(index >= 0);
         h.fake.runs.splice(index, 1);
         try {
           const updated = runsTab.waitForResponse(r => new URL(r.url()).pathname === "/api/runs");
-          await hint(selected.id);
+          await hint(selected);
           await updated;
           await runsTab.waitForFunction(old => {
             const id = new URL(location.href).searchParams.get("run");
@@ -120,8 +119,31 @@ try {
           await runsTab.locator("#detail .job").first().waitFor();
         } finally {
           h.fake.runs.splice(index, 0, selected);
-          await hint(selected.id);
+          await hint(selected);
         }
+        // An open Releases page reads a release again for its own runs, and nothing for a job.
+        const release = h.fake.runs.find(r => r.repository === repository && r.workflow === "release.yml");
+        const streaming = runsTab.waitForResponse(r => new URL(r.url()).pathname === "/api/events");
+        await runsTab.goto(origin + "/releases?repository=" + repository);
+        await streaming;
+        await runsTab.locator("#d-runs a").first().waitFor();
+        // Opened after the page's own stream, so what this one hears the page has heard.
+        const heard = await runsTab.evaluateHandle(() => new Promise(open => {
+          const stream = new EventSource("/api/events?scoped=1");
+          const job = new Promise(done => stream.addEventListener("change", e => JSON.parse(e.data).changes.some(c => c.resource === "run") && (stream.close(), done())));
+          stream.addEventListener("sync", () => open({ job }));
+        }));
+        const asked = [];
+        runsTab.on("request", req => {
+          const url = new URL(req.url());
+          if (url.pathname.startsWith("/api/")) asked.push(url.pathname + url.search);
+        });
+        await hint(release, "workflow_job");
+        await heard.evaluate(({ job }) => job);
+        const followed = runsTab.waitForResponse(r => new URL(r.url()).pathname === "/api/releases");
+        await hint(release);
+        await followed;
+        assert.deepEqual(asked, ["/api/releases?repository=" + encodeURIComponent(repository)], "a job reads no release, its run reads one");
       } finally {
         await runsTab.close();
       }

@@ -11,8 +11,9 @@ import { DEPLOY_JOBS, OUTCOMES, deployedRunSha, environmentView, jobView, occurr
 import { TIME_ZONES, occurrences, parseCron, runsCloserThan } from "./cron";
 import { CowtailNotifier } from "./notify";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
-import { Store, type Change, type Permissions, type SavedKind, type ScheduleFields, type ScheduleRow, type TokenRow } from "./store";
+import { SAVED_KINDS, Store, type Change, type Permissions, type SavedKind, type ScheduleFields, type ScheduleRow, type TokenRow } from "./store";
 import { compareVersions, latestRelease, nextReleases, parseVersion, suggestRelease, validateDeployment, validatePatchAfterDays, validatePromotion, validateRelease, validateSchedule, validateTiming, validateToken, workflowReference, type DeploymentFields, type ReleaseFields, type Validation } from "./validation";
+import { madeStale, type Delivery, type SavedRelease } from "./webhook";
 
 const PUBLIC_DIR = join(import.meta.dir, "..", "public");
 /**
@@ -212,7 +213,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       writtenAt.set(repository.toLowerCase(), now());
       // What GitHub did stands whether or not this can be noted, and its answer must reach whoever asked for it.
       try {
-        markChanged(repository);
+        markChanged(repository, SAVED_KINDS.map((resource) => ({ resource, repository })));
       } catch (err) {
         log.error("Marking saved answers failed", { error: err, repository });
       }
@@ -480,6 +481,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       repository,
       checkedAt,
       mode: state.workflow ? ("dispatch" as const) : ("tag" as const),
+      workflow: state.workflow,
       attempt,
       htmlUrl: state.htmlUrl,
       defaultBranch: state.defaultBranch,
@@ -1074,8 +1076,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   // then reads the saved answers again, one repository at a time. A burst of runs larger than the queue falls back to
   // the normal poll. Marks are stored, so a repository this process never gets to is found by a later tick.
   const pendingRuns = new Map<number, string>();
-  /** A repository whose saved answers are to be read again, and what pages are told of then: the runs that were heard of, and `seen` as in `Change`. */
-  type Reread = { repository: string; runs: Set<number | undefined>; seen?: string };
+  /** A repository whose saved answers are to be read again, and what pages are told of then: the changes, each once, and `seen` as in `Change`. */
+  type Reread = { repository: string; changes: Map<string, Change>; seen?: string };
   /** Repositories still being heard of, each until it goes quiet. */
   const settling = new Map<string, Reread & { since: number; timer?: ReturnType<typeof setTimeout> }>();
   /** Repositories whose turn it is. */
@@ -1091,19 +1093,20 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     work();
   }
 
-  /** Something changed in a repository, perhaps in one run. What is saved about it no longer stands, and is read again once it goes quiet. */
-  function markChanged(repository: string, runId?: number): Reread {
-    for (const kind of ["runs", "release"] as const) {
+  /** Something changed in a repository. What is saved of it no longer stands, and is read again once it goes quiet. */
+  function markChanged(repository: string, changes: Change[]): Reread {
+    const kinds = SAVED_KINDS.filter((kind) => changes.some((c) => c.resource === kind));
+    for (const kind of kinds) {
       const key = readKey(kind, repository);
       const read = reads.get(key);
       if (read) overtaken.add(read);
       reads.delete(key);
     }
-    store.markSaved(source, repository, now());
+    store.markSaved(source, kinds, repository, now());
     const key = repository.toLowerCase();
-    const entry = settling.get(key) ?? { repository, runs: new Set(), since: performance.now() };
+    const entry = settling.get(key) ?? { repository, changes: new Map<string, Change>(), since: performance.now() };
     settling.set(key, entry);
-    entry.runs.add(runId);
+    for (const change of changes) entry.changes.set(JSON.stringify(change), change);
     entry.seen = undefined;
     clearTimeout(entry.timer);
     entry.timer = setTimeout(() => settled(key), Math.max(0, Math.min(SETTLE_MS, entry.since + SETTLE_LIMIT_MS - performance.now())));
@@ -1112,10 +1115,10 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
 
   /** A repository went quiet, or was heard of for long enough. */
   function settled(key: string): void {
-    const { timer, repository, runs, seen } = settling.get(key)!;
+    const { timer, repository, changes, seen } = settling.get(key)!;
     clearTimeout(timer);
     settling.delete(key);
-    due.set(key, { repository, runs: runs.union(due.get(key)?.runs ?? new Set()), seen });
+    due.set(key, { repository, changes: new Map([...(due.get(key)?.changes ?? []), ...changes]), seen });
     work();
   }
 
@@ -1125,7 +1128,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     for (const { repository } of store.markedAnswers(source)) {
       const key = repository.toLowerCase();
       if (settling.has(key) || due.has(key) || now() < (failing.get(key) ?? 0)) continue;
-      due.set(key, { repository, runs: new Set([undefined]) });
+      due.set(key, { repository, changes: new Map() });
     }
     if (due.size) work();
   }
@@ -1162,22 +1165,25 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
 
   /**
    * Read a repository's marked answers again, then tell open pages there is something new to read. Another caller may
-   * have read some of them since; pages are told all the same. One that fails stays marked, for a later tick.
+   * have read some of them since; pages are told all the same. One that fails stays marked, for a later tick to read and tell of.
    */
-  async function reread(key: string, { repository, runs, seen }: Reread): Promise<void> {
+  async function reread(key: string, { repository, changes, seen }: Reread): Promise<void> {
     if (github.limited) return;
     const marked = store.markedAnswers(source).filter((m) => m.repository.toLowerCase() === key);
     const results = await Promise.allSettled(marked.map((m) => answerAbout(m.kind, m.repository)));
-    const read = results.filter((r) => r.status === "fulfilled").length;
-    if (read < marked.length) failing.set(key, failing.has(key) ? now() + MINUTE : now());
+    const failed = marked.filter((_, i) => results[i]!.status === "rejected").map((m): string => m.kind);
+    if (failed.length) failing.set(key, failing.has(key) ? now() + MINUTE : now());
     else failing.delete(key);
-    if (marked.length && !read) return;
-    publish([...runs].map((id) => ({ resource: "runs", repository, ...(id !== undefined && { id }), ...(seen && { seen }) })));
+    const told = [...changes.values()];
+    // One marked by an earlier change, which could not be read then, is news too.
+    for (const { kind } of marked) if (!told.some((c) => c.resource === kind)) told.push({ resource: kind, repository });
+    const readable = told.filter((c) => !failed.includes(c.resource));
+    if (readable.length) publish(readable.map((c) => ({ ...c, ...(seen && { seen }) })));
   }
 
   /**
-   * A webhook delivery from the GitHub App. A signed one is recorded, and what is saved about its repository is read
-   * again, so a job starting or a run finishing is on open pages in moments and on the next page to open.
+   * A webhook delivery from the GitHub App. A signed one is recorded, and what it makes out of date is read again, so a
+   * job starting or a run finishing is on open pages in moments and on the next page to open.
    */
   async function delivery(req: Request): Promise<Response> {
     const hook = store.getWebhook();
@@ -1190,7 +1196,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       log.warn("Webhook delivery rejected", { reason: "signature", delivery: req.headers.get("x-github-delivery") });
       return json({ error: "Invalid signature" }, 401);
     }
-    let payload: { repository?: { full_name?: unknown }; workflow_run?: { id?: number }; workflow_job?: { run_id?: number } };
+    let payload: Delivery;
     try {
       payload = JSON.parse(body);
     } catch {
@@ -1199,13 +1205,13 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     const name = payload?.repository?.full_name;
     const repository = typeof name === "string" ? name : null;
     const event = req.headers.get("x-github-event") ?? "unknown";
-    const runId = event === "workflow_run" ? payload?.workflow_run?.id : event === "workflow_job" ? payload?.workflow_job?.run_id : undefined;
-    const run = Number.isSafeInteger(runId) ? runId : undefined;
     store.recordDelivery(event, repository, now());
     let marked: Reread | undefined;
     if (repository) {
       github.invalidateReads(repository);
-      marked = markChanged(repository, run);
+      const changes = madeStale(event, repository, payload, store.savedRelease(source, repository) as SavedRelease | null);
+      marked = markChanged(repository, changes);
+      const run = changes.find((c) => c.id)?.id;
       if (run) queueRun(repository, run);
     }
     publish();
