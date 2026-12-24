@@ -410,6 +410,14 @@ export class GitHubClient {
     return { items, truncated: url !== null };
   }
 
+  /** The webhook events the App is subscribed to, and the page of its settings on GitHub where they are chosen. */
+  async appEvents(): Promise<{ events: string[]; settingsUrl: string }> {
+    const { body } = await this.readPage("/app", this.appJwt(), "Reading the GitHub App failed");
+    const app = body as { slug: string; html_url: string; events: string[]; owner: { login: string; type: string } };
+    const owner = app.owner.type === "Organization" ? `/organizations/${encodeURIComponent(app.owner.login)}` : "";
+    return { events: app.events, settingsUrl: new URL(`${owner}/settings/apps/${encodeURIComponent(app.slug)}/permissions`, app.html_url).href };
+  }
+
   /** Every repository of every installation, keyed by lower-case full name. */
   private async loadInstalled(): Promise<Map<string, Installed>> {
     const repositories = new Map<string, Installed>();

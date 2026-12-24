@@ -19,7 +19,7 @@ const DAY = 24 * HOUR;
  * - Releases: six of the seven demo repositories, one of them releasing tag last, one with an automatic patch release,
  *   two that deploy to staging and production, and one whose view was saved three hours ago and can't be read again.
  * - Tokens: three, with narrow, release and read-only reach; one of them created a schedule.
- * - Webhook: set up, its last delivery a job starting moments ago.
+ * - Webhook: set up, its last delivery a job starting moments ago, with three of the events it needs missing in the App.
  */
 export function seedDemo({ store, source }: Pick<App, "store" | "source">, fake: FakeGitHub, now: number): void {
   const [api, web, mobile, site, , cli, worker] = DEMO_REPOSITORIES as [string, string, string, string, string, string, string];

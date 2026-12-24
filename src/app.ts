@@ -7,7 +7,7 @@ import { GitHubClient, GitHubError, LOG_LIMIT_BYTES, PROMOTE_WORKFLOW, STAGING_W
 import { Logger } from "./log";
 import { createMcp } from "./mcp";
 import { CALLBACK_PATH, Oidc } from "./oidc";
-import { DEPLOY_JOBS, OUTCOMES, deployedRunSha, environmentView, jobView, occurrenceViews, promotionRunTag, promotionView, rebuildRunTag, releaseAttempt, releaseRunTag, runView, scheduleView, scheduleViews, tokenView, webhookView, type Environment, type Outcome } from "./projection";
+import { DEPLOY_JOBS, OUTCOMES, deployedRunSha, environmentView, jobView, occurrenceViews, promotionRunTag, promotionView, rebuildRunTag, releaseAttempt, releaseRunTag, runView, scheduleView, scheduleViews, tokenView, webhookEventsView, webhookView, type Environment, type Outcome } from "./projection";
 import { TIME_ZONES, occurrences, parseCron, runsCloserThan } from "./cron";
 import { CowtailNotifier } from "./notify";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
@@ -1216,7 +1216,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     let marked: Reread | undefined;
     if (repository) {
       github.invalidateReads(repository);
-      marked = markChanged(repository, changes);
+      if (changes.length) marked = markChanged(repository, changes);
       const run = changes.find((c) => c.id)?.id;
       if (run) queueRun(repository, run);
     }
@@ -1514,6 +1514,11 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         log.info("Webhook secret made", { by: who(principal) });
       }
       return json(webhookView(store.getWebhook()), method === "POST" ? 201 : 200);
+    }
+
+    if (resource === "webhook" && rawId === "events" && parts.length === 2 && method === "GET") {
+      operatorOnly(principal);
+      return json(webhookEventsView(await fromGitHub("the App's events", () => github.appEvents())));
     }
 
     if (resource === "github-usage" && parts.length === 1 && method === "GET") {
