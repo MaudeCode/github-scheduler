@@ -7,8 +7,9 @@ import type { AttemptOutcome, DispatchRequest, UsageRow } from "./store";
 export const API_VERSION = "2026-03-10";
 const TOKEN_REFRESH_MARGIN_MS = 5 * 60_000;
 const DEFAULT_RETRY_MS = 60_000;
-const INSTALLED_TTL_MS = 60_000;
 const HOUR_MS = 60 * 60_000;
+/** How long the list of installed repositories is reused. GitHub reports each change to it, which ends that early. */
+const INSTALLED_TTL_MS = HOUR_MS;
 /** Leave headroom below GitHub's shared secondary limit when a page fans out across installations. */
 const MAX_CONCURRENT_REQUESTS = 8;
 /** How long a repository's workflow and ref lists are reused before GitHub is asked again. */
@@ -20,6 +21,8 @@ export const STAGING_WORKFLOW = "deploy-staging.yml";
 export const PROMOTE_WORKFLOW = "promote-production.yml";
 /** Branch and tag lists stop after this many pages of 100. */
 const REF_PAGE_LIMIT = 10;
+/** A tag may be of another tag. Anyone who can push tags decides how deep that goes, and each level is a request. */
+const TAG_DEPTH_LIMIT = 5;
 /** The answers kept to revalidate: at most this many, of this many bytes together, and none larger than the last. */
 const KEPT_ANSWERS = 512;
 const KEPT_BYTES = 32 * 1024 * 1024;
@@ -60,6 +63,8 @@ export type WorkflowRun = {
 
 export type WorkflowStep = { number: number; name: string; status: string; conclusion: string | null; startedAt: string | null; completedAt: string | null };
 export type WorkflowJob = { id: number; name: string; status: string; conclusion: string | null; startedAt: string | null; completedAt: string | null; htmlUrl: string | null; steps: WorkflowStep[] };
+/** What a tag's ref points at: a commit, or an annotated tag object. */
+export type TagRef = { sha: string; type: string };
 export type ReleaseState = {
   defaultBranch: string;
   /** The repository's page on GitHub, the base of its tag and compare links. */
@@ -67,6 +72,8 @@ export type ReleaseState = {
   head: { sha: string; message: string; committedAt: string | null; url: string | null };
   /** Every tag name starting with "v". */
   tags: string[];
+  /** What each of them points at. */
+  refs: Map<string, TagRef>;
   /** The release workflow's file when the repository releases by dispatch (tag last), or null when it releases by tag. */
   workflow: string | null;
   /** The TestFlight Public workflow's file when the repository has one that takes `tag` by dispatch, else null. */
@@ -301,9 +308,11 @@ export class GitHubClient {
   private async accessToken(installation: number, body: unknown): Promise<{ token: string; expires_at: string }> {
     const res = await this.request("POST", `/app/installations/${installation}/access_tokens`, this.appJwt(), body);
     if (!res.ok) {
-      // A missing installation means the App was reinstalled or removed: list installations again.
-      if (res.status === 404 && this.installed) this.installed.loadedAt = 0;
-      throw await this.fail(res, "Installation token request failed");
+      const error = await this.fail(res, "Installation token request failed");
+      // A missing installation means the App was reinstalled or removed, and a missing repository that it left the
+      // installation. A 422 about permissions names no repository.
+      if (res.status === 404 || (res.status === 422 && /repository/i.test(error.message))) this.invalidateInstalled();
+      throw error;
     }
     const token = (await res.json()) as { token: string; expires_at: string };
     this.opts.log.addSecret(token.token);
@@ -416,20 +425,39 @@ export class GitHubClient {
     return repositories;
   }
 
+  /** The list of installed repositories changed: the next caller reads it again, and a read in flight, which can predate that, is not kept. */
+  invalidateInstalled(): void {
+    if (this.installed) this.installed.loadedAt = -Infinity;
+    this.loading = undefined;
+  }
+
+  /** Read the list, shared by callers at the same moment, and keep it unless it was invalidated meanwhile. */
+  private refreshInstalled(): Promise<Map<string, Installed>> {
+    if (this.loading) return this.loading;
+    const loading = this.loadInstalled()
+      .then((repositories) => {
+        if (this.loading === loading) this.installed = { repositories, loadedAt: this.opts.now() };
+        return repositories;
+      })
+      .finally(() => {
+        if (this.loading === loading) this.loading = undefined;
+      });
+    return (this.loading = loading);
+  }
+
   /**
-   * Installed repositories, cached for a minute. A failed refresh keeps the last good list;
-   * with no list ever loaded, the error propagates.
+   * Installed repositories, cached for an hour or until GitHub reports a change. A failed refresh keeps the last good
+   * list; with no list ever loaded, the error propagates.
    */
   private async installedMap(refresh = false): Promise<Map<string, Installed>> {
     if (this.installed && !refresh && this.opts.now() - this.installed.loadedAt < INSTALLED_TTL_MS) return this.installed.repositories;
     try {
-      this.loading ??= this.loadInstalled().finally(() => (this.loading = undefined));
-      this.installed = { repositories: await this.loading, loadedAt: this.opts.now() };
+      return await this.refreshInstalled();
     } catch (err) {
       if (!this.installed) throw err;
       this.opts.log.warn("Refreshing installed repositories failed; using the last list", { error: err });
+      return this.installed.repositories;
     }
-    return this.installed.repositories;
   }
 
   /** The installed repository by name (case-insensitive), refreshing once on a miss. Null when not installed. */
@@ -682,17 +710,19 @@ export class GitHubClient {
     const token = await this.repositoryToken(target, CONTENTS);
     const [commit, refs, workflow, publicWorkflow, stagingWorkflow, promoteWorkflow] = await Promise.all([
       this.get<{ sha: string; html_url?: string; commit: { message: string; committer?: { date?: string } } }>(target, `/commits/${encodeURIComponent(repo.default_branch)}`, "Reading the default branch failed", CONTENTS),
-      this.paginate(`${repoPath(target)}/git/matching-refs/tags/v?per_page=100`, token, (b) => b as { ref: string }[], "Listing tags failed"),
+      this.paginate(`${repoPath(target)}/git/matching-refs/tags/v?per_page=100`, token, (b) => b as { ref: string; object: TagRef }[], "Listing tags failed"),
       this.releaseWorkflow(target),
       this.contractWorkflow(target, PUBLIC_WORKFLOW, "takesTag"),
       this.contractWorkflow(target, STAGING_WORKFLOW, "takesSha"),
       this.contractWorkflow(target, PROMOTE_WORKFLOW, "takesSha"),
     ]);
+    const tags = new Map(refs.items.map((r) => [r.ref.replace(/^refs\/tags\//, ""), r.object]));
     return {
       defaultBranch: repo.default_branch,
       htmlUrl: repo.html_url,
       head: { sha: commit.sha, message: commit.commit.message.split("\n")[0]!, committedAt: commit.commit.committer?.date ?? null, url: commit.html_url ?? null },
-      tags: refs.items.map((r) => r.ref.replace(/^refs\/tags\//, "")),
+      tags: [...tags.keys()],
+      refs: tags,
       workflow: workflow?.file ?? null,
       rebuild: workflow?.rebuild ?? false,
       publicWorkflow,
@@ -725,38 +755,44 @@ export class GitHubClient {
     }
   }
 
-  /** What a tag's ref points at: a commit, or an annotated tag object. Null when there is no such tag. */
-  private async tagRef(repository: string, tag: string): Promise<{ sha: string; type: string } | null> {
+  /** What a tag's ref points at. Null when there is no such tag. */
+  private async tagRef(repository: string, tag: string): Promise<TagRef | null> {
     try {
-      return (await this.get<{ object: { sha: string; type: string } }>(repository, `/git/ref/tags/${encodeURIComponent(tag)}`, "Reading tag failed", CONTENTS)).object;
+      return (await this.get<{ object: TagRef }>(repository, `/git/ref/tags/${encodeURIComponent(tag)}`, "Reading tag failed", CONTENTS)).object;
     } catch (err) {
       if (err instanceof GitHubError && err.status === 404) return null;
       throw err;
     }
   }
 
-  private tagObject(repository: string, sha: string) {
-    return this.get<{ object: { sha: string }; tagger?: { date?: string } }>(repository, `/git/tags/${sha}`, "Reading tag failed", CONTENTS);
+  /** The commit `ref` leads to, through annotated tag objects, and the date of the first of those that has one. */
+  private async peel(repository: string, ref: TagRef): Promise<{ commit: string; date?: string }> {
+    let date: string | undefined;
+    let name: string | undefined;
+    for (let depth = 0; ref.type === "tag"; depth++) {
+      if (depth === TAG_DEPTH_LIMIT) throw new GitHubError(`Tag ${name} is nested more than ${TAG_DEPTH_LIMIT} deep`, null);
+      const tag = await this.get<{ tag: string; object: TagRef; tagger?: { date?: string } }>(repository, `/git/tags/${ref.sha}`, "Reading tag failed", CONTENTS);
+      name ??= tag.tag;
+      date ??= tag.tagger?.date;
+      ref = tag.object;
+    }
+    return { commit: ref.sha, date };
   }
 
   /** The commit a tag points at, through an annotated tag object; null when there is no such tag. */
   async taggedCommit(repository: string, tag: string): Promise<string | null> {
     const ref = await this.tagRef(repository, tag);
-    if (!ref || ref.type !== "tag") return ref?.sha ?? null;
-    return (await this.tagObject(repository, ref.sha)).object.sha;
+    return ref && (await this.peel(repository, ref)).commit;
   }
 
   /**
-   * When a tag was made, in epoch ms: an annotated tag's own date, else its commit's. Null when there is no such tag.
+   * The commit a tag is of, and when the tag was made, in epoch ms: an annotated tag's own date, else its commit's.
    * A lightweight tag on an older commit reads as older than it is, which only brings an automatic patch forward.
    */
-  async taggedAt(repository: string, tag: string): Promise<number | null> {
-    const ref = await this.tagRef(repository, tag);
-    if (!ref) return null;
-    const date = async (sha: string) => (await this.get<{ commit: { committer?: { date?: string } } }>(repository, `/commits/${sha}`, "Reading the tagged commit failed", CONTENTS)).commit.committer?.date;
-    const tagged = ref.type === "tag" ? await this.tagObject(repository, ref.sha) : null;
-    const at = tagged?.tagger?.date ?? (await date(tagged?.object.sha ?? ref.sha));
-    return at ? Date.parse(at) : null;
+  async tagged(repository: string, ref: TagRef): Promise<{ commit: string; at: number | null }> {
+    const { commit, date } = await this.peel(repository, ref);
+    const at = date ?? (await this.get<{ commit: { committer?: { date?: string } } }>(repository, `/commits/${commit}`, "Reading the tagged commit failed", CONTENTS)).commit.committer?.date;
+    return { commit, at: at ? Date.parse(at) : null };
   }
 
   /**

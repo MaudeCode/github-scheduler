@@ -90,7 +90,7 @@ test("a delivery the server had no time to act on is acted on after a restart", 
 test("opening Releases again within a minute asks GitHub nothing, whoever opens it", async () => {
   await listed();
   await get("/api/meta"); // the list of installed repositories is older than the first opening
-  h.clock.advance(30_000);
+  h.clock.advance(60 * MINUTE - 30_000);
   const first = await get(RELEASE);
   const { secret } = (await h.call("POST", "/api/tokens", { name: "agent", permissions: { release: true }, repositories: [repository] })).body;
   h.clock.advance(MINUTE - 1);
@@ -214,7 +214,7 @@ test("a re-read GitHub refuses keeps the saved copy, waits out a rate limit, and
   const deliverRun = await listed();
   await get("/api/runs");
   const run = addRun();
-  h.clock.advance(2 * MINUTE); // past the list of installed repositories, whose read is refused
+  h.clock.advance(61 * MINUTE); // past the list of installed repositories, whose read is refused
   h.fake.faults.repositories.push({ kind: "status", status: 429, headers: { "retry-after": "60" }, body: { message: "API rate limit exceeded" } });
   await deliverRun(run.id);
   await h.app.drain();

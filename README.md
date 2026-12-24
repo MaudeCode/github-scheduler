@@ -144,13 +144,13 @@ The service must reach the issuer over HTTPS from where it runs; inside a cluste
 
 ## Repositories
 
-The repositories you can schedule are the ones the GitHub App is installed on. There is no separate allowlist. To add a repository, add it to the App's installation in GitHub ("Only select repositories"); the API accepts it immediately, and the schedule form lists it within a minute (reload the page). The service reuses one metadata-only token and one `actions: read` token per installation. Dispatch uses a separate token limited to the one repository and `actions: write`. Listing workflow files, branches and tags uses a token limited to the one repository and `contents: read`, only when the App has that permission. A repository's workflow and ref lists are reused for a minute, so a new workflow or branch shows up in the form within a minute.
+The repositories you can schedule are the ones the GitHub App is installed on. There is no separate allowlist. To add a repository, add it to the App's installation in GitHub ("Only select repositories"); the API accepts it by name immediately. Scheduler lists the installed repositories once an hour, and again as soon as the [webhook](#webhook) reports that they changed, so with the webhook the schedule form has it the next time it loads, and without one within an hour. The service reuses one metadata-only token and one `actions: read` token per installation. Dispatch uses a separate token limited to the one repository and `actions: write`. Listing workflow files, branches and tags uses a token limited to the one repository and `contents: read`, only when the App has that permission. A repository's workflow and ref lists are reused for a minute, so a new workflow or branch shows up in the form within a minute.
 
 Release and schedule discovery share a repository’s workflow directory for a minute and read each distinct workflow file once per process by its blob SHA.
 
 Scheduler shares in-flight token refreshes and identical repository JSON reads, including pages of jobs. Webhooks and writes detach older reads so later callers get fresh data. Every repository JSON read whose last answer had an ETag sends it, so GitHub answers `304` without a body when nothing has changed; job logs do not. A `304` is free of GitHub's primary rate limit, but it is still a request. The answers are kept per installation, permission set and page, so they outlive an access token, and a webhook or write leaves them in place because GitHub is always asked whether they still hold. Scheduler keeps the 512 most recently used, up to 32 MB together and 256 KB each; any other read is made in full. Scheduler limits GitHub API traffic to eight simultaneous requests across all callers. If GitHub throttles a request, queued calls honor the same backoff before reaching GitHub. The log records the affected endpoint, GitHub's request ID and the retry time.
 
-If you remove a repository from the installation, its schedules stay, but each dispatch is recorded as rejected with "GitHub App is not installed on owner/repo" and nothing is sent. If GitHub cannot be reached, the last loaded list keeps working; a freshly started service that has never loaded the list refuses new schedules with a 503 until it can.
+If you remove a repository from the installation, its schedules stay, but each dispatch is recorded as rejected with "GitHub App is not installed on owner/repo" and nothing is sent. Without the webhook, the first dispatch after that can be recorded as `not_sent` instead: GitHub's refusal is how Scheduler finds out, and the retry is rejected. If GitHub cannot be reached, the last loaded list keeps working; a freshly started service that has never loaded the list refuses new schedules with a 503 until it can.
 
 The old `GITHUB_REPOSITORIES` allowlist is no longer supported. If it is still set, the service refuses to start rather than silently allowing every installed repository; restrict repositories in the App's installation and remove the variable.
 
@@ -366,6 +366,14 @@ Scheduler saves its last answer from GitHub for each repository on the Releases 
 
 Each answer carries `checkedAt`, when its read of GitHub started. The Releases and Runs pages show how long ago that was, or "Checking…" until this visit's first read answers; a repository on Releases whose last read failed keeps its version under a warning. An answer is saved only over one whose read started earlier, so a slow read never replaces a newer one. A browser also keeps its own last answers and paints whichever copy is newer. Removing a repository from Releases deletes its saved view.
 
+Some answers cannot change. For a repository on the Releases page they are saved, and while one is kept GitHub is not asked for it again: not after a restart, nor by a `fresh=1` read or an automatic patch release.
+
+- the commits between two commits, by both SHAs
+- the commit a release tag is of and its date, by the SHA the tag points at, so a tag that was moved is read again
+- whether a finished staging or production run deployed, by run and attempt, once all its jobs have finished, so a re-run is read again
+
+The newest 20 of each are kept per repository. Removing the repository from Releases deletes them.
+
 ## Webhook
 
 Visible Runs and Releases pages also recover missed deliveries. Active work is checked every 10 seconds. An idle page checks after one minute, then two, then every four minutes at most between checks. Each interval starts after the previous read finishes. The same fallback covers a failed first read. A foreground return refreshes immediately. When the event stream drops or a live read fails, the page shows connection status and a retry icon. Retrying refreshes data without repeating an action or reloading an open editor. With the webhook, the GitHub App tells Scheduler the moment a workflow run or job is queued, starts, waits for approval or finishes, and the Runs and Releases pages can refresh the affected repository without reloading unrelated pages. A delivery has the [saved answers](#saved-answers) it can have changed read again, and open pages are told when the new ones are there, so many tabs cost one read. That refreshes the affected release row even when it is unselected or the phone is showing only the list.
@@ -374,7 +382,7 @@ Set it up from **Settings → Webhook** (`/webhook`):
 
 1. Press the **+** button (Make a secret). The page shows the payload URL (this site's address plus `/webhooks/github`) and the secret, each with a copy button.
 2. In the GitHub App's settings, under **Webhook**: tick **Active**, paste the URL and the secret, and keep the content type `application/json`.
-3. Under **Permissions & events → Subscribe to events**, tick **Workflow runs** and **Workflow jobs**. The App's existing **Actions** permission covers both.
+3. Under **Permissions & events → Subscribe to events**, tick **Workflow runs** and **Workflow jobs**. The App's existing **Actions** permission covers both. GitHub also reports which repositories the App is installed on; that needs no subscription.
 4. Back on the Webhook page, the last delivery and its event show as soon as one arrives; GitHub's **Recent Deliveries** can send one again.
 
 GitHub must be able to reach `/webhooks/github` over the internet; the rest of the site can stay private. A new secret replaces the old one at once, so deliveries are refused (`401`) until the App has it. A delivery carries no instruction Scheduler acts on beyond reading GitHub again, so a forged one could only cost reads; the signature still keeps that from happening.
@@ -386,6 +394,8 @@ GitHub must be able to reach `/webhooks/github` over the internet; the rest of t
 | `workflow_run` | yes | yes | when the run can change it (below) |
 | `workflow_job` | no | yes | no |
 | Any other event | yes | yes | yes |
+
+An `installation` or `installation_repositories` delivery is about no repository. It has the list of installed repositories read again.
 
 A run can change its repository's release view when:
 

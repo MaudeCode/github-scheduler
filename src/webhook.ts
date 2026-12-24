@@ -33,10 +33,13 @@ function changesRelease(run: NonNullable<Delivery>["workflow_run"], view: SavedR
 }
 
 /**
- * What a delivery about a repository makes out of date: its list of `runs`, one `run`'s jobs, its `release` view.
+ * What a delivery makes out of date: a repository's list of `runs`, one `run`'s jobs, its `release` view, or the list of
+ * `installed` repositories. GitHub sends the events about that one to every App, subscribed or not, naming no `repository`.
  * `release` is the saved view, null without one. An event that is about neither a run nor a job may have changed anything.
  */
-export function madeStale(event: string, repository: string, payload: Delivery, release: SavedRelease | null): Change[] {
+export function madeStale(event: string, repository: string | null, payload: Delivery, release: SavedRelease | null): Change[] {
+  if (event === "installation" || event === "installation_repositories") return [{ resource: "installed" }];
+  if (!repository) return [];
   const about = (resource: string, id?: unknown): Change => ({ resource, repository, ...(Number.isSafeInteger(id) && { id: id as number }) });
   const job = event === "workflow_job";
   const run = event === "workflow_run" ? payload?.workflow_run : undefined;

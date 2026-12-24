@@ -3,7 +3,7 @@ import { readdirSync } from "node:fs";
 import { extname, join } from "node:path";
 import { Auth, SESSION_COOKIE, mintTokenSecret, type Identity, type Principal } from "./auth";
 import type { Config } from "./config";
-import { GitHubClient, GitHubError, LOG_LIMIT_BYTES, PROMOTE_WORKFLOW, STAGING_WORKFLOW, type ReleaseState, type WorkflowRun } from "./github";
+import { GitHubClient, GitHubError, LOG_LIMIT_BYTES, PROMOTE_WORKFLOW, STAGING_WORKFLOW, type ReleaseState, type TagRef, type WorkflowRun } from "./github";
 import { Logger } from "./log";
 import { createMcp } from "./mcp";
 import { CALLBACK_PATH, Oidc } from "./oidc";
@@ -11,7 +11,7 @@ import { DEPLOY_JOBS, OUTCOMES, deployedRunSha, environmentView, jobView, occurr
 import { TIME_ZONES, occurrences, parseCron, runsCloserThan } from "./cron";
 import { CowtailNotifier } from "./notify";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
-import { SAVED_KINDS, Store, type Change, type Permissions, type SavedKind, type ScheduleFields, type ScheduleRow, type TokenRow } from "./store";
+import { SAVED_KINDS, Store, type Change, type FixedKind, type Permissions, type SavedKind, type ScheduleFields, type ScheduleRow, type TokenRow } from "./store";
 import { compareVersions, latestRelease, nextReleases, parseVersion, suggestRelease, validateDeployment, validatePatchAfterDays, validatePromotion, validateRelease, validateSchedule, validateTiming, validateToken, workflowReference, type DeploymentFields, type ReleaseFields, type Validation } from "./validation";
 import { madeStale, type Delivery, type SavedRelease } from "./webhook";
 
@@ -380,14 +380,20 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return tagged === null ? cutAt : Math.max(tagged, cutAt ?? 0);
   }
 
-  /** When each release was tagged, by repository and tag. A tag does not move, so its date is read once. */
-  const releaseDates = new Map<string, number>();
-  async function releasedAt(repository: string, tag: string): Promise<number | null> {
-    const key = `${repository.toLowerCase()} ${tag}`;
-    const at = releaseDates.get(key) ?? (await fromGitHub("the release's date", () => github.taggedAt(repository, tag)));
-    if (at !== null) releaseDates.set(key, at);
-    return madeAt(repository, tag, at);
+  /**
+   * An answer that cannot change once given, known by the SHAs or run attempt it is about: the saved one, or what
+   * `read` gets from GitHub. That is saved unless `final` says it can still change.
+   */
+  async function fixed<T>(kind: FixedKind, repository: string, key: string, read: () => Promise<T>, final = () => true): Promise<T> {
+    const saved = store.fixedAnswer(source, kind, repository, key);
+    if (saved !== undefined) return saved as T;
+    const answer = await read();
+    if (final()) store.keepFixed(source, kind, repository, key, answer);
+    return answer;
   }
+
+  /** The commit a release is of and when it was tagged. Known by what the tag points at, because a tag can be moved. */
+  const taggedAs = (repository: string, ref: TagRef) => fixed("tag", repository, ref.sha, () => fromGitHub("the release's date", () => github.tagged(repository, ref)));
 
   /** A dispatch repository's release runs, newest first. Each names its version in its title. */
   // A release is a dispatch of its workflow. Asking for those alone, a full page of them, keeps a release that is
@@ -401,19 +407,16 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   // ponytail: the newest 100, so promoting a commit that staging deployed before those means deploying it there again.
   const deploymentRuns = async (repository: string, workflow: string, branch: string) => (await fromGitHub("the deployment runs", () => github.listRuns(repository, { workflow, branch, limit: 100 }))).filter((r) => r.event === "workflow_run" || r.event === "workflow_dispatch");
 
-  /** Whether a run deployed, by run and attempt. A finished attempt does not change, so its jobs are read once. */
-  const deployed = new Map<string, Promise<boolean>>();
   /** A run counts only when its deploying job succeeded: one without credentials skips that job and still ends "success". */
-  function didDeploy(repository: string, run: WorkflowRun, environment: Environment): Promise<boolean> {
-    if (run.conclusion !== "success") return Promise.resolve(false);
-    const key = `${run.id}.${run.attempt}`;
-    const known = deployed.get(key);
-    if (known) return known;
-    const read = fromGitHub("the deployment's jobs", () => github.listJobs(repository, run.id)).then((jobs) => jobs.some((j) => j.name === DEPLOY_JOBS[environment] && j.conclusion === "success"));
-    if (deployed.size >= 1000) deployed.delete(deployed.keys().next().value!);
-    deployed.set(key, read);
-    read.catch(() => deployed.delete(key));
-    return read;
+  async function didDeploy(repository: string, run: WorkflowRun, environment: Environment): Promise<boolean> {
+    if (run.conclusion !== "success") return false;
+    let finished = false;
+    return fixed("deployment", repository, `${run.id}.${run.attempt}`, async () => {
+      const jobs = await fromGitHub("the deployment's jobs", () => github.listJobs(repository, run.id));
+      // GitHub's job list can trail the run, and a re-run's jobs take the place of these.
+      finished = jobs.length > 0 && jobs.every((j) => j.status === "completed");
+      return jobs.some((j) => j.name === DEPLOY_JOBS[environment] && j.conclusion === "success");
+    }, () => finished);
   }
 
   /** The commit an environment runs: that of the successful run that finished last, which a re-run of an older one can be. */
@@ -437,8 +440,10 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return { staging, production, aheadOfProduction, canPromote: state.promoteWorkflow !== null && aheadOfProduction && !promoting };
   }
 
-  async function compareRelease(repository: string, state: Omit<ReleaseState, "tags">, latest: string | null) {
-    const unreleased = latest ? await fromGitHub("unreleased commits", () => github.unreleased(repository, latest, state.head.sha)) : null;
+  async function compareRelease(repository: string, state: Omit<ReleaseState, "tags">, latest: string | null, base: string | null) {
+    const head = state.head.sha;
+    // Asked for by both SHAs, as it is saved: the tag's name could have moved since it was read.
+    const unreleased = base ? await fixed("comparison", repository, `${base}...${head}`, () => fromGitHub("unreleased commits", () => github.unreleased(repository, base, head))) : null;
     return {
       unreleased: unreleased && unreleased.count,
       commits: (unreleased?.commits ?? []).slice(0, UNRELEASED_SHOWN).map(({ body: _, ...c }) => c),
@@ -454,12 +459,13 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     const { tags, ...state } = await fromGitHub("the repository's releases", () => github.releaseState(repository));
     const latest = latestRelease(tags);
     const stable = state.rebuild ? latestRelease(tags, true) : null;
+    const tagged = latest ? taggedAs(repository, state.refs.get(latest)!) : null;
     const [comparison, runs, released, promotions, staging, production] = await Promise.all([
-      compareRelease(repository, state, latest),
+      Promise.resolve(tagged).then((t) => compareRelease(repository, state, latest, t && t.commit)),
       state.workflow
         ? releaseRuns(repository, state.workflow)
         : latest ? fromGitHub("the release's runs", () => github.listRuns(repository, { branch: latest, event: "push", limit: 10 })) : [],
-      latest ? releasedAt(repository, latest) : null,
+      Promise.resolve(tagged).then((t) => t && madeAt(repository, latest!, t.at)),
       state.publicWorkflow ? releaseRuns(repository, state.publicWorkflow) : [],
       state.stagingWorkflow ? deploymentRuns(repository, state.stagingWorkflow, state.defaultBranch) : [],
       state.promoteWorkflow ? deploymentRuns(repository, state.promoteWorkflow, state.defaultBranch) : [],
@@ -587,8 +593,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         const state = await github.releaseState(repository);
         const latest = latestRelease(state.tags);
         if (!latest) continue;
-        // Read fresh, not from the kept dates: this is what decides a release.
-        const made = madeAt(repository, latest, await github.taggedAt(repository, latest));
+        const made = madeAt(repository, latest, (await taggedAs(repository, state.refs.get(latest)!)).at);
         if (made !== null && now() - made < days * DAY) continue;
         // ponytail: a tag-last release of another version still running is not waited for; its tag makes this patch's preflight refuse it, and the next check cuts after it.
         const tag = nextReleases(latest).patch;
@@ -1206,10 +1211,11 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     const repository = typeof name === "string" ? name : null;
     const event = req.headers.get("x-github-event") ?? "unknown";
     store.recordDelivery(event, repository, now());
+    const changes = madeStale(event, repository, payload, repository ? (store.savedRelease(source, repository) as SavedRelease | null) : null);
+    if (changes.some((c) => c.resource === "installed")) github.invalidateInstalled();
     let marked: Reread | undefined;
     if (repository) {
       github.invalidateReads(repository);
-      const changes = madeStale(event, repository, payload, store.savedRelease(source, repository) as SavedRelease | null);
       marked = markChanged(repository, changes);
       const run = changes.find((c) => c.id)?.id;
       if (run) queueRun(repository, run);

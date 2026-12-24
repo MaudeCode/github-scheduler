@@ -22,6 +22,10 @@ export type FakeRun = {
   createdAt: number;
   /** A deployment that had no credentials: it succeeds with its deploying job skipped. */
   undeployed?: boolean;
+  /** Which attempt this is; the first when left out. */
+  attempt?: number;
+  /** Its jobs are still listed as running, as GitHub's job list can trail a run that finished. */
+  jobsTrail?: boolean;
   /** Individual GET results in order. A null slot uses the current run. */
   reads?: (Extract<Fault, { kind: "status" }> | null)[];
 };
@@ -309,6 +313,17 @@ export class FakeGitHub {
     return this.tagObjects.get(this.tagRefs.get(repository)?.get(tag)?.sha ?? "") ?? null;
   }
 
+  /** Move a tag to a tag object that leads to its commit through `depth` of them, as `git tag` makes of a tag of a tag. */
+  nestTag(repository: string, tag: string, depth: number): void {
+    let target = this.taggedCommit(repository, tag)!;
+    for (let i = 0; i < depth; i++) {
+      const sha = createHash("sha1").update(`nested ${i} ${target}`).digest("hex");
+      this.tagObjects.set(sha, { tag, commit: target, message: tag, at: this.now() });
+      target = sha;
+    }
+    this.tagRefs.get(repository)!.set(tag, { sha: target, type: "tag" });
+  }
+
   /** The commit a tag names, through an annotated tag object. */
   taggedCommit(repository: string, tag: string): string | null {
     const ref = this.tagRefs.get(repository)?.get(tag);
@@ -453,7 +468,7 @@ export class FakeGitHub {
       event: run.event ?? "workflow_dispatch",
       head_branch: run.ref,
       head_sha: run.sha ?? createHash("sha1").update(`${run.repository}#${run.id}`).digest("hex"),
-      run_attempt: 1,
+      run_attempt: run.attempt ?? 1,
       created_at: new Date(run.createdAt).toISOString(),
       updated_at: new Date(run.createdAt + (run.status === "completed" ? 60_000 : 0)).toISOString(),
     };
@@ -489,7 +504,7 @@ export class FakeGitHub {
   private jobs(run: FakeRun) {
     const workflow = this.workflowOf(run);
     const deploying = [DEPLOY_STAGING.path, PROMOTE_PRODUCTION.path].includes(workflow?.path ?? "");
-    const build = { ...this.job(run), ...(deploying && { name: workflow!.name }), ...(run.undeployed && { conclusion: "skipped", steps: [] }) };
+    const build = { ...this.job(run), ...(deploying && { name: workflow!.name }), ...(run.undeployed && { conclusion: "skipped", steps: [] }), ...(run.jobsTrail && { status: "in_progress", conclusion: null }) };
     const started = build.status !== "queued";
     const at = (ms: number) => new Date(run.createdAt + ms).toISOString();
     const step = (number: number, name: string) => ({ number, name, status: "completed", conclusion: "success", started_at: at(number * 1000), completed_at: at(number * 2000) });
@@ -701,7 +716,7 @@ export class FakeGitHub {
         const o = this.tagObjects.get(m[1]!);
         // Like GitHub, a tag created without a tagger names the creator, dated when it was made.
         const tagger = o?.tagger ?? { name: "github-scheduler[bot]", email: "bot@example.com", date: new Date(o?.at ?? 0).toISOString() };
-        return o ? Response.json({ sha: m[1], tag: o.tag, message: o.message, tagger, object: { sha: o.commit, type: "commit" } }) : notFound();
+        return o ? Response.json({ sha: m[1], tag: o.tag, message: o.message, tagger, object: { sha: o.commit, type: this.tagObjects.has(o.commit) ? "tag" : "commit" } }) : notFound();
       }
       if (rest === "git/tags" && req.method === "POST") {
         const body = (await req.json()) as { tag: string; message: string; object: string; type: string; tagger?: { name: string; email: string; date: string } };
