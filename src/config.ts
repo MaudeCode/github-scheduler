@@ -15,6 +15,8 @@ export type Config = {
   operatorToken: string;
   cookieSecure: boolean;
   tickSeconds: number;
+  /** How long a copy told to stop goes on serving while `/readyz` says it is leaving, so a load balancer sends it nothing more. */
+  stopDelayMs: number;
   /** How long a UI session lasts without a visit. Each visit starts the count again. */
   sessionMs: number;
   dispatchTimeoutMs: number;
@@ -139,11 +141,11 @@ function secret(env: Env, name: string): string | undefined {
   return env[name]?.trim() || undefined;
 }
 
-function positive(env: Env, name: string, fallback: number, errors: string[]): number {
+function positive(env: Env, name: string, fallback: number, errors: string[], orZero = false): number {
   const raw = env[name];
   if (raw === undefined || raw === "") return fallback;
   const n = Number(raw);
-  if (!Number.isFinite(n) || n <= 0) errors.push(`${name} must be a positive number`);
+  if (!Number.isFinite(n) || n < 0 || (n === 0 && !orZero)) errors.push(`${name} must be a positive number${orZero ? " or 0" : ""}`);
   return n;
 }
 
@@ -188,16 +190,19 @@ export function loadConfig(env: Env = process.env): Config {
   }
 
   const dataDir = env.DATA_DIR ?? "./data";
+  const databaseUrl = loadDatabaseUrl(env, errors);
   const config: Config = {
     version: env.PIPELINE_VERSION || "0.0.0-dev",
     host: env.HOST ?? "0.0.0.0",
     port: env.PORT === "0" ? 0 : positive(env, "PORT", 8080, errors),
     dataDir,
     dbPath: join(dataDir, "scheduler.sqlite"),
-    databaseUrl: loadDatabaseUrl(env, errors),
+    databaseUrl,
     operatorToken,
     cookieSecure: env.COOKIE_SECURE !== "false",
     tickSeconds: positive(env, "TICK_SECONDS", 15, errors),
+    // On SQLite there is no other copy to send anyone to.
+    stopDelayMs: positive(env, "STOP_DELAY_SECONDS", databaseUrl === null ? 0 : 5, errors, true) * 1000,
     sessionMs: positive(env, "SESSION_DAYS", 30, errors) * 24 * 60 * 60_000,
     dispatchTimeoutMs: positive(env, "DISPATCH_TIMEOUT_SECONDS", 15, errors) * 1000,
     fakeGitHub,

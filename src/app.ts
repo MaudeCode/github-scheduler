@@ -29,7 +29,7 @@ const STATIC = new Map<string, string>(
   }),
 );
 /** Scripts and styles are linked under this prefix plus the version, so a release's files can be cached for good. */
-const VERSIONED = /^\/v\/[^/]+(\/.+)$/;
+const VERSIONED = /^\/v\/([^/]+)(\/.+)$/;
 const TITLE = "Pipeline";
 const BRAND_ICON = '<img class="brand-icon" src="/icon-192.png" width="24" height="24" alt="" />';
 const SECURITY_HEADERS = {
@@ -916,6 +916,10 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
     return validateToken(body, taken, (r) => installed.get(r) ?? null, own?.limits);
   }
   let lastTickAt: number | null = null;
+  /** Whether this copy was told to stop and is waiting for requests to go elsewhere. */
+  let leaving = false;
+  /** This version as it stands in the address of its files. */
+  const ownVersion = encodeURIComponent(config.version);
   let logDownloads = 0;
 
   /** Whether the background work was this copy's when it last renewed. */
@@ -1867,18 +1871,19 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
     if (path === "/readyz") {
       // Null when the database does not answer.
       const backgroundWork = await store.leads().catch(() => null);
-      const ready = backgroundWork !== null;
+      const ready = backgroundWork !== null && !leaving;
       return json(
-        { status: ready ? "ready" : "not_ready", version: config.version, lastTickAt: lastTickAt && new Date(lastTickAt).toISOString(), backgroundWork },
+        { status: leaving ? "stopping" : ready ? "ready" : "not_ready", version: config.version, lastTickAt: lastTickAt && new Date(lastTickAt).toISOString(), backgroundWork },
         ready ? 200 : 503,
       );
     }
-    const file = path.match(VERSIONED)?.[1] ?? path;
+    const [, version, file = path] = path.match(VERSIONED) ?? [];
     const type = method === "GET" ? STATIC.get(file) : undefined;
     if (type) {
       // A release never changes, so its versioned files are kept; anything else is checked with the server each time.
-      const keep = file !== path && RELEASE.test(config.version);
-      return new Response(Bun.file(join(PUBLIC_DIR, file.slice(1))), { headers: { "Content-Type": type, "Cache-Control": keep ? "public, max-age=31536000, immutable" : "no-cache" } });
+      // While an update rolls out, a page of the other version may ask here, and must not keep this one's file as its own.
+      const keep = version === undefined ? "no-cache" : version !== ownVersion ? "no-store" : RELEASE.test(config.version) ? "public, max-age=31536000, immutable" : "no-cache";
+      return new Response(Bun.file(join(PUBLIC_DIR, file.slice(1))), { headers: { "Content-Type": type, "Cache-Control": keep } });
     }
     // The manual-login URL: both ways to sign in, without starting single sign-on.
     if (method === "GET" && path === "/login") return page("login");
@@ -1983,7 +1988,7 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
     const [layout, fragment, icons] = await Promise.all([template("layout.html"), template(`pages/${name}.html`), template("icons.svg")]);
     const [path, signedIn] = Object.entries(PAGES).find(([, p]) => p.name === name) ?? [];
     // Linked under the version, so a release's script, what it imports and the stylesheet are downloaded once.
-    const versioned = `/v/${encodeURIComponent(config.version)}`;
+    const versioned = `/v/${ownVersion}`;
     const parts: Record<string, string> = {
       title: signedIn ? (signedIn.name === "schedules" ? TITLE : `${signedIn.label} · ${TITLE}`) : `Sign in · ${TITLE}`,
       script: signedIn ? `<script type="module" src="${versioned}/${name}.js"></script>` : "",
@@ -2043,7 +2048,7 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
     const res = await respond(req);
     // Anything a signed-in browser asks for keeps its session going: a page, or the requests an open page makes.
     // Not when this response already sets the session (signing in or out), which must stand.
-    if (!STATIC.has(path.match(VERSIONED)?.[1] ?? path) && !res.headers.getSetCookie().some((c) => c.startsWith(`${SESSION_COOKIE}=`))) {
+    if (!STATIC.has(path.match(VERSIONED)?.[2] ?? path) && !res.headers.getSetCookie().some((c) => c.startsWith(`${SESSION_COOKIE}=`))) {
       const renewed = await auth.renewSession(req).catch((err) => {
         if (!(err instanceof DatabaseUnavailable)) throw err;
         return null; // The next request renews it.
@@ -2063,6 +2068,8 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
   return {
     fetch,
     tick,
+    /** From here on `/readyz` says that this copy is stopping, while everything else is answered as before. */
+    leave: () => void (leaving = true),
     drain,
     store,
     /** What saved answers are kept under: the GitHub they came from. */

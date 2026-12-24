@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
+import { loadConfig } from "../src/config";
 import type { Fault } from "../src/fake-github";
 import { MINUTE, OPERATOR_TOKEN, POSTGRES, harness, onServer, type Harness } from "./harness";
 
@@ -133,26 +134,58 @@ describe("definite outcomes", () => {
   });
 });
 
+/** The real service in a process of its own, against the harness's fake GitHub API and database. */
+async function startService(env: Record<string, string> = {}) {
+  const proc = Bun.spawn(["bun", join(import.meta.dir, "..", "src", "main.ts")], {
+    env: { ...process.env, ...h.env, HOST: "127.0.0.1", PORT: "0", TICK_SECONDS: "3600", DISPATCH_TIMEOUT_SECONDS: "60", ...env },
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const reader = proc.stdout.getReader();
+  let out = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) throw new Error(`service exited: ${out}`);
+    out += new TextDecoder().decode(value);
+    const url = out.match(/"url":"(http:\/\/127\.0\.0\.1:\d+)"/)?.[1];
+    if (url) return { proc, url };
+  }
+}
+
+test("told to stop, the service answers as before while /readyz says it is leaving, and a second signal ends the wait", async () => {
+  h = await harness({ realTime: true });
+  await h.app.close();
+  const { proc, url } = await startService({ STOP_DELAY_SECONDS: "3600" });
+  try {
+    const ready = async () => {
+      const res = await fetch(`${url}/readyz`);
+      return [res.status, ((await res.json()) as { status: string }).status];
+    };
+    expect(await ready()).toEqual([200, "ready"]);
+    proc.kill("SIGTERM");
+    while ((await ready())[0] === 200) await Bun.sleep(10);
+    expect(await ready()).toEqual([503, "stopping"]);
+    expect((await fetch(`${url}/api/schedules`, { headers: { authorization: `Bearer ${OPERATOR_TOKEN}` } })).status).toBe(200);
+    proc.kill("SIGTERM");
+    expect(await proc.exited).toBe(0);
+  } finally {
+    proc.kill("SIGKILL");
+  }
+});
+
+test("a service told to stop waits 5 seconds by default, and not at all on SQLite, where no other copy could answer", () => {
+  const base = { OPERATOR_TOKEN, FAKE_GITHUB: "1" };
+  const delay = (env: Record<string, string>) => loadConfig({ ...base, ...env }).stopDelayMs;
+  expect([delay({}), delay({ DATABASE_URL: "postgres://db/pipeline" }), delay({ DATABASE_URL: "postgres://db/pipeline", STOP_DELAY_SECONDS: "0" })]).toEqual([0, 5000, 0]);
+});
+
 describe("process crashes", () => {
   /**
-   * Run the real service against the fake GitHub API, start a manual dispatch, and SIGKILL it at
-   * `crashWhen`. `beforeTrigger` runs once the schedule exists, so injected faults hit the dispatch.
+   * Start a manual dispatch in the real service and SIGKILL it at `crashWhen`. `beforeTrigger` runs once the
+   * schedule exists, so injected faults hit the dispatch.
    */
   async function crashDuringDispatch(crashWhen: () => boolean, beforeTrigger: () => void = () => {}) {
-    const proc = Bun.spawn(["bun", join(import.meta.dir, "..", "src", "main.ts")], {
-      env: { ...process.env, ...h.env, HOST: "127.0.0.1", PORT: "0", TICK_SECONDS: "3600", DISPATCH_TIMEOUT_SECONDS: "60" },
-      stdout: "pipe",
-      stderr: "inherit",
-    });
-    const reader = proc.stdout.getReader();
-    let out = "";
-    let url: string | undefined;
-    while (!url) {
-      const { value, done } = await reader.read();
-      if (done) throw new Error(`service exited: ${out}`);
-      out += new TextDecoder().decode(value);
-      url = out.match(/"url":"(http:\/\/127\.0\.0\.1:\d+)"/)?.[1];
-    }
+    const { proc, url } = await startService();
     const schedule = await (
       await fetch(`${url}/api/schedules`, {
         method: "POST",

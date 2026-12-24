@@ -2,7 +2,7 @@
 
 A single-container service that runs your GitHub Actions from one place: it triggers workflows on cron schedules through `workflow_dispatch`, follows their runs, cuts releases, and deploys to staging and production. It owns timing and dispatch history; GitHub Actions still runs the workflows. One process serves the API, the web UI, and the scheduler loop, with SQLite on a persistent volume.
 
-It keeps everything in one SQLite file, or in [Postgres](#postgres). Run exactly one instance per database either way. Multi-node HA is out of scope.
+It keeps everything in one SQLite file, or in [Postgres](#postgres). Run exactly one instance on an SQLite file. On Postgres, [two copies](#two-copies) behind one address stay up through an update and the loss of either.
 
 ## Run locally
 
@@ -25,7 +25,7 @@ COOKIE_SECURE=false \
 bun start
 ```
 
-Checks: `bun run typecheck`, `bun test` and `bun run check:web`. CI runs all three, builds native amd64 and arm64 images, and runs `scripts/container-smoke.sh` against each with a mounted data directory. The `Checks` job requires all of them.
+Checks: `bun run typecheck`, `bun test` and `bun run check:web`. CI runs all three, builds native amd64 and arm64 images, and runs `scripts/container-smoke.sh` against each, with a mounted data directory and on Postgres. On Postgres it also runs `scripts/two-copies.ts`: two containers behind a round-robin proxy are updated from the last published image, one is killed in the middle of a dispatch and a release, and the database is taken away. The `Checks` job requires all of them. To run one of those scenarios (`update`, `kill` or `outage`) on an image you built: `scripts/with-postgres.sh bun scripts/two-copies.ts pipeline update`.
 
 ### Installed web app
 
@@ -92,6 +92,7 @@ Every secret can be given directly or as `<NAME>_FILE` pointing at a file.
 | `PORT` / `HOST` | `8080` / `0.0.0.0` | Listen address. |
 | `COOKIE_SECURE` | `true` | Set `false` only when serving plain HTTP outside localhost. |
 | `TICK_SECONDS` | `15` | Scheduler loop interval. Occurrences fire within one tick of their time. Above 15, a [copy](#copies) that died is noticed after three ticks. |
+| `STOP_DELAY_SECONDS` | `5` with `DATABASE_URL`, `0` on SQLite | After a `SIGTERM`, how long Pipeline goes on serving while `/readyz` answers `503`, so a load balancer [sends requests elsewhere](#updating-without-downtime) before it stops. |
 | `SESSION_DAYS` | `30` | How long an operator-token session lasts unused. Every request from the signed-in browser starts the count again. Pocket ID sessions have a separate fixed lifetime. |
 | `DISPATCH_TIMEOUT_SECONDS` | `15` | Per-request GitHub timeout. A dispatch that times out becomes `unknown`. |
 | `FAKE_GITHUB` | unset | `1` uses the in-process fake GitHub API (demo and tests). |
@@ -240,7 +241,7 @@ All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's ses
 | `POST /webhooks/github` | Where the GitHub App delivers. No auth: a delivery must carry `X-Hub-Signature-256` made with the secret. `204` when accepted, `401` for a bad signature, `404` while the webhook is off, `400` for a body that isn't JSON, `413` over 1 MB. |
 | `GET /api/github-usage?hours=` | How many requests Pipeline made to GitHub and what for, in the current hour and those before it (default 24, max 720). Returns `{usage, installations}`. Each `usage` row is `{hour, cause, answer, n}`: `cause` is `page` (a signed-in browser), `api` (a bearer token, MCP included), `webhook` (checking what a delivery is about, [looking for missed ones](#missed-deliveries), and reading [saved answers](#saved-answers) again), `scheduler` (dispatches and run checks) or `patch` (automatic patch checks), and `answer` is `ok`, `unchanged` (a `304`, which costs no rate limit), `limited` (refused by a rate limit) or `failed` (any other error, or no answer). A read several callers share counts for the one that started it. Counts are saved once per tick and kept for 30 days. `installations` is each installation's newest rate limit since startup: `{installation, remaining, resetAt}`. Operator only. |
 | `GET /healthz` | Liveness, no auth. |
-| `GET /readyz` | Database reachable, last completed dispatch pass time, and whether this copy does the [background work](#copies) (`backgroundWork`; `null` when the database does not answer); no auth. |
+| `GET /readyz` | `200` when requests may be sent here: the database is reachable and this copy is not stopping. `503` otherwise, with `status` `not_ready` or `stopping`. Also the version, last completed dispatch pass time, and whether this copy does the [background work](#copies) (`backgroundWork`; `null` when the database does not answer); no auth. |
 
 `/api/workflows`, `/api/refs`, `/api/runs`, `/api/jobs` and `/api/releases` return `404` when the App is not installed on the repository, which is also the answer when `repository` is missing or outside an API token's list. They return `503` when the installed repositories can't be loaded, and `502` when GitHub can't answer.
 
@@ -543,14 +544,14 @@ CREATE DATABASE pipeline OWNER pipeline;
 ```
 
 - **What is in SQLite is not copied over by itself.** Pipeline starts empty on a new Postgres database, and says at start that it is not using `DATA_DIR`. To bring everything along, [move the SQLite database](#moving-from-sqlite-to-postgres) before the first start.
-- **Connections:** each running copy opens at most 4, one of which only listens, and so does the new one while an update rolls out.
+- **Connections:** each running [copy](#two-copies) opens at most 4, one of which only listens, and so does a new one while an update rolls out.
 - **Poolers:** connect to Postgres directly or through a pooler in session mode (PgBouncer's `pool_mode = session`). Pipeline uses `LISTEN`, and a pooler in transaction or statement mode accepts it and then delivers nothing. Pipeline tries it at start, and exits with `LISTEN gets no notifications over this connection` when none arrives within 5 seconds.
 - **When Postgres can't be reached at start,** the process says why and exits. When it goes away later, `/readyz` and every request that needs it answer `503`, and Pipeline carries on by itself once it is back. A request waits at most 5 seconds for a connection and 15 for an answer. The outcome of a dispatch made meanwhile is recorded then.
 - **Updates and going back:** a release may be started while the one before it still runs, and the one before may be started again on a database a newer one has updated.
 
 ### Copies
 
-While an update rolls out on Postgres, the new copy of Pipeline and the old one use the database together. Each has a random ID and a row in the `copies` table, which it renews at every tick. One that has not for 45 seconds (three ticks, when `TICK_SECONDS` is above 15) is taken to be dead. The database's clock decides, not a copy's own.
+Several copies of Pipeline can use one Postgres database together: [two that share the work](#two-copies), or the new one and the old one while an update rolls out. Each has a random ID and a row in the `copies` table, which it renews at every tick. One that has not for 45 seconds (three ticks, when `TICK_SECONDS` is above 15) is taken to be dead. The database's clock decides, not a copy's own.
 
 - **Every copy** serves requests, takes webhook deliveries and dispatches what is due. Claiming an occurrence is one transaction, so it is dispatched once, and on time when another copy has died.
 - **One copy does the background work:** checking the runs it follows and the attempts without a run, reading saved answers again, catching up on missed deliveries, and automatic patch releases. It keeps that work for as long as it renews, and asks the database before each piece, so one that was paused or cut off starts nothing more. When it stops, another takes over at that one's next tick, and when it dies, within 60 seconds. The log says `This copy does the background work` or `Another copy does the background work` whenever that changes, and `/readyz` has it as `backgroundWork`.
@@ -559,6 +560,43 @@ While an update rolls out on Postgres, the new copy of Pipeline and the old one 
 - **Releases, promotions and deployments** are [started once](#starting-a-workflow-once), whichever copies are asked.
 
 On SQLite there is one copy. It has the background work from the start, and takes any copy before it to be dead.
+
+### Two copies
+
+Run two copies on one Postgres database, behind one address, and Pipeline stays up while it is updated and when either copy is lost.
+
+**What is needed**
+
+- One [Postgres](#postgres) database. Coming from SQLite, [move the database](#moving-from-sqlite-to-postgres) first, with one copy or none running, and start the second copy after it.
+- The same settings and secrets for both copies: the operator token, the GitHub App, OIDC, Cowtail and tag signing. Neither needs a volume.
+- A load balancer that sends requests only to copies whose `/readyz` answers `200`. Requests can go to either in turn, without sticky sessions: sessions, sign-ins under way and what open pages have been told are in the database. It must pass `/api/events` through as it comes, without buffering; the stream sends something every 5 seconds.
+- Room for 4 connections per copy. That is 8 for two, and 12 while an update that starts the new copy first has a third running.
+
+**Probes and stopping** (the names are Kubernetes')
+
+| Setting | Value | Why |
+|---|---|---|
+| Readiness probe | `/readyz`, at most every 2 seconds, out after 1 failure | A copy that is stopping or has lost the database gets no more requests. With `STOP_DELAY_SECONDS` at 5, slower probes notice too late. |
+| Liveness probe | `/healthz` | It does not ask the database. With `/readyz` here, a database outage would restart every copy. |
+| `STOP_DELAY_SECONDS` | `5` | Longer than the load balancer takes to leave a copy out: its probe interval times the failures it waits for, and its timeout. |
+| `terminationGracePeriodSeconds`, or `docker stop --time` | `60` | The wait, then requests and dispatches to GitHub under way. Docker's own 10 seconds can cut a dispatch off, which then [waits for review](#resolving-unknown-attempts). |
+
+#### Updating without downtime
+
+Replace the copies one at a time, each once the one before it is ready. With Kubernetes that is a `RollingUpdate` with `maxUnavailable: 1`, or `0` to start the new copy first.
+
+1. The copy gets `SIGTERM`. `/readyz` answers `503` with `"status":"stopping"`, and everything else is answered as before for `STOP_DELAY_SECONDS`. `SIGINT` (Ctrl-C) or a second signal skips the wait.
+2. It ends its event streams. Open pages reconnect after 3 seconds, to the other copy, and are told what they missed.
+3. It finishes the requests and dispatches under way, gives up the background work and stops. The other copy has that work at its next tick.
+
+While two versions run, a page from one copy may get a script from the other. A copy asked for another version's file answers with its own and `Cache-Control: no-store`, so the browser keeps nothing under the wrong version. A page opened in that time can mix scripts of both versions; if it misbehaves, reload it once the update is done. A page opened before the update goes on with the version it has until it is next loaded. Nothing reloads by itself.
+
+A release can take the place of the one before it this way, and go back to it. Both copies must be from a release after 2.1.0, the last one that needs SQLite.
+
+#### When something is lost
+
+- **A copy dies without warning.** Requests sent to it fail until the load balancer's next probe, and the other copy answers from then on. It dispatches what is due on time, and has the background work within 60 seconds. A dispatch that was under way becomes `unknown` and is [never repeated](#dispatch-outcomes): when GitHub did create the run, it is found and linked, and otherwise it waits for review. A release that was under way is [not started twice](#starting-a-workflow-once).
+- **Postgres is out of reach.** Both copies answer `503` on `/readyz` and to every request that needs the database, and stay up. The load balancer then has nowhere to send requests. Both recover by themselves once Postgres is back. Occurrences missed meanwhile follow the [scheduling rules](#scheduling-rules). Two copies do not make the database itself redundant.
 
 ### Moving from SQLite to Postgres
 
@@ -604,7 +642,7 @@ Copying the files directly is only safe while the service is stopped, and must i
    If a repository restricts who may create `v*` tags with a ruleset, add the App as a bypass actor on that ruleset, or cutting a release there is refused.
 2. Install it with **Only select repositories** and pick the repositories you want to schedule, then download a private key.
 3. Ensure each target workflow has an `on: workflow_dispatch` trigger with the inputs your schedules send.
-4. Store the operator token and App private key as secrets mounted as files. Deploy one replica with a persistent volume at `/data`, or with [`DATABASE_URL`](#postgres), behind TLS.
+4. Store the operator token and App private key as secrets mounted as files. Behind TLS, deploy one replica with a persistent volume at `/data`, or [two on Postgres](#two-copies).
 5. Create schedules, confirm a manual "Run now" reaches the workflow, and only then remove or disable the workflow's native `schedule:` trigger.
 
 ## iPhone Duo
