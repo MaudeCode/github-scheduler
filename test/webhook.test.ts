@@ -32,7 +32,7 @@ async function saved(workflows: FakeWorkflow[]) {
     Object.assign(payload[event], fields);
     return deliver(secret, event, payload);
   };
-  return { send, async reread(work: () => Promise<unknown>) {
+  return { secret, send, async reread(work: () => Promise<unknown>) {
     const before = reads();
     await work();
     await h.app.drain();
@@ -79,6 +79,48 @@ test.each([
     ["push of no commit", true, push, { head_sha: undefined }],
   ];
   for (const [what, relevant, run, fields] of cases) expect([what, (await reread(() => send("workflow_run", run, fields))).release]).toEqual([what, relevant ? 1 : 0]);
+});
+
+test("only a push to the default branch, or a version's tag pushed, created or deleted, has the release read again", async () => {
+  const { secret, reread } = await saved([TAG_LAST_RELEASE]);
+  type Ref = Parameters<typeof h.fake.refPayload>;
+  const cases: [Ref[0], Ref[2], string, number][] = [
+    ["push", "branch", "main", 1],
+    ["push", "branch", "topic", 0],
+    ["push", "branch", "v1.1.0", 0],
+    ["push", "tag", "v1.1.0", 1],
+    ["push", "tag", "nightly", 0],
+    ["push", "tag", "main", 0],
+    ["create", "tag", "v1.1.0-rc.1", 1],
+    ["create", "tag", "vnext", 0],
+    ["create", "branch", "v1.1.0", 0],
+    ["delete", "tag", "v1.0.0", 1],
+    ["delete", "tag", "nightly", 0],
+    ["delete", "branch", "topic", 0],
+  ];
+  for (const [event, type, name, release] of cases) {
+    expect([event, type, name, await reread(() => deliver(secret, event, h.fake.refPayload(event, repository, type, name)))]).toEqual([event, type, name, { release, runs: 0 }]);
+  }
+  expect(await reread(() => deliver(secret, "push", { repository: { full_name: repository } }))).toEqual({ release: 1, runs: 0 });
+});
+
+test("a push, a new tag and a deleted one are in the saved release with no page open", async () => {
+  const { secret } = await saved([TAG_LAST_RELEASE]);
+  const after = async (...[event, type, name]: ["push" | "create" | "delete", "branch" | "tag", string]) => {
+    await deliver(secret, event, h.fake.refPayload(event, repository, type, name));
+    await h.app.drain();
+    const asked = h.fake.requests.length;
+    const { latest, commits } = (await h.call("GET", `/api/releases?repository=${repository}`)).body;
+    expect(h.fake.requests).toHaveLength(asked);
+    return [latest.tag, commits.map((c: { message: string }) => c.message)];
+  };
+  h.fake.commit(repository, "fix: a pushed commit");
+  expect(await after("push", "branch", "main")).toEqual(["v1.0.0", ["fix: a pushed commit"]]);
+  const tagged = (tags: string[]) => h.fake.setRefs(repository, { defaultBranch: "main", branches: ["main"], tags });
+  tagged(["v1.0.0", "v1.1.0"]);
+  expect(await after("create", "tag", "v1.1.0")).toEqual(["v1.1.0", []]);
+  tagged(["v1.0.0"]);
+  expect(await after("delete", "tag", "v1.1.0")).toEqual(["v1.0.0", []]);
 });
 
 test("any delivery has a listed repository's release read when none is saved yet", async () => {
@@ -220,8 +262,21 @@ test("a delivery is refused with no secret, a wrong signature, or the secret a n
   expect((await h.call("GET", "/api/webhook")).body).toMatchObject({ badge: { label: "No delivery yet" }, delivery: null });
 });
 
+test("each event the App should send is on or missing, as GitHub says, and one it cannot be asked about is neither", async () => {
+  h = harness();
+  const events = () => h.call("GET", "/api/webhook/events");
+  const labels = (body: any) => body.events.map((e: any) => [e.name, e.badge.label, e.late !== null]);
+  expect(labels((await events()).body)).toEqual([["Workflow runs", "On", false], ["Workflow jobs", "On", false], ["Pushes", "On", false], ["Branch or tag creation", "On", false], ["Branch or tag deletion", "On", false]]);
+  h.fake.appEvents = ["workflow_run", "push", "issues"];
+  const { body } = await events();
+  expect(labels(body)).toEqual([["Workflow runs", "On", false], ["Workflow jobs", "Missing", true], ["Pushes", "On", false], ["Branch or tag creation", "Missing", true], ["Branch or tag deletion", "Missing", true]]);
+  expect(body.settingsUrl).toBe(`${h.fake.url}/organizations/example-org/settings/apps/example-scheduler/permissions`);
+  h.fake.faults.app.push({ kind: "status", status: 503, body: { message: "Unavailable" } });
+  expect(await events()).toMatchObject({ status: 502, body: { error: expect.stringContaining("Unavailable") } });
+});
+
 test("the webhook's secret is the operator's alone", async () => {
   h = harness();
   const token = (await h.call("POST", "/api/tokens", { name: "agent", repositories: null, permissions: { read: "all", runs: true, release: true } })).body.secret;
-  for (const method of ["GET", "POST"]) expect((await h.call(method, "/api/webhook", undefined, { authorization: `Bearer ${token}` })).status).toBe(403);
+  for (const [method, path] of [["GET", "/api/webhook"], ["POST", "/api/webhook"], ["GET", "/api/webhook/events"]] as const) expect((await h.call(method, path, undefined, { authorization: `Bearer ${token}` })).status).toBe(403);
 });

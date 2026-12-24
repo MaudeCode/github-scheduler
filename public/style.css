@@ -476,7 +476,6 @@ a:has(> .badge):hover { text-decoration: none; }
 a:has(> .badge):hover .badge, button.badge:hover { background: color-mix(in srgb, var(--tone) 24%, transparent); }
 button.badge { min-height: 0; border: 0; cursor: pointer; }
 @media (pointer: coarse) { button.badge { padding: 7px 12px 7px 11px; } }
-.chips { display: flex; flex-wrap: wrap; gap: var(--space-1); max-width: 44ch; }
 .chip { display: inline-flex; flex-wrap: wrap; gap: 4px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line-strong); font-size: var(--text-sm); overflow-wrap: anywhere; }
 .chip b { font-weight: 500; color: var(--fg-muted); }
 

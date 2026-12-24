@@ -144,6 +144,12 @@ try {
         await hint(release);
         await followed;
         assert.deepEqual(asked, ["/api/releases?repository=" + encodeURIComponent(repository)], "a job reads no release, its run reads one");
+        // A push is on the open page from its delivery alone.
+        const message = `chore: pushed for ${engine}`;
+        h.fake.commit(repository, message);
+        await deliver(h, h.app.store.getWebhook().secret, "push", h.fake.refPayload("push", repository, "branch", "main"));
+        await runsTab.locator("#d-commits li", { hasText: message }).waitFor();
+        assert.equal(asked.length, 2, "a push reads the release once");
       } finally {
         await runsTab.close();
       }
@@ -663,6 +669,26 @@ try {
             assert.equal(await page.locator("#w-hero .sub a").getAttribute("href"), "/runs?repository=example-org%2Fweb", `${engine} ${width}: the last delivery links its repository`);
             assert.equal(await page.locator("#w-facts .copy-field button").count(), 2, `${engine} ${width}: the URL and the secret can be copied`);
             assert(await page.locator("#w-facts .copy-field").evaluateAll(fields => fields.every(f => f.getBoundingClientRect().right <= innerWidth)), `${engine} ${width}: a copy field runs off the screen`);
+            // Each event's state as GitHub gives it: missing ones say what is late and link to where they are turned on; no answer is no warning.
+            const events = page.locator("#w-events");
+            const all = h.fake.appEvents;
+            const show = async (state, text) => {
+              if (state !== "missing") await page.goto(origin + path);
+              await events.getByText(text).first().waitFor();
+              assert(await events.locator("li").evaluateAll(rows => rows.length === 5 && rows.every(r => r.getBoundingClientRect().right <= innerWidth)), `${engine} ${width}: the ${state} events run off the screen`);
+              await events.scrollIntoViewIfNeeded();
+              await page.screenshot({ path: `${out}/${engine}-${width}-webhook-${state}.png` });
+              return [await events.locator(".tone-ok").count(), await events.locator(".tone-warn").count(), await events.getByRole("link", { name: "Turn on in the App's settings" }).count()];
+            };
+            try {
+              assert.deepEqual(await show("missing", "New commits and version tags can show late"), [2, 3, 1], `${engine} ${width}: the demo App misses three events`);
+              h.fake.faults.app.push({ kind: "status", status: 503 });
+              assert.deepEqual(await show("unchecked", "Could not load the App's events from GitHub"), [0, 0, 0], `${engine} ${width}: events that could not be checked are no warning`);
+              h.fake.appEvents = [...all, "push", "create", "delete"];
+              assert.deepEqual(await show("on", "On"), [5, 0, 0], `${engine} ${width}: with every event on there is nothing to do`);
+            } finally {
+              h.fake.appEvents = all;
+            }
             continue;
           }
           if (path === "/") {
@@ -848,7 +874,7 @@ try {
         await page.locator("#cut-button:not([disabled])", { hasText: "Cut v0.8.1" }).waitFor();
         await page.locator(".versions label", { hasText: "Major" }).click();
         h.fake.commit("example-org/mobile", "feat: a new screen");
-        await deliver(h, h.app.store.getWebhook().secret, "push", { repository: { full_name: "example-org/mobile" } });
+        await deliver(h, h.app.store.getWebhook().secret, "push", h.fake.refPayload("push", "example-org/mobile", "branch", "main"));
         await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
         await page.locator("#h-suggested", { hasText: "Minor suggested · 1 feature since v0.8.0" }).waitFor();
         assert.equal(await page.locator("#cut-button").textContent(), "Cut v1.0.0", `${engine}: a refresh with a new suggestion keeps the version the person chose`);

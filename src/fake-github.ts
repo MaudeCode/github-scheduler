@@ -140,7 +140,9 @@ export class FakeGitHub {
   get blobRequests(): string[] {
     return this.requests.flatMap((r) => r.match(/\/git\/blobs\/([0-9a-f]+)$/)?.slice(1) ?? []);
   }
-  readonly faults: { dispatch: Fault[]; token: Fault[]; repositories: Fault[] } = { dispatch: [], token: [], repositories: [] };
+  readonly faults: { app: Fault[]; dispatch: Fault[]; token: Fault[]; repositories: Fault[] } = { app: [], dispatch: [], token: [], repositories: [] };
+  /** The webhook events the App is subscribed to. */
+  appEvents = ["workflow_run", "workflow_job", "push", "create", "delete"];
   tokenTtlMs = 60 * 60_000;
 
   constructor(
@@ -169,6 +171,8 @@ export class FakeGitHub {
     fake.tagListLagMs = 3000;
     // The same for a run just dispatched: the run lists catch up a moment after GitHub accepts the dispatch.
     fake.runListLagMs = 3000;
+    // The App was set up before Scheduler acted on pushes and tags, so the Webhook page has events to ask for.
+    fake.appEvents = ["workflow_run", "workflow_job"];
     return fake;
   }
 
@@ -452,6 +456,12 @@ export class FakeGitHub {
     return { repository: { full_name: run.repository }, [event]: event === "workflow_run" ? this.view(run) : this.job(run) };
   }
 
+  /** What GitHub's webhook sends when a branch or tag is pushed, created or deleted. A push names the whole ref, the others its name and type. */
+  refPayload(event: "push" | "create" | "delete", repository: string, type: "branch" | "tag", name: string) {
+    const ref = event === "push" ? { ref: `refs/${type === "tag" ? "tags" : "heads"}/${name}` } : { ref: name, ref_type: type };
+    return { ...ref, repository: { full_name: repository, default_branch: this.refs.get(repository)?.defaultBranch ?? "main" } };
+  }
+
   /** A run's one job, ID `run.id * 10 + 1`, with steps that follow the run: a failed run fails its middle step. */
   private job(run: FakeRun) {
     const { status, conclusion } = this.view(run);
@@ -578,6 +588,14 @@ export class FakeGitHub {
     const path = url.pathname;
     this.requests.push(`${req.method} ${path}`);
     let m: RegExpMatchArray | null;
+
+    if (path === "/app" && req.method === "GET") {
+      if (!this.validJwt(req)) return Response.json({ message: "Bad credentials" }, { status: 401 });
+      const fault = this.faults.app.shift();
+      if (fault?.kind === "status") return this.respond(fault);
+      if (fault) return this.hang();
+      return Response.json({ slug: "example-scheduler", owner: { login: "example-org", type: "Organization" }, html_url: `${this.web}/apps/example-scheduler`, events: this.appEvents });
+    }
 
     if (path === "/app/installations" && req.method === "GET") {
       if (!this.validJwt(req)) return Response.json({ message: "Bad credentials" }, { status: 401 });

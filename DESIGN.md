@@ -128,7 +128,7 @@ A split page. The list is a `.pick-list` of tokens: a dot (green once used), the
 
 ## Webhook page
 
-A plain page under Settings. Off, it is the empty state: "No webhook yet" and the accent "+" that makes a secret. On: the `hero` (Last delivery, its relative time at hero size, the event and its repository as a `repositoryLink` under it; "None yet" in faint until one arrives), then `.facts`: Status (badge from the server), Content type, and each under its own name the Payload URL and the Secret as `.copy-field`s (a read-only mono input and a copy icon button), and the Events to subscribe to as chips. The heading's icon button makes a new secret, after a danger confirmation. The payload URL is this page's origin plus the path the server gives.
+A plain page under Settings. Off, it is the empty state: "No webhook yet" and the accent "+" that makes a secret. On: the `hero` (Last delivery, its relative time at hero size, the event and its repository as a `repositoryLink` under it; "None yet" in faint until one arrives), then `.facts`: Status (badge from the server), Content type, and each under its own name the Payload URL and the Secret as `.copy-field`s (a read-only mono input and a copy icon button). Under them the block **Events**: `.rows`, one per event the App should send, by the name GitHub's settings give it, with the server's badge, On or Missing. GitHub is asked when the page opens and on each return to it; until it answers each badge is a bone. A missing event has what is late without it as a muted second line, and while any is missing the block's heading links to the App's settings on GitHub, "Turn on in the App's settings". When GitHub cannot be asked, one muted line says so and why in place of the badges. The heading's icon button makes a new secret, after a danger confirmation. The payload URL is this page's origin plus the path the server gives.
 
 ## Timeline
 
@@ -151,7 +151,7 @@ A plain page under Settings. Off, it is the empty state: "No webhook yet" and th
 `.badge.tone-*`: dot, label, tinted pill, one line: a long label is cut short at the end. The tone comes from the server (`ok`, `pending`, `warn`, `error`, `neutral`). A badge inside a link gets no underline and darkens on hover; a `button.badge` is a count that is also the way to those things.
 
 ### Chip
-`.chips > .chip`: outlined, unstyled, for lists of grants and limits. `<b>` inside a chip is the scope.
+`.filter-chips > .chip`: one active filter, which a press removes. `<b>` inside a chip is the filter's name.
 
 ### Buttons
 - `button.primary` the one main action with words: a dialog's submit, "Cut v1.4.1". Filled accent.

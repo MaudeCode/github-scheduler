@@ -232,7 +232,8 @@ All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's ses
 | `PUT /api/tokens/:id` | Replace `name`, `permissions`, `repositories` and `limits`. Leaving `limits` out keeps the current ones. |
 | `POST /api/tokens/:id/regenerate` | Replace the secret. Returns `{token, secret}`. |
 | `DELETE /api/tokens/:id` | Revoke. |
-| `GET /api/webhook` | The [webhook](#webhook): `badge` (`Off`, `No delivery yet` or `Receiving`), the `events` to subscribe the App to, its `secret` (`null` while off), and the last `delivery` (`at`, `event`, `repository`). Operator only, like the next one. |
+| `GET /api/webhook` | The [webhook](#webhook): `badge` (`Off`, `No delivery yet` or `Receiving`), the `events` to subscribe the App to, its `secret` (`null` while off), and the last `delivery` (`at`, `event`, `repository`). Operator only, like the next two. |
+| `GET /api/webhook/events` | Asks GitHub (`GET /app`) which of those events the App is subscribed to: `events`, each with its `name`, `badge` (`On` or `Missing`) and, for a missing one, what is `late` without it; and `settingsUrl`, the page of the App's settings where they are turned on. `502` when GitHub can't be asked. |
 | `POST /api/webhook` | Make a new secret, which turns the webhook on or replaces the old secret at once. `201` with the same shape. |
 | `POST /webhooks/github` | Where the GitHub App delivers. No auth: a delivery must carry `X-Hub-Signature-256` made with the secret. `204` when accepted, `401` for a bad signature, `404` while the webhook is off, `400` for a body that isn't JSON, `413` over 1 MB. |
 | `GET /api/github-usage?hours=` | How many requests Scheduler made to GitHub and what for, in the current hour and those before it (default 24, max 720). Returns `{usage, installations}`. Each `usage` row is `{hour, cause, answer, n}`: `cause` is `page` (a signed-in browser), `api` (a bearer token, MCP included), `webhook` (checking what a delivery is about, and reading [saved answers](#saved-answers) again), `scheduler` (dispatches and run checks) or `patch` (automatic patch checks), and `answer` is `ok`, `unchanged` (a `304`, which costs no rate limit), `limited` (refused by a rate limit) or `failed` (any other error, or no answer). A read several callers share counts for the one that started it. Counts are saved once per tick and kept for 30 days. `installations` is each installation's newest rate limit since startup: `{installation, remaining, resetAt}`. Operator only. |
@@ -368,13 +369,23 @@ Each answer carries `checkedAt`, when its read of GitHub started, and is saved o
 
 ## Webhook
 
-Visible Runs and Releases pages also recover missed deliveries. Active work is checked every 10 seconds. An idle page checks after one minute, then two, then every four minutes at most between checks. Each interval starts after the previous read finishes. The same fallback covers a failed first read. A foreground return refreshes immediately. When the event stream drops or a live read fails, the page shows connection status and a retry icon. Retrying refreshes data without repeating an action or reloading an open editor. With the webhook, the GitHub App tells Scheduler the moment a workflow run or job is queued, starts, waits for approval or finishes, and the Runs and Releases pages can refresh the affected repository without reloading unrelated pages. A delivery has the [saved answers](#saved-answers) it can have changed read again, and open pages are told when the new ones are there, so many tabs cost one read. That refreshes the affected release row even when it is unselected or the phone is showing only the list.
+Visible Runs and Releases pages also recover missed deliveries. Active work is checked every 10 seconds. An idle page checks after one minute, then two, then every four minutes at most between checks. Each interval starts after the previous read finishes. The same fallback covers a failed first read. A foreground return refreshes immediately. When the event stream drops or a live read fails, the page shows connection status and a retry icon. Retrying refreshes data without repeating an action or reloading an open editor. With the webhook, the GitHub App tells Scheduler the moment a workflow run or job is queued, starts, waits for approval or finishes, a commit is pushed to the default branch, or a version tag is made or deleted, and the Runs and Releases pages can refresh the affected repository without reloading unrelated pages. A delivery has the [saved answers](#saved-answers) it can have changed read again, and open pages are told when the new ones are there, so many tabs cost one read. That refreshes the affected release row even when it is unselected or the phone is showing only the list.
 
 Set it up from **Settings → Webhook** (`/webhook`):
 
 1. Press the **+** button (Make a secret). The page shows the payload URL (this site's address plus `/webhooks/github`) and the secret, each with a copy button.
 2. In the GitHub App's settings, under **Webhook**: tick **Active**, paste the URL and the secret, and keep the content type `application/json`.
-3. Under **Permissions & events → Subscribe to events**, tick **Workflow runs** and **Workflow jobs**. The App's existing **Actions** permission covers both.
+3. Under **Permissions & events → Subscribe to events**, tick the five events below. GitHub offers an event once the App has its permission.
+
+   | Event | Permission it needs | Without it |
+   |---|---|---|
+   | **Workflow runs** | Actions: read | New and finished runs show late |
+   | **Workflow jobs** | Actions: read | A run's jobs show late |
+   | **Pushes** | Contents: read | New commits and version tags can show late |
+   | **Branch or tag creation** | Contents: read | New version tags can show late |
+   | **Branch or tag deletion** | Contents: read | Deleted version tags can show late |
+
+   Late means at the page's next check of GitHub, as above. An App without some of them works otherwise. The Webhook page asks GitHub which are on, each time it is opened or returned to, and marks the others **Missing** with a link to the App's settings.
 4. Back on the Webhook page, the last delivery and its event show as soon as one arrives; GitHub's **Recent Deliveries** can send one again.
 
 GitHub must be able to reach `/webhooks/github` over the internet; the rest of the site can stay private. A new secret replaces the old one at once, so deliveries are refused (`401`) until the App has it. A delivery carries no instruction Scheduler acts on beyond reading GitHub again, so a forged one could only cost reads; the signature still keeps that from happening.
@@ -385,6 +396,8 @@ GitHub must be able to reach `/webhooks/github` over the internet; the rest of t
 |---|---|---|---|
 | `workflow_run` | yes | yes | when the run can change it (below) |
 | `workflow_job` | no | yes | no |
+| `push` | no | no | when it is to the default branch or of a version tag, deleting one included |
+| `create`, `delete` | no | no | when it is of a version tag |
 | Any other event | yes | yes | yes |
 
 A run can change its repository's release view when:
@@ -393,7 +406,7 @@ A run can change its repository's release view when:
 - the repository releases by tag and a push of a tag starting with `v` started it, whatever its workflow;
 - a push to the default branch started it, and its commit is not the head the saved view shows.
 
-A run whose delivery lacks a field these need counts as one that can. While a repository on the Releases page has no saved view, any delivery about it has one read. So CI for pull requests costs no release reads.
+A version tag is a `vX.Y.Z` tag, with or without a prerelease. A delivery that lacks a field these need counts as one that can. While a repository on the Releases page has no saved view, any delivery about it has one read. So CI for pull requests costs no release reads.
 
 ## Cutting releases
 
@@ -473,7 +486,7 @@ Copying the files directly is only safe while the service is stopped, and must i
 
 ## Live provisioning (not done by this repository)
 
-1. Create a GitHub App with repository permission **Actions: Read and write** (Metadata read is implied). Optionally add **Contents**: with **Read-only**, the schedule form lists only workflows with a `workflow_dispatch` trigger and offers branches and tags for the ref; without it, the form lists every active workflow and the ref is typed. **Read and write** also lets Scheduler [cut releases](#cutting-releases) by tag; only that uses write, with a token limited to the one repository. A [tag-last](#tag-last-releases) repository needs only Read-only, to find its release workflow; it is started like any dispatch. Dispatch never uses Contents. Webhooks are optional; to have pages update the moment a run or job changes, set up the [webhook](#webhook) once the App exists.
+1. Create a GitHub App with repository permission **Actions: Read and write** (Metadata read is implied). Optionally add **Contents**: with **Read-only**, the schedule form lists only workflows with a `workflow_dispatch` trigger and offers branches and tags for the ref; without it, the form lists every active workflow and the ref is typed. **Read and write** also lets Scheduler [cut releases](#cutting-releases) by tag; only that uses write, with a token limited to the one repository. A [tag-last](#tag-last-releases) repository needs only Read-only, to find its release workflow; it is started like any dispatch. Dispatch never uses Contents. Webhooks are optional; to have pages update the moment a run, a job or what can be released changes, set up the [webhook](#webhook) once the App exists.
    If a repository restricts who may create `v*` tags with a ruleset, add the App as a bypass actor on that ruleset, or cutting a release there is refused.
 2. Install it with **Only select repositories** and pick the repositories you want to schedule, then download a private key.
 3. Ensure each target workflow has an `on: workflow_dispatch` trigger with the inputs your schedules send.

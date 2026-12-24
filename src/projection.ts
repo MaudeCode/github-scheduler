@@ -226,15 +226,29 @@ export function tokenView(t: TokenRow) {
   return { id: t.id, name: t.name, permissions: t.permissions, repositories: t.repositories, limits: t.limits, createdAt: iso(t.createdAt), lastUsedAt: iso(t.lastUsedAt) };
 }
 
-/** The App's events whose deliveries refresh open pages: a run's and each job's start and end. Their names as GitHub's App settings list them. */
-export const WEBHOOK_EVENTS = ["Workflow runs", "Workflow jobs"];
+/** The App's events whose deliveries refresh saved answers and open pages: GitHub's key for each, its name in the App's settings, and what is late without it. */
+const WEBHOOK_EVENTS = [
+  { event: "workflow_run", name: "Workflow runs", late: "New and finished runs show late" },
+  { event: "workflow_job", name: "Workflow jobs", late: "A run's jobs show late" },
+  { event: "push", name: "Pushes", late: "New commits and version tags can show late" },
+  { event: "create", name: "Branch or tag creation", late: "New version tags can show late" },
+  { event: "delete", name: "Branch or tag deletion", late: "Deleted version tags can show late" },
+];
+
+/** Each of those events, on or missing in the App as GitHub describes it. */
+export function webhookEventsView(app: { events: string[]; settingsUrl: string }) {
+  const events = WEBHOOK_EVENTS.map(({ event, name, late }) =>
+    app.events.includes(event) ? { name, badge: { label: "On", tone: "ok" as Tone }, late: null } : { name, badge: { label: "Missing", tone: "warn" as Tone }, late },
+  );
+  return { events, settingsUrl: app.settingsUrl };
+}
 
 /** The webhook as its page shows it: off, waiting for its first delivery, or receiving. */
 export function webhookView(w: WebhookRow | null) {
   const badge = !w ? { label: "Off", tone: "neutral" as Tone } : w.deliveredAt === null ? { label: "No delivery yet", tone: "pending" as Tone } : { label: "Receiving", tone: "ok" as Tone };
   return {
     badge,
-    events: WEBHOOK_EVENTS,
+    events: WEBHOOK_EVENTS.map((e) => e.name),
     secret: w?.secret ?? null,
     createdAt: iso(w?.createdAt ?? null),
     delivery: w?.deliveredAt ? { at: iso(w.deliveredAt), event: w.event, repository: w.repository } : null,
