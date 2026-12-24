@@ -51,6 +51,18 @@ describe("authentication", () => {
   });
 });
 
+test("a release's file is kept for good at its own version's address, and not at all at another's", async () => {
+  h = await harness({ env: { PIPELINE_VERSION: "2.0.0" } });
+  const kept = async (path: string) => {
+    const { status, headers } = await h.call("GET", path);
+    return [status, headers.get("cache-control")];
+  };
+  // While an update rolls out, either release's copy may be asked for the other's.
+  expect(await kept("/v/2.0.0/lib/api.js")).toEqual([200, "public, max-age=31536000, immutable"]);
+  for (const other of ["2.0.1", "1.9.0", "2.0.0-rc.1"]) expect(await kept(`/v/${other}/lib/api.js`)).toEqual([200, "no-store"]);
+  expect(await kept("/lib/api.js")).toEqual([200, "no-cache"]);
+});
+
 describe("schedule validation", () => {
   test.each([
     { field: "cron", patch: { cron: "61 * * * *" } },

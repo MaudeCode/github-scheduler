@@ -42,8 +42,17 @@ log.info("Listening", { version: config.version, url: `http://${config.host}:${s
 void app.tick();
 const timer = setInterval(() => void app.tick(), config.tickSeconds * 1000);
 
-async function shutdown(signal: string) {
+let stopping = false;
+const hurry = Promise.withResolvers<void>();
+
+/** Serve on until a load balancer has seen that this copy is leaving, then stop. Ctrl-C, or a second signal, does not wait. */
+async function shutdown(signal: "SIGTERM" | "SIGINT") {
+  if (stopping || signal === "SIGINT") hurry.resolve();
+  if (stopping) return;
+  stopping = true;
   log.info("Shutting down", { signal });
+  app.leave();
+  await Promise.race([hurry.promise, Bun.sleep(config!.stopDelayMs)]);
   clearInterval(timer);
   app.endStreams(true);
   await server.stop();

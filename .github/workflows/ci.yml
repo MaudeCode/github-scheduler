@@ -105,7 +105,10 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       - name: Smoke-test the image with a mounted data directory
         run: scripts/container-smoke.sh pipeline:local "${{ steps.build.outputs.version }}"
-      - name: Smoke-test the image on Postgres
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - name: Smoke-test the image on Postgres, and two copies of it
         run: scripts/with-postgres.sh scripts/container-smoke.sh pipeline:local "${{ steps.build.outputs.version }}"
       - name: Save the tested release image
         if: inputs.version
