@@ -3,7 +3,9 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { App } from "../src/app";
 import { ConfigError, loadConfig } from "../src/config";
+import { DatabaseUnavailable } from "../src/database";
 import { FakeOidc, type FakeUser, type TokenFault } from "./fake-oidc";
 import { MINUTE, OPERATOR_TOKEN, harness, type Harness } from "./harness";
 
@@ -30,9 +32,9 @@ async function setup() {
 }
 
 /** A request with no bearer token, as a browser sends it. */
-function browser(path: string, init: { cookie?: string; method?: string; body?: BodyInit; userAgent?: string } = {}) {
+function browser(path: string, init: { cookie?: string; method?: string; body?: BodyInit; userAgent?: string; app?: App } = {}) {
   const headers: Record<string, string> = { ...(init.cookie ? { cookie: init.cookie } : {}), ...(init.userAgent ? { "user-agent": init.userAgent } : {}) };
-  return h.app.fetch(new Request(`http://scheduler.test${path}`, { method: init.method ?? "GET", headers, body: init.body }));
+  return (init.app ?? h.app).fetch(new Request(`http://scheduler.test${path}`, { method: init.method ?? "GET", headers, body: init.body }));
 }
 
 function setCookie(res: Response, name: string): string | undefined {
@@ -412,6 +414,179 @@ describe("OIDC sign-in", () => {
     expect(idp.issued.length).toBeGreaterThan(5);
     for (const credential of [idp.clientSecret, ...idp.issued]) expect(exposed).not.toContain(credential);
     expect(h.logs.some((l) => l.includes('"msg":"Sign-in"') && l.includes('"subject":"user-ada"') && l.includes('"outcome":"accepted"'))).toBe(true);
+  });
+});
+
+describe("two copies on one database", () => {
+  async function pair(): Promise<[App, App]> {
+    await setup();
+    idp.refreshable = true;
+    return [h.app, await h.start()];
+  }
+
+  /** Go to the provider from `app`: the cookie that ties the answer to this browser, and `answer`, which delivers one to a copy. */
+  async function begin(app: App, nativeChallenge?: string) {
+    const start = await browser("/auth/oidc/login" + (nativeChallenge ? `?native_challenge=${nativeChallenge}` : ""), { app });
+    const id = cookieValue(setCookie(start, "gs_oidc"));
+    const answer = (to: App) => {
+      const back = new URL(idp.approve(start.headers.get("location")!, ADA));
+      return browser(back.pathname + back.search, { app: to, cookie: `gs_oidc=${id}` });
+    };
+    return { id, answer };
+  }
+  const session = (res: Response) => `gs_session=${cookieValue(setCookie(res, "gs_session"))}`;
+  const status = async (app: App, cookie: string) => (await browser("/api/meta", { app, cookie })).status;
+
+  const verifier = "v".repeat(43);
+  const challenge = createHash("sha256").update(verifier).digest("base64url");
+  const handoffCode = (callback: Response) => new URL(callback.headers.get("location")!).searchParams.get("code")!;
+  const exchange = (app: App, code: string) =>
+    app.fetch(new Request("http://scheduler.test/auth/native/exchange", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code, verifier }) }));
+
+  /** Resolves once `app` has read a session `n` more times. */
+  function sessionReads(app: App, n: number): Promise<void> {
+    const { store } = app;
+    const read = store.getSession;
+    const done = Promise.withResolvers<void>();
+    store.getSession = async (...args) => {
+      const answer = await read.apply(store, args);
+      if (--n === 0) done.resolve();
+      return answer;
+    };
+    return done.promise;
+  }
+
+  test("a sign-in started on one finishes on the other", async () => {
+    const [a, b] = await pair();
+    const callback = await (await begin(a)).answer(b);
+    expect(callback.status).toBe(200);
+    expect(await status(a, session(callback))).toBe(200);
+  });
+
+  test("the app's hand-off made on one is redeemed on the other", async () => {
+    const [a, b] = await pair();
+    const callback = await (await begin(a, challenge)).answer(b);
+    expect(callback.status).toBe(302);
+    const signedIn = await exchange(a, handoffCode(callback));
+    expect(signedIn.status).toBe(200);
+    expect(await status(b, session(signedIn))).toBe(200);
+  });
+
+  test("a sign-in and a hand-off both get at the same moment work once", async () => {
+    const copies = await pair();
+    // The provider approves twice, so only the sign-in having been used can refuse the second answer.
+    const { answer } = await begin(copies[0]);
+    expect((await Promise.all(copies.map(answer))).map((res) => res.status).sort()).toEqual([200, 401]);
+    const code = handoffCode(await (await begin(copies[0], challenge)).answer(copies[0]));
+    expect((await Promise.all(copies.map((app) => exchange(app, code)))).map((res) => res.status).sort()).toEqual([200, 401]);
+  });
+
+  test("what a sign-in waits with is stored under a hash, gone once used or expired, and never logged", async () => {
+    const [a] = await pair();
+    const waiting = async () => JSON.stringify(await h.sql("SELECT * FROM sign_ins"));
+    const { id, answer } = await begin(a, challenge);
+    expect(await waiting()).toContain(createHash("sha256").update(id).digest("hex"));
+    expect(await waiting()).not.toContain(id);
+    const code = handoffCode(await answer(a));
+    expect(await waiting()).toContain(ADA.sub);
+    expect(await waiting()).not.toContain(code);
+    await exchange(a, code);
+    expect(await waiting()).toBe("[]");
+
+    await begin(a);
+    h.clock.advance(10 * MINUTE);
+    await h.tick();
+    expect(await waiting()).toBe("[]");
+    for (const secret of [id, code, verifier, ...idp.issued]) expect(h.logs.join("\n")).not.toContain(secret);
+  });
+
+  test("requests to both as a session needs renewal cause one renewal, and both succeed", async () => {
+    const [a, b] = await pair();
+    const cookie = session(await (await begin(a)).answer(a));
+    h.clock.advance(5 * MINUTE);
+    const provider = idp.holdNext("/token");
+    const first = status(a, cookie);
+    await provider.captured;
+    const read = sessionReads(b, 1);
+    const second = status(b, cookie);
+    await read;
+    provider.release();
+    expect(await Promise.all([first, second])).toEqual([200, 200]);
+    expect(idp.renewals).toBe(1);
+  });
+
+  test("a copy that read a session just before the other renewed it does not use the old tokens again", async () => {
+    const [a, b] = await pair();
+    const cookie = session(await (await begin(a)).answer(a));
+    h.clock.advance(5 * MINUTE);
+    const claim = b.store.claimRenewal;
+    b.store.claimRenewal = async (...args) => {
+      expect(await status(a, cookie)).toBe(200);
+      return claim.apply(b.store, args);
+    };
+    expect(await status(b, cookie)).toBe(200);
+    expect(idp.renewals).toBe(1);
+  });
+
+  test("a copy that stops while renewing holds the next renewal up for 30 seconds, and coming back late uses that one", async () => {
+    const [a, b] = await pair();
+    const cookie = session(await (await begin(a)).answer(a));
+    h.clock.advance(5 * MINUTE);
+    const provider = idp.holdNext("/token");
+    const stopped = status(a, cookie);
+    await provider.captured;
+
+    const waiting = sessionReads(b, 4);
+    const next = status(b, cookie);
+    await Promise.race([waiting, next]);
+    h.clock.advance(29_999);
+    await Promise.race([sessionReads(b, 2), next]);
+    expect(idp.renewals).toBe(0);
+    h.clock.advance(1);
+    expect(await next).toBe(200);
+    expect(idp.renewals).toBe(1);
+
+    provider.release();
+    expect(await stopped).toBe(200);
+    expect(await status(b, cookie)).toBe(200);
+  });
+
+  test("a check that ends after the other's renewal does not put the old tokens back", async () => {
+    const [a, b] = await pair();
+    const cookie = session(await (await begin(a)).answer(a));
+    h.clock.advance(4 * MINUTE);
+    const provider = idp.holdNext("/userinfo");
+    const slow = status(a, cookie);
+    await provider.captured;
+    h.clock.advance(MINUTE);
+    expect(await status(b, cookie)).toBe(200);
+    provider.release();
+    expect(await slow).toBe(200);
+    h.clock.advance(5 * MINUTE);
+    expect(await status(b, cookie)).toBe(200);
+  });
+
+  test.each(["signing out", "the provider"])("a session ended by %s on one is over on the other", async (by) => {
+    const [a, b] = await pair();
+    const cookie = session(await (await begin(a)).answer(a));
+    expect(await status(b, cookie)).toBe(200);
+    if (by === "signing out") await browser("/logout", { app: a, method: "POST", cookie });
+    else {
+      idp.endSessions();
+      h.clock.advance(5 * MINUTE);
+      expect(await status(a, cookie)).toBe(401);
+    }
+    expect(await status(b, cookie)).toBe(401);
+    expect(await h.sql("SELECT * FROM sessions")).toEqual([]);
+  });
+
+  test("a sign-in the database can't take is not blamed on the provider, and leaves automatic sign-in on", async () => {
+    await setup();
+    h.app.store.saveSignIn = () => Promise.reject(new DatabaseUnavailable("gone"));
+    const res = await browser("/");
+    expect(res.status).toBe(503);
+    expect(await res.text()).toContain("The database is unavailable");
+    expect(setCookie(res, "gs_sso")).toBeUndefined();
   });
 });
 

@@ -42,7 +42,7 @@ test("a database from the release before the change log opens with every row", a
   h = await harness({ demo: true, sqlite: true });
   const tables = (await h.sql("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT IN ('changes', 'change_counter', 'copies') ORDER BY name")).map((t) => t.name as string);
   const rows = async () => Object.fromEntries(await Promise.all(tables.map(async (table) => [table, await h.sql(`SELECT * FROM "${table}"`)])));
-  await h.sql("DROP TABLE changes; DROP TABLE change_counter; DROP TABLE copies; ALTER TABLE attempts DROP COLUMN copy_id; ALTER TABLE webhook DROP COLUMN every_event; PRAGMA user_version = 17;");
+  await h.sql("DROP TABLE changes; DROP TABLE change_counter; DROP TABLE copies; ALTER TABLE attempts DROP COLUMN copy_id; ALTER TABLE webhook DROP COLUMN every_event; ALTER TABLE sessions DROP COLUMN renewing_until; PRAGMA user_version = 17;");
   const before = await rows();
   expect(before.schedules!.length).toBeGreaterThan(0);
   await h.restart();
@@ -57,4 +57,13 @@ test("a database a later release has been at opens, works and keeps its number",
   const s = await h.createSchedule();
   expect((await h.call("GET", `/api/schedules/${s.id}`)).status).toBe(200);
   expect(await h.sql(POSTGRES ? "SELECT MAX(version) AS user_version FROM migrations" : "PRAGMA user_version")).toEqual([{ user_version: 999 }]);
+});
+
+test("a sign-in past the limit takes the place of the oldest of its kind", async () => {
+  h = await harness();
+  const { store } = h.app;
+  const now = h.clock.now();
+  await store.saveSignIn("handoff", "other", "{}", now + 1, now, 2);
+  for (const [i, key] of ["first", "second", "third"].entries()) await store.saveSignIn("login", key, key, now + 10 + i, now, 2);
+  expect(await h.sql("SELECT key_hash FROM sign_ins ORDER BY expires_at")).toEqual([{ key_hash: "other" }, { key_hash: "second" }, { key_hash: "third" }]);
 });
