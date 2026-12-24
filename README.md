@@ -530,10 +530,36 @@ CREATE DATABASE pipeline OWNER pipeline;
 -e DATABASE_URL_FILE=/run/secrets/database-url   # postgres://pipeline:…@db.example.com:5432/pipeline?sslmode=require
 ```
 
-- **What is in SQLite is not copied over.** Pipeline starts empty on a new Postgres database, and says at start that it is not using `DATA_DIR`.
+- **What is in SQLite is not copied over by itself.** Pipeline starts empty on a new Postgres database, and says at start that it is not using `DATA_DIR`. To bring everything along, [move the SQLite database](#moving-from-sqlite-to-postgres) before the first start.
 - **Connections:** each running copy opens at most 4, and so does the new one while an update rolls out.
 - **When Postgres can't be reached at start,** the process says why and exits. When it goes away later, `/readyz` and every request that needs it answer `503`, and Pipeline carries on by itself once it is back. A request waits at most 5 seconds for a connection and 15 for an answer. The outcome of a dispatch made meanwhile is recorded then.
 - **Updates and going back:** a release may be started while the one before it still runs, and the one before may be started again on a database a newer one has updated.
+
+### Moving from SQLite to Postgres
+
+One command in the image copies schedules, history, API tokens, sessions, the webhook and the Releases page's repositories into an empty Postgres database, with their IDs. API tokens keep working and browsers stay signed in.
+
+1. Update to the release you will import with and let it start once on the SQLite file. The import accepts only a file its own release has opened.
+2. Stop the service, and leave it stopped until step 4. What it writes after the copy is not in Postgres, and two running copies on two databases would each dispatch every schedule.
+3. Import, with the data directory mounted writable, as the service has it:
+
+   ```sh
+   docker run --rm -v /srv/pipeline:/data -v /srv/pipeline-secrets:/run/secrets:ro \
+     -e DATABASE_URL_FILE=/run/secrets/database-url \
+     ghcr.io/maudecode/pipeline:X.Y.Z bun src/import-sqlite.ts /data/scheduler.sqlite
+   ```
+
+   It prints how many rows of each table it copied, and no values. It opens the file read-only, checks that it is undamaged, and refuses a Postgres database that holds any data. Everything is copied in one transaction, so when it fails, it says why and Postgres is as it was. Fix the cause and run it again.
+4. Start the service with `DATABASE_URL` set. It logs `"database":"Postgres"`. Keep `scheduler.sqlite` until you are sure you will not go back.
+
+The [change log](#change-log) starts anew, so pages left open read everything once.
+
+**To go back to the SQLite file,** stop the service, remove `DATABASE_URL`, mount the data directory again and start it. Pipeline continues from the moment of the import, without anything that happened on Postgres since:
+
+- An API token revoked or a browser signed out since then has access again, and a schedule deleted or paused since then runs again. Repeat those changes at once.
+- Postgres may have dispatched an occurrence the file does not know of, and the [missed-occurrence rule](#scheduling-rules) runs a schedule's latest one again if it is at most 30 minutes old. To avoid that, leave the service stopped for 30 minutes before you start it on the file.
+
+To move to Postgres again later, import into a new, empty database.
 
 ### Backup
 

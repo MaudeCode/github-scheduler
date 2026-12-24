@@ -16,9 +16,9 @@ export const MINUTE = 60_000;
 /** The Postgres server every harness gets a database of its own on, as a user who may create them; unset, each has an SQLite file. */
 export const POSTGRES = process.env.TEST_DATABASE_URL;
 
-/** Run one statement on that server. */
-export async function onServer(statement: string): Promise<void> {
-  const server = new SQL(POSTGRES!, { adapter: "postgres", max: 1 });
+/** Run one statement on that server, or on one database of it. */
+export async function onServer(statement: string, url = POSTGRES!): Promise<void> {
+  const server = new SQL(url, { adapter: "postgres", max: 1 });
   try {
     await server.unsafe(statement);
   } finally {
