@@ -79,18 +79,24 @@ test("a read shared by two callers counts for the one that started it", async ()
 
 test("a request counts by its answer, and one refused here during a rate limit does not count", async () => {
   h = harness();
+  const { secret } = (await h.call("POST", "/api/webhook")).body;
+  /** Past the lists' lifetime, with the installed repositories to be listed again too. */
+  const expire = () => {
+    h.clock.advance(MINUTE + 1000);
+    return deliver(h, secret, "installation", { action: "created" });
+  };
   const refs = () => h.call("GET", `/api/refs?repository=${REPOS[0]}`);
   await refs();
   const ok = h.fake.requests.length;
-  h.clock.advance(MINUTE + 1000); // past the lists' lifetime
+  await expire();
   h.fake.faults.repositories.push({ kind: "status", status: 503 });
   await refs(); // lists the repositories again after the 503; the repository, its branches and its tags have not changed
-  h.clock.advance(MINUTE + 1000);
+  await expire();
   h.fake.faults.repositories.push({ kind: "status", status: 429, headers: { "retry-after": "60" }, body: { message: "API rate limit exceeded" } });
   await refs();
   await refs();
   const answered = h.fake.requests.length;
-  h.clock.advance(MINUTE + 1000);
+  await expire();
   h.fake.stop();
   await h.call("GET", "/api/meta");
   await h.tick();

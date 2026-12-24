@@ -28,7 +28,12 @@ async function released() {
     return release;
   };
   const push = async () => expect((await deliver(app, secret, "push", { repository: { full_name: repository } })).status).toBe(204);
-  return { app, first: await read(), read, push };
+  /** The App was removed and installed again, as GitHub reports it. */
+  const reinstall = async () => {
+    app.fake.reinstall("example-org");
+    await deliver(app, secret, "installation", { action: "created" });
+  };
+  return { app, first: await read(), read, push, reinstall };
 }
 
 test.each(["at once", "after a delivery", "after the access tokens rotate"])("an unchanged release read again %s is answered 304 throughout", async (when) => {
@@ -66,9 +71,9 @@ test("a commit delivered while an older read is still out is shown by the next r
 });
 
 test("a repository under a new installation is read in full", async () => {
-  const { app, first, read } = await released();
-  app.fake.reinstall("example-org");
-  app.clock.advance(MINUTE); // the list of installations is reused for a minute
+  const { app, first, read, reinstall } = await released();
+  await reinstall();
+  app.clock.advance(MINUTE); // past the saved answer
   app.fake.transfers.length = 0;
   expect((await read()).head).toEqual(first.head);
   expect(new Set(app.fake.transfers.map((t) => t.status))).toEqual(new Set([200]));

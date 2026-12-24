@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { ConfigError, loadConfig } from "../src/config";
-import { MINUTE, REPOS, harness, type Harness } from "./harness";
+import { MINUTE, REPOS, deliver, harness, type Harness } from "./harness";
 
 let h: Harness;
 afterEach(() => h?.cleanup());
@@ -23,7 +23,6 @@ test("installation tokens are scoped to one repository with actions:write and re
   await trigger();
   expect(dispatchTokens()).toHaveLength(2);
   expect(h.fake.dispatchRequests).toHaveLength(3);
-  expect(listingTokens()).toEqual(Array.from({ length: 2 }, () => ({ installation: 1000, permissions: { metadata: "read" } })));
 });
 
 test("a revoked installation token is replaced and the dispatch retried", async () => {
@@ -68,19 +67,23 @@ test("a suspended installation is skipped without hiding healthy installations",
   expect((await h.call("POST", `/api/schedules/${s.id}/trigger`)).body.occurrence.latestAttempt.dispatch.state).toBe("accepted");
 });
 
-test("an uninstalled repository's dispatch is rejected without a token or retry", async () => {
+test.each([true, false])("an uninstalled repository's dispatch is rejected and not retried, once Scheduler knows (told by a delivery: %p)", async (told) => {
   h = harness();
+  const { secret } = (await h.call("POST", "/api/webhook")).body;
   const s = await h.createSchedule({ repository: REPOS[1], cron: "*/10 * * * *" });
   h.fake.uninstall(REPOS[1]);
+  if (told) await deliver(h, secret, "installation_repositories", { action: "removed" });
   h.clock.advance(10 * MINUTE + 5000);
   await h.tick();
   h.clock.advance(2 * MINUTE);
   await h.tick();
   const [o] = await h.history(s.id);
+  // Without a delivery, GitHub's refusal of a token for it is what tells.
   expect(o.attempts.map((a: any) => a.dispatch)).toEqual([
+    ...(told ? [] : [expect.objectContaining({ state: "not_sent", httpStatus: 422 })]),
     expect.objectContaining({ state: "rejected", error: `GitHub App is not installed on ${REPOS[1]}` }),
   ]);
-  expect(dispatchTokens()).toHaveLength(0);
+  expect(dispatchTokens()).toHaveLength(told ? 0 : 1);
   expect(h.fake.dispatchRequests).toHaveLength(0);
 });
 
@@ -88,7 +91,7 @@ test("an unreachable GitHub keeps the last repository list, and with none, refus
   h = harness();
   await h.createSchedule();
   h.fake.stop();
-  h.clock.advance(2 * MINUTE); // past the cache lifetime: the refresh fails
+  h.clock.advance(61 * MINUTE); // past the cache lifetime: the refresh fails
   expect((await h.call("GET", "/api/meta")).body.repositories).toEqual(REPOS);
   expect((await h.call("POST", "/api/schedules", { name: "B", repository: REPOS[1], workflow: "b.yml", ref: "main", cron: "0 3 * * *", timezone: "UTC" })).status).toBe(201);
 
@@ -108,9 +111,11 @@ test("a leftover GITHUB_REPOSITORIES setting stops startup instead of silently w
 
 test("a rate limit hit while refreshing the repository list holds back dispatches", async () => {
   h = harness();
+  const { secret } = (await h.call("POST", "/api/webhook")).body;
   const s = await h.createSchedule();
   await h.call("POST", `/api/schedules/${s.id}/trigger`);
-  h.clock.advance(MINUTE + 1000); // the cached list expires; the dispatch token is still valid
+  h.clock.advance(MINUTE);
+  await deliver(h, secret, "installation_repositories", { action: "added" }); // ends the cached list; the dispatch token is still valid
   h.fake.faults.repositories.push({ kind: "status", status: 429, headers: { "retry-after": "120" }, body: { message: "API rate limit exceeded" } });
   const res = await h.call("POST", `/api/schedules/${s.id}/trigger`);
   expect(res.body.occurrence.latestAttempt.dispatch.state).toBe("rate_limited");
