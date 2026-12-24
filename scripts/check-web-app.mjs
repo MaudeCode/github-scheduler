@@ -1,4 +1,5 @@
 // Run with Bun so the disposable API harness can be imported. Browser binaries belong to Playwright.
+import { checkAnswerAge } from "../test/answer-age.mjs";
 import { checkLiveRetry } from "../test/live-retry.mjs";
 import { checkReturnReads } from "../test/return-reads.mjs";
 import { checkDuo } from "./check-duo.mjs";
@@ -198,6 +199,7 @@ try {
       }
       await checkLiveRetry(context, origin, () => h.app.endStreams());
       await checkReturnReads(context, origin, h, schedule);
+      await checkAnswerAge(context, origin, h);
       // A second tab uses the real stream. A schedule change is a delivery barrier for the preceding token write.
       const live = await context.newPage();
       try {
@@ -325,10 +327,9 @@ try {
           const url = route.request().url();
           if (!responses.has(url)) {
             const response = await route.fetch();
-            assert.equal(response.status(), 200);
-            responses.set(url, await response.body());
+            responses.set(url, { status: response.status(), body: await response.body() });
           }
-          await route.fulfill({ contentType: "application/json", body: responses.get(url) });
+          await route.fulfill({ contentType: "application/json", ...responses.get(url) });
         });
         const held = Promise.withResolvers();
         await batch.route("**/api/releases?repository=example-org%2Fweb", route => held.resolve(route), { times: 1 });

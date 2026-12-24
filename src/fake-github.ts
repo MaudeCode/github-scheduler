@@ -22,6 +22,10 @@ export type FakeRun = {
   createdAt: number;
   /** A deployment that had no credentials: it succeeds with its deploying job skipped. */
   undeployed?: boolean;
+  /** Which attempt this is; the first when left out. */
+  attempt?: number;
+  /** Its jobs are still listed as running, as GitHub's job list can trail a run that finished. */
+  jobsTrail?: boolean;
   /** Individual GET results in order. A null slot uses the current run. */
   reads?: (Extract<Fault, { kind: "status" }> | null)[];
 };
@@ -33,7 +37,9 @@ type IssuedToken = { installation: number; repositories?: string[]; permissions:
  * The repositories of the demo world, across two owners. `FakeGitHub.demo()` fills them in so every state the UI
  * shows exists somewhere: see `seedDemo`.
  */
-export const DEMO_REPOSITORIES = ["example-org/api", "example-org/web", "example-org/mobile", "acme-labs/site", "acme-labs/docs", "acme-labs/cli"];
+export const DEMO_REPOSITORIES = ["example-org/api", "example-org/web", "example-org/mobile", "acme-labs/site", "acme-labs/docs", "acme-labs/cli", "example-org/worker"];
+/** The read a release view takes a repository's version tags from. */
+export const tagList = (repository: string) => `/repos/${repository}/git/matching-refs/tags/v`;
 /** A workflow as the Actions API lists it. `content` is the file in `.github/workflows`; absent for dynamic workflows. */
 export type FakeWorkflow = { name: string; path: string; state?: string; content?: string };
 export type FakeRefs = { defaultBranch: string; branches: string[]; tags: string[] };
@@ -118,6 +124,8 @@ export class FakeGitHub {
   contentsWriteGranted = true;
   /** When set, creating a tag ref is refused with this message, as a tag ruleset would. */
   refuseRefs: string | null = null;
+  /** Paths whose every read is refused, as when a repository's access has been narrowed, until taken out again. */
+  readonly refusedReads = new Set<string>();
   /** How long a tag just created stays out of the tag list, as GitHub's list can trail a new ref. */
   tagListLagMs = 0;
   /** How long a run just dispatched stays out of the run lists, as GitHub's lists can trail a dispatch it accepted. */
@@ -193,9 +201,11 @@ export class FakeGitHub {
    * - `acme-labs/cli`: releases tag last, by dispatching its release workflow; v0.4.0 shipped, and the run for v0.5.0
    *   failed, so v0.5.0 is offered again. A commit has landed since, so two are unreleased and the failed one's is not the head.
    *   v0.4.0 has not been made public on TestFlight yet.
+   * - `example-org/worker`: v2.3.1 shipped an hour ago, but GitHub refuses to list its tags, so its releases can't be
+   *   read again and the page is left with the v2.3.0 `seedDemo` in `src/demo.ts` saved before that. Its runs are read as usual.
    */
   private seedDemo(): void {
-    const [api, web, mobile, site, docs, cli] = DEMO_REPOSITORIES as [string, string, string, string, string, string];
+    const [api, web, mobile, site, docs, cli, worker] = DEMO_REPOSITORIES as [string, string, string, string, string, string, string];
     const ago = (minutes: number) => this.now() - minutes * 60_000;
     const done = (repository: string, workflow: string, event: string, ref: string, conclusion: string, minutes: number) =>
       this.addRun({ repository, workflow, event, ref, status: "completed", conclusion, createdAt: ago(minutes) });
@@ -265,6 +275,12 @@ export class FakeGitHub {
     // The branch has moved since that attempt, so its commit is no longer the head.
     this.commit(cli, "fix: print the version with --version", ago(45));
     done(cli, "ci.yml", "push", "main", "success", 100);
+
+    headAt(worker, 60);
+    this.setRefs(worker, { defaultBranch: "main", branches: ["main"], tags: ["v2.3.0", "v2.3.1"] });
+    done(worker, "release.yml", "push", "v2.3.0", "success", 6 * 24 * 60);
+    done(worker, "release.yml", "push", "v2.3.1", "success", 60);
+    this.refusedReads.add(tagList(worker));
   }
 
   setWorkflows(repository: string, workflows: FakeWorkflow[]): void {
@@ -299,6 +315,17 @@ export class FakeGitHub {
   /** The annotated tag object a tag points at, as it was sent. */
   tagObject(repository: string, tag: string) {
     return this.tagObjects.get(this.tagRefs.get(repository)?.get(tag)?.sha ?? "") ?? null;
+  }
+
+  /** Move a tag to a tag object that leads to its commit through `depth` of them, as `git tag` makes of a tag of a tag. */
+  nestTag(repository: string, tag: string, depth: number): void {
+    let target = this.taggedCommit(repository, tag)!;
+    for (let i = 0; i < depth; i++) {
+      const sha = createHash("sha1").update(`nested ${i} ${target}`).digest("hex");
+      this.tagObjects.set(sha, { tag, commit: target, message: tag, at: this.now() });
+      target = sha;
+    }
+    this.tagRefs.get(repository)!.set(tag, { sha: target, type: "tag" });
   }
 
   /** The commit a tag names, through an annotated tag object. */
@@ -445,7 +472,7 @@ export class FakeGitHub {
       event: run.event ?? "workflow_dispatch",
       head_branch: run.ref,
       head_sha: run.sha ?? createHash("sha1").update(`${run.repository}#${run.id}`).digest("hex"),
-      run_attempt: 1,
+      run_attempt: run.attempt ?? 1,
       created_at: new Date(run.createdAt).toISOString(),
       updated_at: new Date(run.createdAt + (run.status === "completed" ? 60_000 : 0)).toISOString(),
     };
@@ -487,7 +514,7 @@ export class FakeGitHub {
   private jobs(run: FakeRun) {
     const workflow = this.workflowOf(run);
     const deploying = [DEPLOY_STAGING.path, PROMOTE_PRODUCTION.path].includes(workflow?.path ?? "");
-    const build = { ...this.job(run), ...(deploying && { name: workflow!.name }), ...(run.undeployed && { conclusion: "skipped", steps: [] }) };
+    const build = { ...this.job(run), ...(deploying && { name: workflow!.name }), ...(run.undeployed && { conclusion: "skipped", steps: [] }), ...(run.jobsTrail && { status: "in_progress", conclusion: null }) };
     const started = build.status !== "queued";
     const at = (ms: number) => new Date(run.createdAt + ms).toISOString();
     const step = (number: number, name: string) => ({ number, name, status: "completed", conclusion: "success", started_at: at(number * 1000), completed_at: at(number * 2000) });
@@ -654,7 +681,7 @@ export class FakeGitHub {
     const reachable = this.reposOf(token.installation).includes(repository) && (!token.repositories || token.repositories.includes(repo));
     if (!reachable) return Response.json({ message: "Resource not accessible by integration" }, { status: 403 });
     const denied = () => Response.json({ message: "Resource not accessible by integration" }, { status: 403 });
-    if (rest.startsWith("actions/") && !token.permissions.actions) return denied();
+    if ((rest.startsWith("actions/") && !token.permissions.actions) || (req.method === "GET" && this.refusedReads.has(path))) return denied();
     const refs = this.refs.get(repository) ?? { defaultBranch: "main", branches: ["main"], tags: [] };
     const workflows = this.workflows.get(repository) ?? [];
     const blobSha = (content: string) => createHash("sha1").update(content).digest("hex");
@@ -707,7 +734,7 @@ export class FakeGitHub {
         const o = this.tagObjects.get(m[1]!);
         // Like GitHub, a tag created without a tagger names the creator, dated when it was made.
         const tagger = o?.tagger ?? { name: "github-scheduler[bot]", email: "bot@example.com", date: new Date(o?.at ?? 0).toISOString() };
-        return o ? Response.json({ sha: m[1], tag: o.tag, message: o.message, tagger, object: { sha: o.commit, type: "commit" } }) : notFound();
+        return o ? Response.json({ sha: m[1], tag: o.tag, message: o.message, tagger, object: { sha: o.commit, type: this.tagObjects.has(o.commit) ? "tag" : "commit" } }) : notFound();
       }
       if (rest === "git/tags" && req.method === "POST") {
         const body = (await req.json()) as { tag: string; message: string; object: string; type: string; tagger?: { name: string; email: string; date: string } };

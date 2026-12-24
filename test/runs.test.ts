@@ -194,7 +194,7 @@ test("the demo's history still opens its runs after a restart, when the fake Git
   expect(before.length).toBeGreaterThan(5);
   // A new process: the same database, and a fake GitHub that holds only what it is seeded with.
   h.fake.runs.length = 0;
-  seedDemo(h.app.store, h.fake, h.clock.t);
+  seedDemo(h.app, h.fake, h.clock.t);
   for (const [repository, runId] of before) {
     expect([runId, (await h.call("GET", `/api/runs/${runId}?repository=${repository}`)).status]).toEqual([runId, 200]);
   }

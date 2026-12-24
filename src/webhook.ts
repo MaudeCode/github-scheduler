@@ -46,11 +46,14 @@ function movesRelease(event: string, payload: Delivery, view: SavedRelease): boo
 }
 
 /**
- * What a delivery about a repository makes out of date: its list of `runs`, one `run`'s jobs, its `release` view.
+ * What a delivery makes out of date: a repository's list of `runs`, one `run`'s jobs, its `release` view, or the list of
+ * `installed` repositories. GitHub sends the events about that one to every App, subscribed or not, naming no `repository`.
  * `release` is the saved view, null without one. A push, or a branch or tag created or deleted, is about the release view
  * alone: the runs it starts have deliveries of their own. Any other event may have changed anything.
  */
-export function madeStale(event: string, repository: string, payload: Delivery, release: SavedRelease | null): Change[] {
+export function madeStale(event: string, repository: string | null, payload: Delivery, release: SavedRelease | null): Change[] {
+  if (event === "installation" || event === "installation_repositories") return [{ resource: "installed" }];
+  if (!repository) return [];
   const about = (resource: string, id?: unknown): Change => ({ resource, repository, ...(Number.isSafeInteger(id) && { id: id as number }) });
   if (event === "push" || event === "create" || event === "delete") return !release || movesRelease(event, payload, release) ? [about("release")] : [];
   const job = event === "workflow_job";

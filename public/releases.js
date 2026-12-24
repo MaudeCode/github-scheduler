@@ -3,6 +3,7 @@
 // its unreleased commits, cuts a release from the default branch head (tag last, from any of them) and follows its runs. A repository releases by
 // tag (the page creates the tag, which starts its workflow) or tag last (the page starts its release workflow, which
 // tags when it succeeds, and a failed version is offered again).
+import { showChecked, staleMark } from "./ui/checked.js";
 import { confirmAction } from "./ui/confirm.js";
 import { listFilters } from "./ui/filters.js";
 import { splitPage } from "./ui/split.js";
@@ -34,6 +35,8 @@ const ROW_FRESH_MS = 60_000;
 /** The repositories on the page. @type {string[]} */
 let repositories = [];
 let inventoryAt = 0;
+/** Whether the server could not even say which repositories are on the page, so none of them is being read. */
+let unanswered = false;
 /** GET /api/releases per repository; ones kept from the last visit until this visit has read them. @type {Record<string, any>} */
 let views = recallAnswer(KEPT) ?? {};
 /** When this visit read each repository, or why it couldn't. @type {Map<string, { at: number, error?: string }>} */
@@ -193,6 +196,9 @@ function syncForm() {
   $("h-cut").textContent = !v ? "" : v.mode === "dispatch" ? `Starts the release workflow on ${at}` : `Tags ${at} and starts the release workflow`;
 }
 
+/** How old the chosen repository's view is, in the pane's bar. Kept when the bar is redrawn. */
+const checked = el("span", undefined, "checked");
+
 /** Mounted release rows, keyed by canonical repository name. @type {Map<string, HTMLLIElement>} */
 let rows = new Map();
 
@@ -203,12 +209,12 @@ function renderRow(r) {
   const v = views[r];
   const error = read.get(r)?.error;
   const status = releaseStatus(v) ?? { label: error ?? "", tone: error && !v ? "error" : "neutral" };
-  show(row, [status, Boolean(v), v?.latest?.tag, v?.unreleased, v?.attempt?.badge.label, v?.patch?.afterDays, split.selected === r, filters.params()], () => {
+  show(row, [status, Boolean(v), v?.latest?.tag, v?.unreleased, v?.attempt?.badge.label, v?.patch?.afterDays, v && error, error && v?.checkedAt, split.selected === r, filters.params()], () => {
     const { a } = pickItem({
       status,
       name: repositoryName(r),
       sub: repositoryOwner(r),
-      lead: v ? (v.latest?.tag ?? "No release") : error ? "Unavailable" : bone("w2"),
+      lead: v ? [...(error ? [staleMark(error, v.checkedAt)] : []), v.latest?.tag ?? "No release"] : error ? "Unavailable" : bone("w2"),
       trail: v?.attempt?.badge.label ?? (v?.latest ? (v.unreleased ? `${v.unreleased} unreleased` : "Up to date") : ""),
       off: Boolean(v && !v.latest),
       mark: v?.patch ? { icon: "calendar-sync", label: `Automatic patch after ${plural(v.patch.afterDays, "day")}` } : undefined,
@@ -252,8 +258,9 @@ function renderDetail() {
       },
       "danger",
     );
-    return [...detailHead(repositoryName(repository), `${repositoryOwner(repository)}${v ? ` · ${v.defaultBranch}` : ""}`, ...(v ? [githubLink(v.htmlUrl)] : []), patch, remove).children];
+    return [...detailHead(repositoryName(repository), `${repositoryOwner(repository)}${v ? ` · ${v.defaultBranch}` : ""}`, checked, ...(v ? [githubLink(v.htmlUrl)] : []), patch, remove).children];
   });
+  showChecked(checked, v?.checkedAt, !unanswered && !read.has(repository));
 
   show($("d-hero"), [repository, v?.latest, v?.unreleased, v?.defaultBranch, error], () => {
     if (!v && error) return [el("p", error, "error")];
@@ -430,7 +437,14 @@ async function readAll(changes, asked) {
   const previous = split.selected;
   const poll = changes?.every((c) => c.resource === "poll");
   if (!changes || changes.some((c) => c.resource === "releases") || (poll && Date.now() - inventoryAt >= ROW_FRESH_MS)) {
-    ({ repositories } = await api("GET", "/api/release-repositories"));
+    try {
+      ({ repositories } = await api("GET", "/api/release-repositories"));
+      unanswered = false;
+    } catch (err) {
+      unanswered = true;
+      renderDetail();
+      throw err;
+    }
     inventoryAt = Date.now();
     const listed = new Set(repositories);
     for (const r of [...Object.keys(views), ...loading.keys(), ...read.keys()]) {

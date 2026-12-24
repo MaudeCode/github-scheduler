@@ -258,6 +258,14 @@ const MIGRATIONS: (string | ((db: Database) => void))[] = [
   `ALTER TABLE page_snapshots ADD COLUMN marked_at INTEGER NOT NULL DEFAULT 0;
    ALTER TABLE page_snapshots ADD COLUMN active INTEGER NOT NULL DEFAULT 0;
    DELETE FROM page_snapshots WHERE kind = 'runs' AND repository = '';`,
+  // Answers GitHub will never change, by the SHAs or run attempt they are about. The highest ID is the newest.
+  `CREATE TABLE IF NOT EXISTS fixed_answers (
+     id INTEGER PRIMARY KEY, repository TEXT NOT NULL COLLATE NOCASE, kind TEXT NOT NULL, key TEXT NOT NULL, source TEXT NOT NULL, answer TEXT NOT NULL,
+     UNIQUE (repository, kind, key)
+   );
+   CREATE TRIGGER IF NOT EXISTS forget_fixed AFTER DELETE ON release_repositories BEGIN
+     DELETE FROM fixed_answers WHERE repository = OLD.repository;
+   END;`,
 ];
 
 export type WebhookRow = { secret: string; createdAt: number; deliveredAt: number | null; event: string | null; repository: string | null };
@@ -304,6 +312,10 @@ export type Change = { resource: string; repository?: string; id?: number; seen?
 /** The answers about a repository that are saved: its newest runs, and its release view. A `Change` names them the same. */
 export const SAVED_KINDS = ["runs", "release"] as const;
 export type SavedKind = (typeof SAVED_KINDS)[number];
+/** The answers about a repository that cannot change: the commits between two, a tag object's commit and date, and whether a finished run deployed. */
+export type FixedKind = "comparison" | "tag" | "deployment";
+/** How many of each kind are kept per repository. */
+const FIXED_KEPT = 20;
 /** How long a saved answer is given out before GitHub is asked again: while something in it runs, and otherwise. */
 const ACTIVE_ANSWER_MS = 10_000;
 const IDLE_ANSWER_MS = 60_000;
@@ -543,6 +555,22 @@ export class Store {
       repositories: rows.map((r) => r.repository),
       known: Object.fromEntries(rows.flatMap((r) => r.answer ? [[r.repository, JSON.parse(r.answer)]] : [])),
     };
+  }
+
+  /** A saved answer that cannot change, or undefined. */
+  fixedAnswer(source: string, kind: FixedKind, repository: string, key: string): unknown {
+    const row = this.db.query("SELECT answer FROM fixed_answers WHERE repository = ? AND kind = ? AND key = ? AND source = ?").get(repository, kind, key, source) as { answer: string } | null;
+    return row ? JSON.parse(row.answer) : undefined;
+  }
+
+  /** Save an answer that cannot change, for a repository on the Releases page, in place of the oldest past the limit. */
+  keepFixed(source: string, kind: FixedKind, repository: string, key: string, answer: unknown): void {
+    this.locked(() => {
+      this.db.query(`INSERT OR REPLACE INTO fixed_answers (repository, kind, key, source, answer)
+        SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM release_repositories WHERE repository = ?1)`).run(repository, kind, key, source, JSON.stringify(answer));
+      this.db.query(`DELETE FROM fixed_answers WHERE repository = ?1 AND kind = ?2 AND id NOT IN (
+        SELECT id FROM fixed_answers WHERE repository = ?1 AND kind = ?2 ORDER BY id DESC LIMIT ?3)`).run(repository, kind, FIXED_KEPT);
+    });
   }
 
   /** The repositories on the Releases page, by name. */
