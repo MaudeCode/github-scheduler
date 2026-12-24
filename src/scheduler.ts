@@ -43,12 +43,6 @@ export class Scheduler {
     return nextOccurrence(parseCron(s.cron), s.timezone, after);
   }
 
-  /** Startup recovery: attempts left pending by a previous process have an unknown outcome. */
-  async recover(): Promise<void> {
-    const count = await this.store.markPendingUnknown(this.now());
-    if (count) this.log.warn("Marked interrupted dispatch attempts unknown", { count });
-  }
-
   create(fields: ScheduleFields, createdByTokenId: number | null): Promise<number> {
     const now = this.now();
     return this.store.insertSchedule(fields, now, this.next(fields, now), now, createdByTokenId);
@@ -112,9 +106,9 @@ export class Scheduler {
   }
 
   async dispatchDue(): Promise<void> {
-    // ponytail: a claim whose commit went unanswered as the database went away was not sent, and shows as pending until a restart makes it unknown.
+    // ponytail: a claim whose commit went unanswered as the database went away was not sent, and shows as pending until this process ends and it becomes unknown.
     for (const [id, { outcome, at }] of this.unrecorded) {
-      await this.store.finishAttempt(id, outcome, at);
+      await this.finish(id, outcome, at);
       this.unrecorded.delete(id);
     }
     const now = this.now();
@@ -193,7 +187,7 @@ export class Scheduler {
     }
     const at = this.now();
     try {
-      await this.store.finishAttempt(claim.attemptId, outcome, at);
+      await this.finish(claim.attemptId, outcome, at);
     } catch (err) {
       if (!(err instanceof DatabaseUnavailable)) throw err;
       this.unrecorded.set(claim.attemptId, { outcome, at });
@@ -211,9 +205,15 @@ export class Scheduler {
     });
   }
 
+  private async finish(attemptId: number, outcome: AttemptOutcome, at: number): Promise<void> {
+    if (await this.store.finishAttempt(attemptId, outcome, at)) return;
+    this.log.warn("Dispatch outcome not recorded: the attempt is no longer pending", { attemptId, state: outcome.state, runId: outcome.runId ?? null });
+  }
+
   private async reconcileUnlinked(): Promise<void> {
     const now = this.now();
     for (const attempt of await this.store.unlinkedAttempts(now, RECONCILE_INTERVAL_MS, RECONCILE_MAX_CHECKS, BATCH)) {
+      if (!(await this.store.leads())) return;
       // A rate limit says nothing about this attempt or the next: stop, and spend none of their checks.
       if ((await this.reconcile(attempt)) === "rate_limited") return;
     }
@@ -254,21 +254,21 @@ export class Scheduler {
   private async pollRuns(): Promise<void> {
     const now = this.now();
     for (const attempt of await this.store.runsToPoll(now, POLL_INTERVAL_MS, POLL_MAX_AGE_MS, BATCH)) {
-      if (!(await this.checkRun(attempt))) return;
+      if (!(await this.checkRun(attempt, true))) return;
     }
     for (const deployment of await this.store.deploymentsToPoll(now, POLL_INTERVAL_MS, POLL_MAX_AGE_MS, RECONCILE_MAX_CHECKS, BATCH)) {
-      if (!(await this.checkDeployment(deployment))) return;
+      if (!(await this.checkDeployment(deployment, true))) return;
     }
   }
 
-  checkRun(attempt: AttemptRow): Promise<boolean> {
-    return this.check(attempt.request.repository, attempt.runId!, { attemptId: attempt.id }, (run) =>
+  checkRun(attempt: AttemptRow, polled = false): Promise<boolean> {
+    return this.check(attempt.request.repository, attempt.runId!, polled, { attemptId: attempt.id }, (run) =>
       this.store.recordWorkflowStatus(attempt.id, run?.status ?? null, run?.conclusion ?? null, this.now()),
     );
   }
 
-  checkDeployment(d: DeploymentRow): Promise<boolean> {
-    return this.check(d.repository, d.runId ?? (() => this.findDeployment(d)), { deploymentId: d.id }, (run) => this.store.recordDeploymentStatus(d, run, this.now()));
+  checkDeployment(d: DeploymentRow, polled = false): Promise<boolean> {
+    return this.check(d.repository, d.runId ?? (() => this.findDeployment(d)), polled, { deploymentId: d.id }, (run) => this.store.recordDeploymentStatus(d, run, this.now()));
   }
 
   /** The run of a deployment whose start GitHub did not name one for: the first dispatched since with its title, unless another start has it. */
@@ -280,17 +280,22 @@ export class Scheduler {
     return null;
   }
 
-  /** Only GitHub's current run status can complete a workflow. Null records a check that found none. False stops a batch on throttling. */
-  private async check(repository: string, target: number | (() => Promise<WorkflowRun | null>), subject: Record<string, number>, record: (run: WorkflowRun | null) => Promise<void>): Promise<boolean> {
+  /**
+   * Only GitHub's current run status can complete a workflow. Null records a check that found none. False stops a batch,
+   * on throttling or when polling is no longer this copy's: what it then read is older than what the next one records.
+   */
+  private async check(repository: string, target: number | (() => Promise<WorkflowRun | null>), polled: boolean, subject: Record<string, number>, record: (run: WorkflowRun | null) => Promise<void>): Promise<boolean> {
+    const stands = async () => !polled || (await this.store.leads());
+    const keep = (run: WorkflowRun | null) => this.store.locked(async () => (await stands()) && (await record(run), true));
+    if (!(await stands())) return false;
     let run;
     try {
       run = typeof target === "number" ? await this.github.getRun(repository, target) : await target();
     } catch (err) {
-      await record(null);
+      const kept = await keep(null);
       this.log.warn("Workflow status check failed", { ...subject, error: err });
-      return !(err instanceof GitHubError && err.retryAt !== undefined);
+      return kept && !(err instanceof GitHubError && err.retryAt !== undefined);
     }
-    await record(run);
-    return true;
+    return keep(run);
   }
 }

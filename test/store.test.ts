@@ -40,13 +40,13 @@ test("the change log keeps its newest entries and no more", async () => {
 
 test("a database from the release before the change log opens with every row", async () => {
   h = await harness({ demo: true, sqlite: true });
-  const tables = (await h.sql("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT IN ('changes', 'change_counter') ORDER BY name")).map((t) => t.name as string);
+  const tables = (await h.sql("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT IN ('changes', 'change_counter', 'copies') ORDER BY name")).map((t) => t.name as string);
   const rows = async () => Object.fromEntries(await Promise.all(tables.map(async (table) => [table, await h.sql(`SELECT * FROM "${table}"`)])));
+  await h.sql("DROP TABLE changes; DROP TABLE change_counter; DROP TABLE copies; ALTER TABLE attempts DROP COLUMN copy_id; ALTER TABLE webhook DROP COLUMN every_event; PRAGMA user_version = 17;");
   const before = await rows();
   expect(before.schedules!.length).toBeGreaterThan(0);
-  await h.sql("DROP TABLE changes; DROP TABLE change_counter; PRAGMA user_version = 17;");
   await h.restart();
-  expect(await rows()).toEqual(before);
+  expect(await rows()).toMatchObject(before);
   expect(await h.app.store.revision()).toBe(0);
 });
 

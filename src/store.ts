@@ -1,5 +1,6 @@
 import type { SQL } from "bun";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
 import type { Database, Raw, Rows } from "./database";
 import type { Answer, Cause } from "./github";
 
@@ -280,6 +281,12 @@ const MIGRATIONS: (string | ((sql: SQL) => Promise<void>))[] = [
    CREATE TABLE changes (revision INTEGER PRIMARY KEY, change TEXT NOT NULL);
    CREATE TABLE change_counter (id INTEGER PRIMARY KEY CHECK (id = 1), database TEXT NOT NULL, revision INTEGER NOT NULL);
    INSERT INTO change_counter VALUES (1, lower(hex(randomblob(12))), 0);`,
+  // The running copies of Pipeline: until when each is taken to be alive, by the database's clock, and which one of
+  // them does the background work (1, or null). An attempt names the copy that made it; one from before this names none.
+  // Whether the App sends every event was known only to the process that asked GitHub, and copies share it.
+  `CREATE TABLE IF NOT EXISTS copies (id TEXT PRIMARY KEY, expires_at BIGINT NOT NULL, lease BIGINT UNIQUE);
+   ALTER TABLE attempts ADD COLUMN copy_id TEXT;
+   ALTER TABLE webhook ADD COLUMN every_event BIGINT;`,
 ];
 
 /** The number of migrations a database this release has opened has had. */
@@ -303,6 +310,8 @@ export async function migrate(on: Database, sql: SQL): Promise<void> {
 /** One look through GitHub's list of deliveries for those that failed. */
 export type CatchUp = {
   at: number;
+  /** The copy that looked. Missing from a look the release before copies made. */
+  copy?: string;
   /** Why GitHub could not be asked, or null. */
   error: string | null;
   failed: number;
@@ -312,7 +321,11 @@ export type CatchUp = {
   seen: string | null;
   reachedAt: number | null;
 };
-export type WebhookRow = { secret: string; createdAt: number; deliveredAt: number | null; event: string | null; repository: string | null; catchUp: CatchUp | null };
+/**
+ * `caughtUp` says the copy that does the background work has looked through the deliveries, which it does first: while
+ * none did that work, some may have failed. `everyEvent` is whether the App sends every event, null before GitHub was asked.
+ */
+export type WebhookRow = { secret: string; createdAt: number; deliveredAt: number | null; event: string | null; repository: string | null; catchUp: CatchUp | null; caughtUp: boolean; everyEvent: boolean | null };
 
 const SCHEDULE_SELECT = `SELECT s.id, s.name, s.repository, s.workflow, s.ref, s.inputs, s.cron, s.timezone, s.enabled,
   s.cursor_at AS "cursorAt", s.next_run_at AS "nextRunAt", s.created_at AS "createdAt", s.updated_at AS "updatedAt",
@@ -369,6 +382,9 @@ export const WEBHOOK_ANSWER_MS = 10 * 60_000;
 /** The answer of a row that so far only carries a mark. */
 const UNREAD = "null";
 
+/** The time a copy that has its database to itself is alive until. */
+const FOREVER = Number.MAX_SAFE_INTEGER;
+
 /** How many of the log's entries are kept. A page that last heard of an older one reads everything. */
 export const CHANGES_KEPT = 10_000;
 
@@ -384,6 +400,8 @@ export class Store {
   onOutcome?: (outcome: Outcome) => void;
   private readonly transaction = new AsyncLocalStorage<Transaction>();
 
+  /** Names this process among the copies of Pipeline that use the database. */
+  readonly copy = randomUUID();
   /** Names this database's change log, so its revisions are not compared with another's. */
   database = "";
 
@@ -391,7 +409,10 @@ export class Store {
 
   static async open(on: Database): Promise<Store> {
     await on.open();
-    await on.transaction((sql) => migrate(on, sql), true);
+    await on.transaction(async (sql) => {
+      await migrate(on, sql);
+      if (on.alone) await sql.unsafe("DELETE FROM copies");
+    }, true);
     const store = new Store(on);
     store.database = ((await store.get("SELECT database FROM change_counter")) as { database: string }).database;
     return store;
@@ -402,8 +423,10 @@ export class Store {
     return this.on.db;
   }
 
-  close(): Promise<void> {
-    return this.on.close();
+  /** This copy is gone from here on, and another need not wait to take over. If the database can't be told, it finds out in time. */
+  async close(): Promise<void> {
+    await this.run("DELETE FROM copies WHERE id = ?", this.copy).catch(() => {});
+    await this.on.close();
   }
 
   /** One statement: part of the caller's transaction, or on its own. */
@@ -488,8 +511,40 @@ export class Store {
     return rows.length === through - since ? [...new Set(rows.map((r) => r.change as string))].map((change) => JSON.parse(change)) : null;
   }
 
-  async ping(): Promise<boolean> {
-    return await this.get("SELECT 1 AS ok") !== null;
+  // Copies
+
+  /**
+   * Say that this copy is alive for another `lifeMs`, and clear up after those that are not: their rows go, one of the
+   * others takes over the background work, and that one marks the attempts they left pending unknown, for they may or
+   * may not have reached GitHub. How many it marked, and whether the background work is this copy's.
+   */
+  renew(lifeMs: number, now: number): Promise<{ leads: boolean; abandoned: number }> {
+    return this.locked(async () => {
+      const { time } = (await this.get(`SELECT ${this.on.clock} AS time`)) as { time: number };
+      // Alone it never expires, so a tick with nothing to do writes nothing.
+      const [until, before] = this.on.alone ? [FOREVER, FOREVER] : [time + lifeMs, time - lifeMs];
+      await this.run("INSERT INTO copies (id, expires_at) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET expires_at = excluded.expires_at WHERE copies.expires_at <> excluded.expires_at", this.copy, until);
+      await this.run("DELETE FROM copies WHERE expires_at <= ?", time);
+      await this.run("UPDATE copies SET lease = 1 WHERE id = ? AND NOT EXISTS (SELECT 1 FROM copies WHERE lease = 1)", this.copy);
+      if (!(await this.leads())) return { leads: false, abandoned: 0 };
+      // One without a copy is from the release before copies, which may still be running and at work on a new one.
+      const ids = (await this.all(
+        `UPDATE attempts SET state = 'unknown', finished_at = ?,
+           error = 'Service stopped before the dispatch outcome was recorded'
+         WHERE state = 'pending' AND (copy_id NOT IN (SELECT id FROM copies) OR (copy_id IS NULL AND created_at <= ?)) RETURNING id`,
+        now, before,
+      )) as { id: number }[];
+      for (const { id } of ids) {
+        await this.attemptChanged(id);
+        await this.emit(id, (subject) => ({ ...subject, type: "needs_review", attemptId: id }));
+      }
+      return { leads: true, abandoned: ids.length };
+    });
+  }
+
+  /** Whether the background work is this copy's to do now. Asked before each piece of it: a copy that was paused, or cut off, may have lost it meanwhile. */
+  async leads(): Promise<boolean> {
+    return (await this.get(`SELECT 1 AS yes FROM copies WHERE id = ? AND lease = 1 AND expires_at > ${this.on.clock}`, this.copy)) !== null;
   }
 
   // GitHub usage
@@ -723,28 +778,36 @@ export class Store {
     await this.releaseWrite("UPDATE release_repositories SET patch_cut_tag = ?, patch_cut_at = ? WHERE repository = ?", tag, at, repository);
   }
 
-  /** Repositories with an automatic patch release last checked at or before `before`, now marked checked at `now`. */
-  async claimPatchChecks(before: number, now: number): Promise<{ repository: string; days: number }[]> {
-    return this.locked(async () => {
-      const due = await this.all("SELECT repository, patch_after_days AS days FROM release_repositories WHERE patch_after_days IS NOT NULL AND (patch_checked_at IS NULL OR patch_checked_at <= ?)", before) as { repository: string; days: number }[];
-      for (const r of due) await this.run("UPDATE release_repositories SET patch_checked_at = ? WHERE repository = ?", now, r.repository);
-      return due;
-    });
+  /** The next repository with an automatic patch release last checked at or before `before`, now marked checked at `now`; null when there is none. */
+  async claimPatchCheck(before: number, now: number): Promise<{ repository: string; days: number } | null> {
+    return await this.get(`UPDATE release_repositories SET patch_checked_at = ? WHERE repository = (SELECT MIN(repository) FROM release_repositories
+      WHERE patch_after_days IS NOT NULL AND (patch_checked_at IS NULL OR patch_checked_at <= ?)) RETURNING repository, patch_after_days AS days`, now, before) as { repository: string; days: number } | null;
   }
 
   /** The webhook's secret, its last delivery and the last catch-up; null while it is off. */
   async getWebhook(): Promise<WebhookRow | null> {
-    const row = await this.get(`SELECT secret, created_at AS "createdAt", delivered_at AS "deliveredAt", event, repository, catch_up AS "catchUp" FROM webhook`) as Raw | null;
-    return row && ({ ...row, catchUp: JSON.parse((row.catchUp as string | null) ?? "null") } as WebhookRow);
+    const row = await this.get(`SELECT secret, created_at AS "createdAt", delivered_at AS "deliveredAt", event, repository, catch_up AS "catchUp", every_event AS "everyEvent",
+      (SELECT id FROM copies WHERE lease = 1) AS leader FROM webhook`) as Raw | null;
+    if (!row) return null;
+    const { leader, everyEvent, ...rest } = row;
+    const catchUp = JSON.parse((row.catchUp as string | null) ?? "null") as CatchUp | null;
+    return { ...rest, catchUp, caughtUp: leader !== null && catchUp?.copy === leader, everyEvent: everyEvent === null ? null : everyEvent === 1 } as WebhookRow;
   }
 
   async deleteWebhook(): Promise<void> {
     await this.write([{ resource: "webhook" }], "DELETE FROM webhook");
   }
 
-  /** What a look for the webhook with this secret found. One turned off or given a new secret meanwhile is another, which it says nothing of. */
+  /** What a look for the webhook with this secret found. One turned off or given a new secret meanwhile is another, which it says nothing of. Nor is it kept once another copy looks. */
   async recordCatchUp(secret: string, catchUp: CatchUp): Promise<void> {
-    await this.write([{ resource: "webhook" }], "UPDATE webhook SET catch_up = ? WHERE secret = ?", JSON.stringify(catchUp), secret);
+    await this.locked(async () => {
+      if (await this.leads()) await this.write([{ resource: "webhook" }], "UPDATE webhook SET catch_up = ? WHERE secret = ?", JSON.stringify(catchUp), secret);
+    });
+  }
+
+  /** Whether the App sends every event, as GitHub just said. */
+  async recordEveryEvent(every: boolean): Promise<void> {
+    await this.write([{ resource: "webhook" }], "UPDATE webhook SET every_event = ?1 WHERE every_event IS DISTINCT FROM ?1", every ? 1 : 0);
   }
 
   /** A new secret replaces the old one, and with it the record of deliveries signed by the old one. */
@@ -865,32 +928,33 @@ export class Store {
         ref: s.ref as string,
         inputs: JSON.parse(s.inputs as string),
       };
-      const { id } = (await this.get("INSERT INTO attempts (occurrence_id, state, request, created_at) VALUES (?, 'pending', ?, ?) RETURNING id", occurrenceId, JSON.stringify(request), now)) as { id: number };
+      const { id } = (await this.get("INSERT INTO attempts (occurrence_id, state, request, created_at, copy_id) VALUES (?, 'pending', ?, ?, ?) RETURNING id", occurrenceId, JSON.stringify(request), now, this.copy)) as { id: number };
       await this.attemptChanged(id);
       return { attemptId: id, occurrenceId, request };
     });
   }
 
-  /** Record the dispatch outcome. A retryable outcome hands the occurrence back for a later attempt, unless it has had one. Recording it twice changes nothing. */
-  async finishAttempt(attemptId: number, outcome: AttemptOutcome, now: number): Promise<void> {
-    await this.locked(async () => {
+  /**
+   * Record the dispatch outcome. A retryable outcome hands the occurrence back for a later attempt. False, and nothing
+   * is changed, when the attempt is no longer this copy's and pending: it was recorded, or this copy was taken for dead.
+   */
+  finishAttempt(attemptId: number, outcome: AttemptOutcome, now: number): Promise<boolean> {
+    return this.locked(async () => {
       const finished = await this.run(
         `UPDATE attempts SET state = ?, http_status = ?, error = ?, run_id = ?, run_url = ?, html_url = ?, finished_at = ?
-         WHERE id = ? AND state = 'pending'`,
-        outcome.state, outcome.httpStatus ?? null, outcome.error ?? null, outcome.runId ?? null, outcome.runUrl ?? null, outcome.htmlUrl ?? null, now, attemptId,
+         WHERE id = ? AND state = 'pending' AND copy_id = ?`,
+        outcome.state, outcome.httpStatus ?? null, outcome.error ?? null, outcome.runId ?? null, outcome.runUrl ?? null, outcome.htmlUrl ?? null, now, attemptId, this.copy,
       );
-      if (outcome.retryAt !== undefined) {
-        await this.run(`UPDATE occurrences SET status = 'claimed', retry_at = ? WHERE id = (SELECT occurrence_id FROM attempts WHERE id = ?)
-          AND NOT EXISTS (SELECT 1 FROM attempts WHERE occurrence_id = occurrences.id AND id > ?)`, outcome.retryAt, attemptId, attemptId);
-      }
-      if (finished || outcome.retryAt !== undefined) await this.attemptChanged(attemptId, finished === 1);
-      if (!finished) return;
+      if (!finished) return false;
+      if (outcome.retryAt !== undefined) await this.run("UPDATE occurrences SET status = 'claimed', retry_at = ? WHERE id = (SELECT occurrence_id FROM attempts WHERE id = ?)", outcome.retryAt, attemptId);
+      await this.attemptChanged(attemptId, true);
       const { state } = outcome;
       if (state === "rejected" || state === "not_sent") {
         await this.emit(attemptId, (subject, occurrenceId) => ({ ...subject, type: "dispatch_failed", attemptId, occurrenceId, state, error: outcome.error ?? null }));
       } else if (state === "unknown") {
         await this.emit(attemptId, (subject) => ({ ...subject, type: "needs_review", attemptId }));
       }
+      return true;
     });
   }
 
@@ -924,22 +988,6 @@ export class Store {
     } catch {
       // A listener's failure is its own; the write it heard about stands.
     }
-  }
-
-  /** After a restart nothing is in flight: a pending attempt may or may not have reached GitHub. */
-  markPendingUnknown(now: number): Promise<number> {
-    return this.locked(async () => {
-      const ids = (await this.all(
-        `UPDATE attempts SET state = 'unknown', finished_at = ?,
-           error = 'Service stopped before the dispatch outcome was recorded' WHERE state = 'pending' RETURNING id`,
-        now,
-      )) as { id: number }[];
-      for (const { id } of ids) {
-        await this.attemptChanged(id);
-        await this.emit(id, (subject) => ({ ...subject, type: "needs_review", attemptId: id }));
-      }
-      return ids.length;
-    });
   }
 
   async retryableOccurrences(now: number): Promise<OccurrenceRow[]> {

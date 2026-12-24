@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import type { Fault } from "../src/fake-github";
-import { MINUTE, OPERATOR_TOKEN, harness, type Harness } from "./harness";
+import { MINUTE, OPERATOR_TOKEN, POSTGRES, harness, onServer, type Harness } from "./harness";
 
 let h: Harness;
 afterEach(() => h?.cleanup());
@@ -152,6 +152,8 @@ describe("process crashes", () => {
     }
     proc.kill("SIGKILL");
     await proc.exited;
+    // Postgres can't tell that it is gone until its time runs out.
+    if (POSTGRES) await onServer("UPDATE copies SET expires_at = 0", h.env.DATABASE_URL);
     return schedule.schedule.id as number;
   }
 

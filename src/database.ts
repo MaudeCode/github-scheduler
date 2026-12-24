@@ -17,6 +17,10 @@ export interface Database {
   readonly kind: "SQLite" | "Postgres";
   /** The function that gives the largest of its arguments. */
   readonly greatest: string;
+  /** The database's own time in milliseconds, which copies of Pipeline share where their clocks may differ. */
+  readonly clock: string;
+  /** Only one copy can use the database, so when one opens it any before it is gone. */
+  readonly alone: boolean;
   /** A table of a JSON array's entries as text, in the column `value`. */
   entries(json: string): string;
   /** Where a new database starts, when it does not go through every migration. */
@@ -77,6 +81,8 @@ export function sqlite(path: string): Database {
     db,
     kind: "SQLite",
     greatest: "MAX",
+    clock: "CAST(unixepoch('subsec') * 1000 AS INTEGER)",
+    alone: true,
     entries: (json) => `json_each(${json})`,
     async open() {
       // SQLite's own wait for a busy database would hold up everything else this process does; `inTurn` waits instead.
@@ -175,6 +181,8 @@ export function postgres(url: string): Database {
     },
     kind: "Postgres",
     greatest: "GREATEST",
+    clock: "CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000 AS BIGINT)",
+    alone: false,
     entries: (json) => `jsonb_array_elements_text((${json})::text::jsonb)`,
     baseline: { version: 18, schema: POSTGRES_SCHEMA },
     async open() {

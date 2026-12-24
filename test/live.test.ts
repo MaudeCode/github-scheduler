@@ -38,7 +38,7 @@ test("first paint after an upgrade retains releases through a failed refresh and
   expect((await h.call("GET", path)).body.latest.tag).toBe("v1.4.0");
 
   // The version before snapshots carried the time of their read.
-  await h.sql("ALTER TABLE page_snapshots DROP COLUMN checked_at; ALTER TABLE page_snapshots DROP COLUMN marked_at; ALTER TABLE page_snapshots DROP COLUMN active; ALTER TABLE webhook DROP COLUMN catch_up; PRAGMA user_version = 13;");
+  await h.sql("ALTER TABLE page_snapshots DROP COLUMN checked_at; ALTER TABLE page_snapshots DROP COLUMN marked_at; ALTER TABLE page_snapshots DROP COLUMN active; ALTER TABLE webhook DROP COLUMN catch_up; ALTER TABLE webhook DROP COLUMN every_event; ALTER TABLE attempts DROP COLUMN copy_id; PRAGMA user_version = 13;");
   await h.restart({ PIPELINE_VERSION: "2.0.0" });
   const before = h.fake.requests.length;
   expect(await latest()).toBe("v1.4.0");

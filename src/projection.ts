@@ -246,9 +246,6 @@ export function webhookEventsView(app: { events: string[]; settingsUrl: string }
   return { events, settingsUrl: app.settingsUrl };
 }
 
-/** What this process knows of the webhook beyond what is stored: whether it has caught up since it started, and whether the App sends every event, null before GitHub was asked. */
-export type WebhookCheck = { caughtUp: boolean; everyEvent: boolean | null };
-
 const WEBHOOK_BADGES = {
   off: { label: "Off", tone: "neutral" },
   unheard: { label: "No delivery yet", tone: "pending" },
@@ -259,15 +256,15 @@ const WEBHOOK_BADGES = {
 } satisfies Record<string, { label: string; tone: Tone }>;
 
 /** Whether deliveries can be relied on to tell of every change, and why not. */
-function webhookState(w: WebhookRow | null, { caughtUp, everyEvent }: WebhookCheck): keyof typeof WEBHOOK_BADGES {
+function webhookState(w: WebhookRow | null): keyof typeof WEBHOOK_BADGES {
   if (!w) return "off";
   if (w.deliveredAt === null) return "unheard";
   if (w.catchUp?.error) return "failed";
-  if (!w.catchUp || !caughtUp) return "catchingUp";
-  return everyEvent ? "working" : "incomplete";
+  if (!w.caughtUp) return "catchingUp";
+  return w.everyEvent ? "working" : "incomplete";
 }
 
-export const webhookWorks = (w: WebhookRow | null, check: WebhookCheck) => webhookState(w, check) === "working";
+export const webhookWorks = (w: WebhookRow | null) => webhookState(w) === "working";
 
 /** What a catch-up found, in a sentence. */
 function catchUpFound({ error, failed, everything }: CatchUp): string {
@@ -280,8 +277,8 @@ function catchUpFound({ error, failed, everything }: CatchUp): string {
 }
 
 /** The webhook as its page shows it: whether it is working, its last delivery, and its last catch-up. */
-export function webhookView(w: WebhookRow | null, check: WebhookCheck) {
-  const state = webhookState(w, check);
+export function webhookView(w: WebhookRow | null) {
+  const state = webhookState(w);
   return {
     badge: WEBHOOK_BADGES[state],
     working: state === "working",

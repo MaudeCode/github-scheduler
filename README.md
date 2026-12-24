@@ -91,7 +91,7 @@ Every secret can be given directly or as `<NAME>_FILE` pointing at a file.
 | `DATABASE_URL` / `_FILE` | unset | A `postgres://` URL. Set, everything is kept in that [Postgres](#postgres) database and none of it in `DATA_DIR`. |
 | `PORT` / `HOST` | `8080` / `0.0.0.0` | Listen address. |
 | `COOKIE_SECURE` | `true` | Set `false` only when serving plain HTTP outside localhost. |
-| `TICK_SECONDS` | `15` | Scheduler loop interval. Occurrences fire within one tick of their time. |
+| `TICK_SECONDS` | `15` | Scheduler loop interval. Occurrences fire within one tick of their time. Above 15, a [copy](#copies) that died is noticed after three ticks. |
 | `SESSION_DAYS` | `30` | How long an operator-token session lasts unused. Every request from the signed-in browser starts the count again. Pocket ID sessions have a separate fixed lifetime. |
 | `DISPATCH_TIMEOUT_SECONDS` | `15` | Per-request GitHub timeout. A dispatch that times out becomes `unknown`. |
 | `FAKE_GITHUB` | unset | `1` uses the in-process fake GitHub API (demo and tests). |
@@ -166,7 +166,7 @@ The old `GITHUB_REPOSITORIES` allowlist is no longer supported. If it is still s
 
 ## Dispatch outcomes
 
-Every occurrence is identified by schedule, trigger kind, and UTC instant, enforced by a uniqueness constraint. Claiming an occurrence and recording the outbound attempt happen in one database transaction before any HTTP request, so a restart or overlapping tick cannot create a second attempt for a claimed occurrence.
+Every occurrence is identified by schedule, trigger kind, and UTC instant, enforced by a uniqueness constraint. Claiming an occurrence and recording the outbound attempt happen in one database transaction before any HTTP request, so a restart, an overlapping tick or another [copy](#copies) cannot create a second attempt for a claimed occurrence.
 
 | Dispatch state | Meaning | What happens next |
 |---|---|---|
@@ -175,7 +175,7 @@ Every occurrence is identified by schedule, trigger kind, and UTC instant, enfor
 | `rejected` | GitHub refused the request (4xx), e.g. the workflow has no `workflow_dispatch` trigger. | Not retried. GitHub's message is shown. |
 | `rate_limited` | 429, or 403 with rate-limit headers. | Retried after `Retry-After` / `X-RateLimit-Reset`, if still within 30 minutes of the scheduled time; otherwise `missed`. |
 | `not_sent` | The request provably never reached the dispatch endpoint (token request failed, token revoked). | Retried like a rate limit. |
-| `unknown` | Timeout, disconnect, 5xx, or the service stopped mid-request. GitHub may or may not have created a run. | **Never replayed.** Reconciliation lists `workflow_dispatch` runs of that workflow created within a minute before to 10 minutes after the attempt. If exactly one run on the dispatched ref is not linked to another attempt, it is linked. Checks repeat each minute, up to 10 times. Otherwise it waits for the operator. |
+| `unknown` | Timeout, disconnect, 5xx, or the [copy](#copies) that sent it stopped mid-request. GitHub may or may not have created a run. | **Never replayed.** Reconciliation lists `workflow_dispatch` runs of that workflow created within a minute before to 10 minutes after the attempt. If exactly one run on the dispatched ref is not linked to another attempt, it is linked. Checks repeat each minute, up to 10 times. Otherwise it waits for the operator. |
 | `abandoned` | An operator confirmed an unknown attempt created no run. | Use "Run now" to dispatch again deliberately. |
 
 A slow status check, reconciliation or automatic patch check can overlap the next due dispatch pass. Each pass has only one active instance. Dispatches have priority within the shared GitHub limit, with a turn reserved for a waiting read after three priority handoffs.
@@ -240,7 +240,7 @@ All `/api` routes need `Authorization: Bearer <operator token>` (or the UI's ses
 | `POST /webhooks/github` | Where the GitHub App delivers. No auth: a delivery must carry `X-Hub-Signature-256` made with the secret. `204` when accepted, `401` for a bad signature, `404` while the webhook is off, `400` for a body that isn't JSON, `413` over 1 MB. |
 | `GET /api/github-usage?hours=` | How many requests Pipeline made to GitHub and what for, in the current hour and those before it (default 24, max 720). Returns `{usage, installations}`. Each `usage` row is `{hour, cause, answer, n}`: `cause` is `page` (a signed-in browser), `api` (a bearer token, MCP included), `webhook` (checking what a delivery is about, [looking for missed ones](#missed-deliveries), and reading [saved answers](#saved-answers) again), `scheduler` (dispatches and run checks) or `patch` (automatic patch checks), and `answer` is `ok`, `unchanged` (a `304`, which costs no rate limit), `limited` (refused by a rate limit) or `failed` (any other error, or no answer). A read several callers share counts for the one that started it. Counts are saved once per tick and kept for 30 days. `installations` is each installation's newest rate limit since startup: `{installation, remaining, resetAt}`. Operator only. |
 | `GET /healthz` | Liveness, no auth. |
-| `GET /readyz` | Database reachable, last completed dispatch pass time; no auth. |
+| `GET /readyz` | Database reachable, last completed dispatch pass time, and whether this copy does the [background work](#copies) (`backgroundWork`; `null` when the database does not answer); no auth. |
 
 `/api/workflows`, `/api/refs`, `/api/runs`, `/api/jobs` and `/api/releases` return `404` when the App is not installed on the repository, which is also the answer when `repository` is missing or outside an API token's list. They return `503` when the installed repositories can't be loaded, and `502` when GitHub can't answer.
 
@@ -404,7 +404,7 @@ GitHub must be able to reach `/webhooks/github` over the internet; the rest of t
 
 ### Missed deliveries
 
-GitHub sends a delivery once. One that finds Pipeline restarting or out of reach has failed, and GitHub does not send it again by itself. So when Pipeline starts, and every 15 minutes while the webhook is on, it reads the App's list of deliveries (`GET /app/hook/deliveries`) back to the newest one it saw the last time, and marks the saved answers of each repository a failed one was about, to be read again as [any mark](#saved-answers) is. It does not ask GitHub to send anything again.
+GitHub sends a delivery once. One that finds Pipeline restarting or out of reach has failed, and GitHub does not send it again by itself. So when Pipeline starts, when another [copy](#copies) takes over the background work, and every 15 minutes while the webhook is on, it reads the App's list of deliveries (`GET /app/hook/deliveries`) back to the newest one it saw the last time, and marks the saved answers of each repository a failed one was about, to be read again as [any mark](#saved-answers) is. It does not ask GitHub to send anything again.
 
 Every repository with a saved answer or on the Releases page is marked instead, once, when what was missed can't be known: at the first catch-up of a new webhook, when the list can't be read, when a failed delivery's repository isn't among the installed ones, and when the list does not reach back far enough. GitHub keeps three days of it, and Pipeline reads at most 1,000 deliveries at a time. Later catch-ups do not repeat that for the same gap. While a rate limit is on, the catch-up waits for it to end.
 
@@ -412,7 +412,7 @@ The Webhook page shows when the last catch-up ran and what it found. A catch-up 
 
 ### How old an answer can be
 
-The webhook is **working** when a signed delivery has arrived, GitHub reports all five events on, and the last catch-up, which must have run since Pipeline started, succeeded. Pipeline then waits to be told of changes. Otherwise it goes and looks.
+The webhook is **working** when a signed delivery has arrived, GitHub reports all five events on, and the last catch-up, which must have run since Pipeline started or another [copy](#copies) took over, succeeded. Pipeline then waits to be told of changes. Otherwise it goes and looks.
 
 | | Working | Not working, or no webhook |
 |---|---|---|
@@ -534,6 +534,17 @@ CREATE DATABASE pipeline OWNER pipeline;
 - **Connections:** each running copy opens at most 4, and so does the new one while an update rolls out.
 - **When Postgres can't be reached at start,** the process says why and exits. When it goes away later, `/readyz` and every request that needs it answer `503`, and Pipeline carries on by itself once it is back. A request waits at most 5 seconds for a connection and 15 for an answer. The outcome of a dispatch made meanwhile is recorded then.
 - **Updates and going back:** a release may be started while the one before it still runs, and the one before may be started again on a database a newer one has updated.
+
+### Copies
+
+While an update rolls out on Postgres, the new copy of Pipeline and the old one use the database together. Each has a random ID and a row in the `copies` table, which it renews at every tick. One that has not for 45 seconds (three ticks, when `TICK_SECONDS` is above 15) is taken to be dead. The database's clock decides, not a copy's own.
+
+- **Every copy** serves requests, takes webhook deliveries and dispatches what is due. Claiming an occurrence is one transaction, so it is dispatched once, and on time when another copy has died.
+- **One copy does the background work:** checking the runs it follows and the attempts without a run, reading saved answers again, catching up on missed deliveries, and automatic patch releases. It keeps that work for as long as it renews, and asks the database before each piece, so one that was paused or cut off starts nothing more. When it stops, another takes over at that one's next tick, and when it dies, within 60 seconds. The log says `This copy does the background work` or `Another copy does the background work` whenever that changes, and `/readyz` has it as `backgroundWork`.
+- **A delivery that reaches another copy** has its run checked and open pages told by that copy. The saved answers it makes out of date are read again when a page asks, or at the next tick of the copy with the background work.
+- **A dead copy's dispatches:** an attempt names the copy that made it. Once that copy is dead, what it left `pending` becomes `unknown` and [waits for review](#resolving-unknown-attempts). Should the copy turn out to be alive and finish the dispatch after all, the result is logged and the attempt stays as it is.
+
+On SQLite there is one copy. It has the background work from the start, and takes any copy before it to be dead.
 
 ### Moving from SQLite to Postgres
 
