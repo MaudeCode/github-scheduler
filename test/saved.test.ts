@@ -102,6 +102,28 @@ test("opening Releases again within a minute asks GitHub nothing, whoever opens 
   expect(requests).toEqual([]);
 });
 
+test("a read that ends between looking for a saved answer and joining it is not made again", async () => {
+  h = await harness();
+  const hold = h.fake.holdNext(`/repos/${repository}/actions/runs`);
+  const first = get(RUNS);
+  await hold.captured;
+  const { store } = h.app;
+  const look = store.currentAnswer.bind(store);
+  const looked = Promise.withResolvers<void>();
+  store.currentAnswer = async (...about) => {
+    const saved = await look(...about);
+    if (about[2] === repository) looked.resolve();
+    await first;
+    return saved;
+  };
+  // The runs of all repositories look for this one's once.
+  const all = get("/api/runs");
+  await looked.promise;
+  hold.release();
+  await all;
+  expect(listReads()).toBe(1);
+});
+
 test("a token never gets a saved answer about a repository outside its list", async () => {
   await listed();
   await get(RELEASE);

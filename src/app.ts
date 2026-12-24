@@ -333,10 +333,12 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
   async function answerAbout(kind: SavedKind, repository: string, fresh = false): Promise<Answer> {
     const key = readKey(kind, repository);
     if (!fresh) {
+      // One that ends while the saved answer is asked for can be too late for that and gone from `reads`.
+      const before = reads.get(key);
       const saved = await currentAnswer(kind, repository);
       if (saved) return saved;
-      const reading = reads.get(key);
-      if (reading) return reading;
+      const reading = reads.get(key) ?? before;
+      if (reading && !overtaken.has(reading)) return reading;
     }
     // The read is known from here on, so a change that comes even before it has its time overtakes it.
     const readAndSave = async (): Promise<Answer> => {
