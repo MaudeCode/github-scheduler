@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "github-scheduler",
+      "name": "pipeline",
       "dependencies": {
         "@modelcontextprotocol/server": "2.4.0",
         "croner": "11.0.0",

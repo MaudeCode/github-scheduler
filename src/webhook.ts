@@ -1,7 +1,7 @@
 import type { Change } from "./store";
 import { parseVersion } from "./validation";
 
-/** What Scheduler reads of a delivery. GitHub's own shapes, none of them relied on. */
+/** What Pipeline reads of a delivery. GitHub's own shapes, none of them relied on. */
 export type Delivery = {
   repository?: { full_name?: unknown; default_branch?: unknown };
   workflow_run?: { id?: unknown; path?: unknown; event?: unknown; head_branch?: unknown; head_sha?: unknown };

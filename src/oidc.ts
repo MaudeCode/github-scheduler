@@ -170,7 +170,7 @@ export class Oidc {
     const groups = Array.isArray(claims.groups) ? claims.groups.filter((g): g is string => typeof g === "string") : [];
     if (!groups.some((g) => this.settings.allowedGroups.includes(g))) {
       this.log.warn("Sign-in", { method: "oidc", outcome: "not allowed", subject: claims.sub });
-      return { ok: false, status: 403, message: "Your account is not allowed to use GitHub Scheduler." };
+      return { ok: false, status: 403, message: "Your account is not allowed to use Pipeline." };
     }
     const label = [claims.name, claims.preferred_username, claims.email].find((v): v is string => typeof v === "string" && v.length > 0);
     this.log.info("Sign-in", { method: "oidc", outcome: "accepted", subject: claims.sub });

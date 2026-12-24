@@ -1,4 +1,4 @@
-// Serve Scheduler and the test Pocket ID provider on loopback for the native sign-in test.
+// Serve Pipeline and the test Pocket ID provider on loopback for the native sign-in test.
 import { FakeOidc } from "../test/fake-oidc";
 import { harness } from "../test/harness";
 

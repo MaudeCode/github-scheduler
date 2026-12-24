@@ -218,7 +218,7 @@ describe("the legacy protocol", () => {
     const init = await post(bearer(secret), { jsonrpc: "2.0", id: 1, ...INITIALIZE });
     expect(init.headers.get("mcp-session-id")).toBeNull();
     const initialized = (await init.text()).match(/^data: (.*)$/m)![1]!;
-    expect(JSON.parse(initialized).result.serverInfo.name).toBe("github-scheduler");
+    expect(JSON.parse(initialized).result.serverInfo.name).toBe("pipeline");
 
     const notified = await post(bearer(secret), { jsonrpc: "2.0", method: "notifications/initialized" });
     expect(notified.status).toBe(202);

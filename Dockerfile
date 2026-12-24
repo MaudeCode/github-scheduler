@@ -15,10 +15,10 @@ CMD ["bun", "src/main.ts"]
 # Release identity last, so it never invalidates the cached layers above.
 ARG VERSION=0.0.0-dev
 ARG REVISION=unknown
-ENV GITHUB_SCHEDULER_VERSION=$VERSION
-LABEL org.opencontainers.image.title="github-scheduler" \
-      org.opencontainers.image.description="Dispatches GitHub Actions workflows on cron schedules" \
-      org.opencontainers.image.source="https://github.com/MaudeCode/github-scheduler" \
-      org.opencontainers.image.url="https://github.com/MaudeCode/github-scheduler" \
+ENV PIPELINE_VERSION=$VERSION
+LABEL org.opencontainers.image.title="pipeline" \
+      org.opencontainers.image.description="Schedules, follows and releases GitHub Actions workflows" \
+      org.opencontainers.image.source="https://github.com/MaudeCode/pipeline" \
+      org.opencontainers.image.url="https://github.com/MaudeCode/pipeline" \
       org.opencontainers.image.version=$VERSION \
       org.opencontainers.image.revision=$REVISION

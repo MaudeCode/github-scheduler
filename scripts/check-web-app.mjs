@@ -12,7 +12,7 @@ import { FakeOidc } from "../test/fake-oidc.ts";
 
 // The project's own playwright-core; PLAYWRIGHT_CORE points at another install, for a machine whose browsers match that one.
 const { chromium, webkit } = await import(process.env.PLAYWRIGHT_CORE ? pathToFileURL(`${process.env.PLAYWRIGHT_CORE}/index.mjs`).href : "playwright-core");
-const out = process.argv[2] ?? "/tmp/github-scheduler-web-app";
+const out = process.argv[2] ?? "/tmp/pipeline-web-app";
 mkdirSync(out, { recursive: true });
 let h;
 const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: req => h.app.fetch(req) });

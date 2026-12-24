@@ -43,7 +43,7 @@ export type OidcConfig = {
 export type CowtailConfig = {
   /** Cowtail's base URL, without a trailing slash. */
   url: string;
-  /** The GitHub Scheduler source's token. */
+  /** The Pipeline source's token. */
   token: string;
   /** PUBLIC_URL, for links back to the schedule; null when unset. */
   publicUrl: string | null;
@@ -178,7 +178,7 @@ export function loadConfig(env: Env = process.env): Config {
 
   const dataDir = env.DATA_DIR ?? "./data";
   const config: Config = {
-    version: env.GITHUB_SCHEDULER_VERSION || "0.0.0-dev",
+    version: env.PIPELINE_VERSION || "0.0.0-dev",
     host: env.HOST ?? "0.0.0.0",
     port: env.PORT === "0" ? 0 : positive(env, "PORT", 8080, errors),
     dataDir,

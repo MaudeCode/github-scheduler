@@ -1,6 +1,6 @@
 # Working in this repository
 
-GitHub Scheduler is one Bun process: API, web UI and scheduler loop over SQLite. No framework and no build step; the browser runs the files in `public/` as ES modules under a `default-src 'self'` CSP.
+Pipeline is one Bun process: API, web UI and scheduler loop over SQLite. No framework and no build step; the browser runs the files in `public/` as ES modules under a `default-src 'self'` CSP.
 
 ## Validate every change
 

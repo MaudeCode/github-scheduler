@@ -5,7 +5,7 @@ import { updateRows, pickItem } from "./ui/list.js";
 import { splitPage } from "./ui/split.js";
 import { listFilters } from "./ui/filters.js";
 import { api, refresh, start } from "./lib/api.js";
-import { plural, sameName, when } from "./lib/format.js";
+import { pageTitle, plural, sameName, when } from "./lib/format.js";
 import { dialogChrome, formDialog } from "./ui/dialog.js";
 import { $, agoEl, button, checkbox, copyValue, el, relativeEl, show, showCount } from "./ui/elements.js";
 import { notify } from "./ui/notify.js";
@@ -93,7 +93,7 @@ function renderDetail() {
   const pane = $("detail");
   const t = tokens.find((x) => String(x.id) === split.selected);
   pane.className = t ? "detail-pane" : "detail-pane idle";
-  document.title = t ? `${t.name} · Tokens · GitHub Scheduler` : "Tokens · GitHub Scheduler";
+  document.title = t ? pageTitle(t.name, "Tokens") : pageTitle("Tokens");
   show(pane, [t, Boolean(tokens.length)], () => t ? tokenDetails(t) : [el("p", tokens.length ? "Choose a token" : "")]);
 }
 

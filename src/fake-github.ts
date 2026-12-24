@@ -189,7 +189,7 @@ export class FakeGitHub {
     fake.tagListLagMs = 3000;
     // The same for a run just dispatched: the run lists catch up a moment after GitHub accepts the dispatch.
     fake.runListLagMs = 3000;
-    // The App was set up before Scheduler acted on pushes and tags, so the Webhook page has events to ask for.
+    // The App was set up before Pipeline acted on pushes and tags, so the Webhook page has events to ask for.
     fake.appEvents = ["workflow_run", "workflow_job"];
     // Turned on in the App's settings five minutes in, which has webhooks working.
     fake.allEventsAt = now() + 5 * 60_000;
@@ -276,7 +276,7 @@ export class FakeGitHub {
     retry.reads = [null, this.runUnavailable()];
     done(site, "ci.yml", "push", "main", "success", 3 * 60);
     // A branch name longer than a list row, as dependency bots make them.
-    done(site, "ci.yml", "pull_request", "fast-update/ghcr.io-example-org-github-scheduler-1.x", "success", 25);
+    done(site, "ci.yml", "pull_request", "fast-update/ghcr.io-example-org-pipeline-1.x", "success", 25);
 
     this.setWorkflows(cli, [DEMO_WORKFLOWS[0]!, REBUILD_RELEASE, DEMO_WORKFLOWS[2]!, TESTFLIGHT_PUBLIC]);
     headAt(cli, 3 * 24 * 60);
@@ -301,7 +301,7 @@ export class FakeGitHub {
     this.addDelivery("workflow_job", web, 204, this.now() - 20_000);
   }
 
-  /** List a delivery, answered with `status`: 204 as Scheduler does, or 502 as a proxy does while it restarts. */
+  /** List a delivery, answered with `status`: 204 as Pipeline does, or 502 as a proxy does while it restarts. */
   addDelivery(event: string, repository: string | null, status = 204, at = this.now()): FakeDelivery {
     const delivery = { guid: crypto.randomUUID(), event, repository, status, at };
     this.deliveries.push(delivery);
@@ -777,7 +777,7 @@ export class FakeGitHub {
       if ((m = rest.match(/^git\/tags\/([0-9a-f]+)$/)) && req.method === "GET") {
         const o = this.tagObjects.get(m[1]!);
         // Like GitHub, a tag created without a tagger names the creator, dated when it was made.
-        const tagger = o?.tagger ?? { name: "github-scheduler[bot]", email: "bot@example.com", date: new Date(o?.at ?? 0).toISOString() };
+        const tagger = o?.tagger ?? { name: "pipeline[bot]", email: "bot@example.com", date: new Date(o?.at ?? 0).toISOString() };
         return o ? Response.json({ sha: m[1], tag: o.tag, message: o.message, tagger, object: { sha: o.commit, type: this.tagObjects.has(o.commit) ? "tag" : "commit" } }) : notFound();
       }
       if (rest === "git/tags" && req.method === "POST") {

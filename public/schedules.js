@@ -6,7 +6,7 @@ import { splitPage } from "./ui/split.js";
 import { Combobox } from "./ui/combobox.js";
 import { updateRows, pickItem, skeletonItems } from "./ui/list.js";
 import { api, readGroup, refresh, start } from "./lib/api.js";
-import { CRON_SHAPES, describeCron, groupRepositories, repositoryName, repositoryOwner, sameName, when } from "./lib/format.js";
+import { CRON_SHAPES, describeCron, groupRepositories, pageTitle, repositoryName, repositoryOwner, sameName, when } from "./lib/format.js";
 import { block, detailHead, factList, hero } from "./ui/detail.js";
 import { formDialog } from "./ui/dialog.js";
 import { $, badge, button, el, relativeEl, show, showCount, untilEl } from "./ui/elements.js";
@@ -322,7 +322,7 @@ function renderPanes() {
 function renderDetail() {
   const pane = $("detail");
   const s = chosen();
-  document.title = s ? `${s.name} · GitHub Scheduler` : "GitHub Scheduler";
+  document.title = s ? pageTitle(s.name) : pageTitle();
   pane.className = s ? "detail-pane" : "detail-pane idle";
   // Attempts update the timeline independently. A local filter that retains the choice changes neither.
   const { lastOccurrence, ...fields } = s ?? {};

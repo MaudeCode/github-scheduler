@@ -1,7 +1,7 @@
 {
   "id": "/",
-  "name": "GitHub Scheduler",
-  "short_name": "Scheduler",
+  "name": "Pipeline",
+  "short_name": "Pipeline",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

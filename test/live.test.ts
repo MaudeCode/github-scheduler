@@ -38,7 +38,7 @@ test("first paint after an upgrade retains releases through a failed refresh and
 
   // The version before snapshots carried the time of their read.
   h.app.store.db.exec("ALTER TABLE page_snapshots DROP COLUMN checked_at; ALTER TABLE page_snapshots DROP COLUMN marked_at; ALTER TABLE page_snapshots DROP COLUMN active; ALTER TABLE webhook DROP COLUMN catch_up; PRAGMA user_version = 13;");
-  h.restart({ GITHUB_SCHEDULER_VERSION: "2.0.0" });
+  h.restart({ PIPELINE_VERSION: "2.0.0" });
   const before = h.fake.requests.length;
   expect(await latest()).toBe("v1.4.0");
   expect(h.fake.requests).toHaveLength(before);

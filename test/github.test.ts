@@ -67,7 +67,7 @@ test("a suspended installation is skipped without hiding healthy installations",
   expect((await h.call("POST", `/api/schedules/${s.id}/trigger`)).body.occurrence.latestAttempt.dispatch.state).toBe("accepted");
 });
 
-test.each([true, false])("an uninstalled repository's dispatch is rejected and not retried, once Scheduler knows (told by a delivery: %p)", async (told) => {
+test.each([true, false])("an uninstalled repository's dispatch is rejected and not retried, once Pipeline knows (told by a delivery: %p)", async (told) => {
   h = harness();
   const { secret } = (await h.call("POST", "/api/webhook")).body;
   const s = await h.createSchedule({ repository: REPOS[1], cron: "*/10 * * * *" });

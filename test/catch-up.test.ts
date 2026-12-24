@@ -50,7 +50,7 @@ async function working() {
   h.clock.advance(1000);
 }
 
-test("a release that ships while Scheduler is stopped is in the saved copy after the start, with no page open", async () => {
+test("a release that ships while Pipeline is stopped is in the saved copy after the start, with no page open", async () => {
   await working();
   h.app.close();
   h.clock.advance(MINUTE);
@@ -83,7 +83,7 @@ test.each<[string, () => unknown, object]>([
     h.fake.pageSize = 1;
     for (let i = 0; i < 11; i++) h.fake.addDelivery("push", web);
   }, { badge: "Working", working: true, found: "Nothing missed" }],
-  ["Scheduler was stopped for longer than GitHub keeps deliveries", () => h.clock.advance(3 * 24 * HOUR), { badge: "Working", working: true, found: "Nothing missed" }],
+  ["Pipeline was stopped for longer than GitHub keeps deliveries", () => h.clock.advance(3 * 24 * HOUR), { badge: "Working", working: true, found: "Nothing missed" }],
   ["a failed delivery is about a repository that is not installed", () => h.fake.addDelivery("push", "example-org/gone", 502), { badge: "Working", working: true, found: "Nothing missed" }],
 ])("every listed repository is read again, once, when %s", async (_, lose, after) => {
   await working();
