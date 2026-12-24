@@ -1044,6 +1044,12 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     for (const stream of streams) stream.change(scoped);
   }
 
+  /** The App was added to repositories or left some, so the run list across all of them covers others than it did. */
+  function installedChanged(): void {
+    github.invalidateInstalled();
+    publish([{ resource: "runs" }]);
+  }
+
   /** A stream outlives the request that authorized it, so changing a token ends its streams; a client that reconnects is judged anew. */
   function endTokenStreams(tokenId: number): void {
     for (const s of streams) if (s.tokenId === tokenId) s.end();
@@ -1247,7 +1253,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       const failed = deliveries.filter((d) => !d.received);
       // Read to its end, the list holds all there was since a look no older than what GitHub keeps.
       const gap = reached === "limit" || (reached === "end" && found.at - (found.reachedAt ?? 0) >= DELIVERIES_KEPT_MS);
-      if (gap || failed.some((d) => madeStale(d.event, null, null, null).length)) github.invalidateInstalled();
+      if (gap || failed.some((d) => madeStale(d.event, null, null, null).length)) installedChanged();
       const about = await Promise.all([...new Set(failed.flatMap((d) => d.repositoryId ?? []))].map((id) => github.repositoryById(id)));
       const known = about.filter((r) => r !== null);
       found.failed = failed.length;
@@ -1293,7 +1299,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     const event = req.headers.get("x-github-event") ?? "unknown";
     store.recordDelivery(event, repository, now());
     const changes = madeStale(event, repository, payload, repository ? (store.savedRelease(source, repository) as SavedRelease | null) : null);
-    if (changes.some((c) => c.resource === "installed")) github.invalidateInstalled();
+    if (changes.some((c) => c.resource === "installed")) installedChanged();
     let marked: Reread | undefined;
     if (repository) {
       github.invalidateReads(repository);

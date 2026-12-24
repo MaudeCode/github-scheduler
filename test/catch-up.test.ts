@@ -179,10 +179,35 @@ test.each<[string, string, () => Promise<unknown>]>([
   expect(await unreleased()).toBe(3);
 });
 
+/** What an open page hears next. */
+const heard = async () => JSON.parse(new TextDecoder().decode((await reader!.read()).value).split("data: ")[1]!);
+async function listen() {
+  reader = (await h.app.fetch(new Request("http://scheduler.test/api/events?scoped=1", { headers: { authorization: `Bearer ${OPERATOR_TOKEN}` } }))).body!.getReader();
+}
+
+test.each<[string, () => Promise<unknown>]>([
+  ["delivered", async () => deliver(h, (await get("/api/webhook")).secret, "installation_repositories", { action: "added" })],
+  ["missed", async () => {
+    h.fake.addDelivery("installation_repositories", null, 502);
+    await nextCatchUp();
+  }],
+])("an open run list is told that the App was added to a repository, its delivery %s", async (_, arrive) => {
+  await working();
+  const listed = async () => ((await get("/api/runs")).runs as { repository: string }[]).map((r) => r.repository);
+  await listed();
+  await listen();
+  await heard();
+  h.fake.install("example-org/added");
+  h.fake.addRun({ repository: "example-org/added", workflow: "ci.yml", event: "push", ref: "main", createdAt: h.clock.now(), status: "completed", conclusion: "success" });
+  await arrive();
+  expect((await heard()).changes).toContainEqual({ resource: "runs" });
+  expect(await listed()).toContain("example-org/added");
+});
+
 test("open pages are told whether webhooks are working, when they connect and when that changes", async () => {
   await working();
-  reader = (await h.app.fetch(new Request("http://scheduler.test/api/events?scoped=1", { headers: { authorization: `Bearer ${OPERATOR_TOKEN}` } }))).body!.getReader();
-  const told = async () => JSON.parse(new TextDecoder().decode((await reader!.read()).value).split("data: ")[1]!).webhooks;
+  await listen();
+  const told = async () => (await heard()).webhooks;
   expect(await told()).toBe(true);
   const all = h.fake.appEvents;
   h.fake.appEvents = [];

@@ -432,7 +432,7 @@ In both, a page with something queued or running checks every 10 seconds, and pu
 | `create`, `delete` | no | no | when it is of a version tag |
 | Any other event | yes | yes | yes |
 
-An `installation` or `installation_repositories` delivery is about no repository. It has the list of installed repositories read again.
+An `installation` or `installation_repositories` delivery is about no repository. It has the list of installed repositories read again. Open Runs pages are told, since the list across all repositories then covers others.
 
 A run can change its repository's release view when:
 
