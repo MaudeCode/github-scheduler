@@ -119,6 +119,13 @@ export type DeploymentRow = { id: number; repository: string; workflow: string; 
 export type DeploymentOutcome = { type: "deployment_failed"; repository: string; workflow: string; title: string; runId: number; conclusion: string | null; htmlUrl: string };
 export type Outcome = StoreOutcome | DeploymentOutcome;
 
+/** The run a release start named, as the cut's answer carries it. */
+export type ReleaseRun = { id: number; htmlUrl: string | null };
+/** A release, promotion or deployment GitHub was asked to start: what it is of, and the tag's runs listed before it. */
+export type StartFields = { workflow: string; tag: string; sha: string; known: number[] };
+/** `run` is null while GitHub's answer is awaited, and when it was lost or named none. `at` is when that wait ended. */
+export type StartRow = { sha: string; known: number[]; run: ReleaseRun | null; at: number };
+
 /** Requests made to GitHub in the hour starting at `hour`, for one cause and with one kind of answer. */
 export type UsageRow = { hour: number; cause: Cause; answer: Answer; n: number };
 
@@ -290,6 +297,14 @@ const MIGRATIONS: (string | ((sql: SQL) => Promise<void>))[] = [
   // Sign-ins under way, each used once, and until when one process alone renews a session's provider tokens.
   `CREATE TABLE IF NOT EXISTS sign_ins (key_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, contents TEXT NOT NULL, expires_at BIGINT NOT NULL);
    ALTER TABLE sessions ADD COLUMN renewing_until BIGINT NOT NULL DEFAULT 0;`,
+  // Releases, promotions and deployments started. While it has its repository's turn, of which there is one, a row names
+  // the copy at work on it. `sha` and what comes with it are there from just before GitHub is asked, and the run once
+  // GitHub named one. `number` orders a repository's starts, and `known` lists the runs GitHub had before this one.
+  `CREATE TABLE IF NOT EXISTS starts (
+     id TEXT PRIMARY KEY, repository TEXT COLLATE nocase NOT NULL, copy_id TEXT, started_at BIGINT NOT NULL,
+     number BIGINT, workflow TEXT, tag TEXT, sha TEXT, known TEXT, run_id BIGINT, html_url TEXT
+   );
+   CREATE UNIQUE INDEX IF NOT EXISTS starts_turn ON starts (repository) WHERE copy_id IS NOT NULL;`,
 ];
 
 /** The number of migrations a database this release has opened has had. */
@@ -388,6 +403,9 @@ export const WEBHOOK_ANSWER_MS = 10 * 60_000;
 /** The answer of a row that so far only carries a mark. */
 const UNREAD = "null";
 
+/** How long a start is kept. Its run can go on for 35 days, and be run again up to 30 days after it was made. */
+const START_KEPT_MS = 90 * 24 * 60 * 60_000;
+
 /** The time a copy that has its database to itself is alive until. */
 const FOREVER = Number.MAX_SAFE_INTEGER;
 
@@ -408,6 +426,8 @@ export class Store {
 
   /** Names this process among the copies of Pipeline that use the database. */
   readonly copy = randomUUID();
+  /** The starts this process is at work on. */
+  private readonly starting = new Set<string>();
   /** Names this database's change log, so its revisions are not compared with another's. */
   database = "";
 
@@ -522,7 +542,8 @@ export class Store {
   /**
    * Say that this copy is alive for another `lifeMs`, and clear up after those that are not: their rows go, one of the
    * others takes over the background work, and that one marks the attempts they left pending unknown, for they may or
-   * may not have reached GitHub. How many it marked, and whether the background work is this copy's.
+   * may not have reached GitHub. How many it marked, and whether the background work is this copy's. The turns they had
+   * at starting a release end as well, and so do this copy's own that the database could not be told the end of.
    */
   renew(lifeMs: number, now: number): Promise<{ leads: boolean; abandoned: number }> {
     return this.locked(async () => {
@@ -531,6 +552,7 @@ export class Store {
       const [until, before] = this.on.alone ? [FOREVER, FOREVER] : [time + lifeMs, time - lifeMs];
       await this.run("INSERT INTO copies (id, expires_at) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET expires_at = excluded.expires_at WHERE copies.expires_at <> excluded.expires_at", this.copy, until);
       await this.run("DELETE FROM copies WHERE expires_at <= ?", time);
+      await this.endTurns(now, `(copy_id NOT IN (SELECT id FROM copies) OR (copy_id = ? AND id NOT IN (SELECT value FROM ${this.on.entries("?")})))`, this.copy, JSON.stringify([...this.starting]));
       await this.run("UPDATE copies SET lease = 1 WHERE id = ? AND NOT EXISTS (SELECT 1 FROM copies WHERE lease = 1)", this.copy);
       if (!(await this.leads())) return { leads: false, abandoned: 0 };
       // One without a copy is from the release before copies, which may still be running and at work on a new one.
@@ -551,6 +573,60 @@ export class Store {
   /** Whether the background work is this copy's to do now. Asked before each piece of it: a copy that was paused, or cut off, may have lost it meanwhile. */
   async leads(): Promise<boolean> {
     return (await this.get(`SELECT 1 AS yes FROM copies WHERE id = ? AND lease = 1 AND expires_at > ${this.on.clock}`, this.copy)) !== null;
+  }
+
+  // Starts of releases, promotions and deployments
+
+  /** Take the repository's turn for the start `id`, unless another start has it. */
+  async takeTurn(id: string, repository: string, now: number): Promise<boolean> {
+    this.starting.add(id);
+    let taken = false;
+    try {
+      taken = (await this.run("INSERT INTO starts (id, repository, copy_id, started_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING", id, repository, this.copy, now)) > 0;
+      return taken;
+    } finally {
+      if (!taken) this.starting.delete(id);
+    }
+  }
+
+  /** Save what GitHub is about to be asked to start. False when the turn is over, as this copy was taken for dead: then it is not to be asked. */
+  async saveStart(id: string, { workflow, tag, sha, known }: StartFields, now: number): Promise<boolean> {
+    return this.locked(async () => {
+      await this.run("DELETE FROM starts WHERE copy_id IS NULL AND started_at < ?", now - START_KEPT_MS);
+      return (await this.run(
+        `UPDATE starts SET number = (SELECT COALESCE(MAX(s.number), 0) + 1 FROM starts s WHERE s.repository = starts.repository),
+           workflow = ?, tag = ?, sha = ?, known = ?, started_at = ? WHERE id = ? AND copy_id IS NOT NULL`,
+        workflow, tag, sha, JSON.stringify(known), now, id,
+      )) > 0;
+    });
+  }
+
+  /** The run GitHub named for it. Kept from a copy taken for dead too, whose start it still is. */
+  async saveStartedRun(id: string, run: ReleaseRun): Promise<void> {
+    await this.run("UPDATE starts SET run_id = ?, html_url = ? WHERE id = ?", run.id, run.htmlUrl, id);
+  }
+
+  /** GitHub started nothing. */
+  async forgetStart(id: string): Promise<void> {
+    await this.run("DELETE FROM starts WHERE id = ?", id);
+  }
+
+  /** The start is done with. If the database can't be told, the next `renew` ends its turn. */
+  async endTurn(id: string, now: number): Promise<void> {
+    this.starting.delete(id);
+    await this.locked(() => this.endTurns(now, "id = ?", id));
+  }
+
+  /** Whether GitHub started what it may have been asked to is told by its list, which from now on is given time to show it. */
+  private async endTurns(now: number, which: string, ...values: unknown[]): Promise<void> {
+    await this.run(`DELETE FROM starts WHERE sha IS NULL AND copy_id IS NOT NULL AND ${which}`, ...values);
+    await this.run(`UPDATE starts SET copy_id = NULL, started_at = ? WHERE copy_id IS NOT NULL AND ${which}`, now, ...values);
+  }
+
+  /** What was started for a tag of a workflow, newest first. */
+  async startsOf(repository: string, workflow: string, tag: string): Promise<StartRow[]> {
+    const rows = await this.all(`SELECT sha, known, run_id AS "runId", html_url AS "htmlUrl", started_at AS at FROM starts WHERE repository = ? AND workflow = ? AND tag = ? ORDER BY number DESC`, repository, workflow, tag);
+    return rows.map(({ sha, known, runId, htmlUrl, at }) => ({ sha, known: JSON.parse(known as string), run: runId === null ? null : { id: runId, htmlUrl }, at }) as StartRow);
   }
 
   // GitHub usage

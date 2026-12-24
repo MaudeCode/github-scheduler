@@ -67,6 +67,7 @@ describe.if(Boolean(POSTGRES))("into Postgres", () => {
     await h.call("DELETE", `/api/schedules/${deleted.id}`);
     // What the demo world has none of, with more rows than are sent at once and a character Postgres does not store.
     await h.sql("INSERT INTO deployments (repository, workflow, title, run_id, after_run, created_at) VALUES ('example-org/api', 'deploy.yml', 'It''s \"déployé\"', 29000000001, 1, 1)");
+    await h.sql("INSERT INTO starts (id, repository, started_at, number, workflow, tag, sha, known, run_id) VALUES ('s', 'example-org/api', 1, 1, 'release.yml', 'v1.0.0', 'a', '[1]', 29000000002)");
     await h.sql("INSERT INTO fixed_answers (repository, kind, key, source, answer) VALUES ('example-org/api', 'tag', 'a' || char(0), 's', '{}')");
     await h.sql(`INSERT INTO github_usage (hour, cause, answer, n) WITH RECURSIVE h(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM h WHERE n < 250) SELECT n, 'page', '200', n FROM h`);
     const answers = () => Promise.all([

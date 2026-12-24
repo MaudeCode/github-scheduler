@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { readdirSync } from "node:fs";
 import { extname, join } from "node:path";
 import { Auth, ProviderUnavailable, SESSION_COOKIE, mintTokenSecret, type Identity, type Principal } from "./auth";
@@ -12,7 +12,7 @@ import { DEPLOY_JOBS, OUTCOMES, announced, deployedRunSha, environmentView, jobV
 import { TIME_ZONES, occurrences, parseCron, runsCloserThan } from "./cron";
 import { CowtailNotifier } from "./notify";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
-import { IDLE_ANSWER_MS, SAVED_KINDS, Store, WEBHOOK_ANSWER_MS, type CatchUp, type Change, type FixedKind, type Permissions, type SavedKind, type ScheduleFields, type ScheduleRow, type TokenRow, type WebhookRow } from "./store";
+import { IDLE_ANSWER_MS, SAVED_KINDS, Store, WEBHOOK_ANSWER_MS, type CatchUp, type Change, type FixedKind, type Permissions, type ReleaseRun, type SavedKind, type ScheduleFields, type ScheduleRow, type TokenRow, type WebhookRow } from "./store";
 import { compareVersions, latestRelease, nextReleases, parseVersion, suggestRelease, validateDeployment, validatePatchAfterDays, validatePromotion, validateRelease, validateSchedule, validateTiming, validateToken, workflowReference, type DeploymentFields, type ReleaseFields, type Validation } from "./validation";
 import { madeStale, type Delivery, type SavedRelease } from "./webhook";
 
@@ -287,14 +287,11 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
     }
   }
 
-  /** The run a release start named, as the cut's answer carries it. */
-  type ReleaseRun = { id: number; htmlUrl: string | null };
-  /** The release start in progress per repository, so starts queue behind one another. */
-  const releaseStarts = new Map<string, Promise<unknown>>();
-  /** A release, promotion or deployment started moments ago, by repository, workflow and tag: when, of which commit, the runs for that tag listed before it, and its run if GitHub named one. */
-  const startedReleases = new Map<string, { at: number; sha: string; known: Set<number>; run: ReleaseRun | null }>();
   /** How long a start stands for a run GitHub has not listed yet. */
   const RELEASE_START_MS = 30_000;
+  /** How long a start waits for the one before it in its repository, and how often it looks whether that is done. */
+  const TURN_WAIT_MS = 30_000;
+  const TURN_LOOK_MS = 100;
 
   /** An answer about a repository as it is saved. */
   type Answer = { checkedAt: string };
@@ -766,8 +763,9 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
 
   /**
    * Dispatch `workflow` for `tag` unless a run for it stands: returns that run and the commit it is for, or the run just
-   * started. Starts queue per repository, and a start moments ago stands until GitHub lists its run, so a version is
-   * never started twice by requests that each looked before the other dispatched.
+   * started. Starts take turns per repository, and a start moments ago stands until GitHub lists its run, so a version
+   * is never started twice by requests that each looked before the other dispatched. Both are kept in the database, so
+   * that holds whichever copies of Pipeline the requests reach, and after a restart.
    */
   async function dispatchOnce(o: {
     repository: string;
@@ -793,43 +791,55 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
     onStart?: (run: ReleaseRun | null, before: WorkflowRun[]) => Promise<void>;
   }): Promise<{ run: ReleaseRun | null; from: string; created: boolean }> {
     const { repository, workflow, tag, label = tag } = o;
+    const id = randomUUID();
+    const lost = () => new HttpError(503, { error: `Another start in ${repository} is still under way. Retrying is safe.` });
     // One start at a time per repository: a dispatch has no uniqueness of its own, so two requests that both
     // looked before either dispatched would each start a run.
-    const turn = (releaseStarts.get(repository) ?? Promise.resolve()).then(start, start);
-    releaseStarts.set(repository, turn.catch(() => undefined));
-    return turn;
+    for (const giveUpAt = now() + TURN_WAIT_MS; !(await store.takeTurn(id, repository, now())); await Bun.sleep(TURN_LOOK_MS)) {
+      if (now() >= giveUpAt) throw lost();
+    }
+    try {
+      return await start();
+    } finally {
+      await store.endTurn(id, now()).catch((err) => log.error("Ending a start's turn failed, and is tried again", { repository, tag, error: err }));
+    }
 
     async function start() {
       github.invalidateReads(repository);
       const runs = (await (o.list?.() ?? releaseRuns(repository, workflow))).filter((r) => o.runTag(r) === tag);
       const standing = o.standing(runs);
-      const key = `${repository} ${workflow} ${tag} ${o.inputs.rebuild ?? ""}`;
-      const started = startedReleases.get(key);
-      // A run is on the branch's head whatever commit it releases, so the commit is the one this process started it
-      // for: the run GitHub named, or, when its answer was lost, the one that was not listed before the start. A run
-      // this process did not start is taken to be of its own commit.
-      const mine = started && (started.run ? started.run.id === standing?.id : standing && !started.known.has(standing.id));
-      if (standing) return { run: { id: standing.id, htmlUrl: standing.htmlUrl }, from: mine ? started.sha : standing.headSha, created: false };
+      const fields = { workflow, tag: o.inputs.rebuild ? `rebuild ${tag}` : tag, sha: o.sha, known: runs.map((r) => r.id) };
+      const starts = await store.startsOf(repository, fields.workflow, fields.tag);
+      const started = starts[0];
+      // A run is on the branch's head whatever commit it releases, so the commit is the one Pipeline started it for:
+      // the run GitHub named, or, when the newest start's answer was lost, the one that was not listed before it. A run
+      // Pipeline did not start is taken to be of its own commit.
+      const mine = standing && starts.find((s) => (s.run ? s.run.id === standing.id : s === started && !s.known.includes(standing.id)));
+      if (standing) return { run: { id: standing.id, htmlUrl: standing.htmlUrl }, from: mine ? mine.sha : standing.headSha, created: false };
       // GitHub's run list can trail a dispatch it accepted. Until a run it did not list before shows up, the start
       // made moments ago stands; once one has, and finished, asking again is a retry.
-      if (started && now() - started.at < RELEASE_START_MS && runs.every((r) => started.known.has(r.id))) return { run: started.run, from: started.sha, created: false };
+      if (started && now() - started.at < RELEASE_START_MS && runs.every((r) => started.known.includes(r.id))) return { run: started.run, from: started.sha, created: false };
+      // Saved first, so whatever becomes of this copy, another knows that GitHub may have been asked.
+      if (!(await store.saveStart(id, fields, now()))) throw lost();
       const outcome = await github.dispatch({ repository, workflow, ref: o.branch, inputs: o.inputs });
       const failed = `Starting ${o.what} failed`;
       if (outcome.state === "rejected") {
+        await store.forgetStart(id);
         log.warn(failed, { repository, tag, error: outcome.error });
         throw new HttpError(409, { error: `GitHub refused ${label}: ${outcome.error}` });
       }
       if (outcome.state === "not_sent" || outcome.state === "rate_limited") {
         // Nothing reached GitHub, or it turned the request away for now: there is no start to remember, and the
         // next request dispatches.
+        await store.forgetStart(id);
         log.warn(failed, { repository, tag, error: outcome.error });
         const retryAt = outcome.retryAt ? { retryAt: new Date(outcome.retryAt).toISOString() } : {};
         throw new HttpError(outcome.state === "rate_limited" ? 503 : 502, { error: `Could not start ${label}: ${outcome.error}. Retrying is safe.`, ...retryAt });
       }
-      // Recorded for an unknown outcome too: a lost answer or a 5xx can follow a run GitHub did create, and a second
-      // dispatch before that run is listed would start the version twice.
+      // The start stands for an unknown outcome too: a lost answer or a 5xx can follow a run GitHub did create, and a
+      // second dispatch before that run is listed would start the version twice.
       const run: ReleaseRun | null = outcome.runId ? { id: outcome.runId, htmlUrl: outcome.htmlUrl ?? null } : null;
-      startedReleases.set(key, { at: now(), sha: o.sha, known: new Set(runs.map((r) => r.id)), run });
+      if (run) await store.saveStartedRun(id, run);
       await o.onStart?.(run, runs);
       if (outcome.state === "unknown") {
         log.warn(`Starting ${o.what} may have failed`, { repository, tag, error: outcome.error });
