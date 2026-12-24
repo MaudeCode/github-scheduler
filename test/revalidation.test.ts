@@ -6,8 +6,8 @@ import { MINUTE, REPOS, deliver, harness, type Harness } from "./harness";
 
 let h: Harness | undefined;
 let fake: FakeGitHub | undefined;
-afterEach(() => {
-  h?.cleanup();
+afterEach(async () => {
+  await h?.cleanup();
   fake?.stop();
   h = fake = undefined;
 });
@@ -16,7 +16,7 @@ const repository = REPOS[0];
 
 /** A tag-last repository with a release, a run and a commit since, read once. */
 async function released() {
-  const app = (h = harness());
+  const app = (h = await harness());
   app.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
   app.fake.setRefs(repository, { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0"] });
   app.fake.addRun({ repository, workflow: "release.yml", ref: "main", inputs: { tag: "v1.0.0" }, status: "completed", conclusion: "success", createdAt: app.clock.now() });
@@ -82,7 +82,7 @@ test("a repository under a new installation is read in full", async () => {
 /** A client on its own, for what no route shows: which reads its cache still holds. */
 function client() {
   const server = (fake = FakeGitHub.start([repository]));
-  const github = new GitHubClient({ apiUrl: server.url, appId: server.appId, privateKey: server.privateKeyPem, tagSigner: null, onWrite() {}, timeoutMs: 5000, now: Date.now, log: new Logger(() => {}) });
+  const github = new GitHubClient({ apiUrl: server.url, appId: server.appId, privateKey: server.privateKeyPem, tagSigner: null, async onWrite() {}, timeoutMs: 5000, now: Date.now, log: new Logger(() => {}) });
   /** Read a run and return how GitHub answered each request that took. */
   const run = async (id: number) => {
     server.transfers.length = 0;

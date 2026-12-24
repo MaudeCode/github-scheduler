@@ -8,7 +8,7 @@ afterEach(async () => {
   jest.useRealTimers();
   await reader?.cancel();
   reader = undefined;
-  h?.cleanup();
+  await h?.cleanup();
 });
 
 const repository = REPOS[0];
@@ -31,7 +31,7 @@ async function asked(work: () => Promise<unknown>) {
 
 /** v1.0.0 and a commit since, on the Releases page, with the webhook set up. Returns a delivery about a run. */
 async function listed(workflows = [TAG_LAST_RELEASE, TESTFLIGHT_PUBLIC, DEPLOY_STAGING, PROMOTE_PRODUCTION]) {
-  h = harness();
+  h = await harness();
   h.fake.setRefs(repository, { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0"] });
   h.fake.commit(repository, "feat: something new");
   h.fake.setWorkflows(repository, workflows);
@@ -79,8 +79,8 @@ test("a delivery the server had no time to act on is acted on after a restart", 
   await get(RUNS);
   const run = addRun();
   await deliverRun(run.id);
-  h.app.close();
-  h.restart();
+  await h.app.close();
+  await h.restart();
   expect(ids(await embedded(`/runs?repository=${repository}`))).toEqual([]);
   await h.tick();
   await h.app.drain();

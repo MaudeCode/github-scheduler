@@ -45,7 +45,7 @@ export function cookieHeader(
 
 export type ProviderSession = { issuer: string; clientId: string; accessToken: string; refreshToken: string; tokenExpires: number; checked: number };
 type Session = Identity & { provider?: ProviderSession };
-type Recheck = (session: ProviderSession, subject: string, save: (updated: ProviderSession) => boolean) => Promise<boolean>;
+type Recheck = (session: ProviderSession, subject: string, save: (updated: ProviderSession) => Promise<boolean>) => Promise<boolean>;
 
 export class Auth {
   private expected: Buffer;
@@ -66,14 +66,14 @@ export class Auth {
     return timingSafeEqual(digest(candidate), this.expected);
   }
 
-  private session(idHash: string): Session | null {
-    const stored = this.store.getSession(idHash, this.now());
+  private async session(idHash: string): Promise<Session | null> {
+    const stored = await this.store.getSession(idHash, this.now());
     return stored ? JSON.parse(stored) as Session : null;
   }
 
-  identity(req: Request): Identity | null {
+  async identity(req: Request): Promise<Identity | null> {
     const id = readCookie(req, COOKIE);
-    const session = id && this.session(digestHex(id));
+    const session = id && (await this.session(digestHex(id)));
     if (!session) return null;
     const { provider: _provider, ...identity } = session;
     return identity;
@@ -83,7 +83,10 @@ export class Auth {
     const id = readCookie(req, COOKIE);
     if (!id) return false;
     const hash = digestHex(id);
-    const session = this.session(hash);
+    // Asked before the session is read too: a check that ends in between may have replaced the tokens in what is read.
+    const running = this.checking.get(hash);
+    if (running) return running;
+    const session = await this.session(hash);
     if (!session) return false;
     if (session.method !== "oidc" || !session.provider) return true;
     const recheck = this.recheck;
@@ -94,8 +97,8 @@ export class Auth {
     if (provider.checked + 60_000 > this.now() && provider.tokenExpires > this.now() + 30_000) return true;
     const check = recheck(provider, session.subject, (updated) =>
       this.store.updateSessionIdentity(hash, JSON.stringify({ ...session, provider: updated }), this.now()),
-    ).then((allowed) => {
-      if (!allowed) this.store.deleteSession(hash);
+    ).then(async (allowed) => {
+      if (!allowed) await this.store.deleteSession(hash);
       return allowed;
     }).finally(() => this.checking.delete(hash));
     this.checking.set(hash, check);
@@ -108,9 +111,9 @@ export class Auth {
     if (header?.startsWith("Bearer ")) {
       const bearer = header.slice(7);
       if (this.checkToken(bearer)) return { kind: "operator", via: "bearer" };
-      const token = this.store.tokenByHash(digestHex(bearer));
+      const token = await this.store.tokenByHash(digestHex(bearer));
       if (!token) return null;
-      this.store.touchToken(token.id, this.now(), TOKEN_TOUCH_MS);
+      await this.store.touchToken(token, this.now(), TOKEN_TOUCH_MS);
       return { kind: "token", token };
     }
     return await this.verifiedSession(req) ? { kind: "operator", via: "session" } : null;
@@ -137,10 +140,10 @@ export class Auth {
     return headers;
   }
 
-  startSession(identity: Identity, provider?: ProviderSession): Headers {
+  async startSession(identity: Identity, provider?: ProviderSession): Promise<Headers> {
     const id = randomBytes(32).toString("base64url");
     const lasts = identity.method === "oidc" ? (provider ? 30 * RENEW_EVERY_MS : SSO_SESSION_MS) : this.sessionMs;
-    this.store.insertSession(digestHex(id), JSON.stringify({ ...identity, provider }), this.now() + lasts, this.now());
+    await this.store.insertSession(digestHex(id), JSON.stringify({ ...identity, provider }), this.now() + lasts, this.now());
     return this.sessionHeaders(this.cookie(id, lasts / 1000), identity.method === "oidc");
   }
 
@@ -148,18 +151,18 @@ export class Auth {
    * A request keeps an operator-token session going: its full length starts again from now. The cookie to send
    * back, or null when there is no such live session or it was renewed lately. Single sign-on sessions have a fixed expiry.
    */
-  renewSession(req: Request): string | null {
+  async renewSession(req: Request): Promise<string | null> {
     const id = readCookie(req, COOKIE);
-    if (this.identity(req)?.method !== "token") return null;
+    if ((await this.identity(req))?.method !== "token") return null;
     const now = this.now();
     const every = Math.min(RENEW_EVERY_MS, this.sessionMs / 2);
-    if (!id || !this.store.renewSession(digestHex(id), now, now + this.sessionMs, now + this.sessionMs - every)) return null;
+    if (!id || !(await this.store.renewSession(digestHex(id), now, now + this.sessionMs, now + this.sessionMs - every))) return null;
     return this.cookie(id, this.sessionMs / 1000);
   }
 
-  endSession(req: Request): Headers {
+  async endSession(req: Request): Promise<Headers> {
     const id = readCookie(req, COOKIE);
-    if (id) this.store.deleteSession(digestHex(id));
+    if (id) await this.store.deleteSession(digestHex(id));
     return this.sessionHeaders(this.cookie("", 0), false);
   }
 }

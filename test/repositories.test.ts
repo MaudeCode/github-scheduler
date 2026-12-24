@@ -11,12 +11,12 @@ test("groupRepositories sorts owners and repositories case-insensitively, merges
 });
 
 test("the schedule editor submits repository only: the organization picker has no name", async () => {
-  const h = harness();
+  const h = await harness();
   try {
     const { text } = await h.call("GET", "/");
     expect(text).toMatch(/<select (?![^>]*name=)[^>]*id="f-org"/);
     expect(text).toMatch(/<select [^>]*id="f-repository"[^>]*name="repository"/);
   } finally {
-    h.cleanup();
+    await h.cleanup();
   }
 });

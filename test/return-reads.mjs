@@ -14,8 +14,8 @@ let changes = 0;
 export async function checkReturnReads(signedIn, origin, h, schedule) {
   // Pages of one context share its clock, and this one's is stopped.
   const context = await /** @type {import("playwright-core").Browser} */ (signedIn.browser()).newContext({ storageState: await signedIn.storageState() });
-  const delivery = (/** @type {string} */ repository, /** @type {number} */ run) =>
-    deliver(h, h.app.store.getWebhook()?.secret ?? "", "workflow_run", { repository: { full_name: repository }, workflow_run: { id: run } });
+  const delivery = async (/** @type {string} */ repository, /** @type {number} */ run) =>
+    deliver(h, (await h.app.store.getWebhook())?.secret ?? "", "workflow_run", { repository: { full_name: repository }, workflow_run: { id: run } });
   const rename = (/** @type {number} */ n) => h.call("PUT", `/api/schedules/${schedule.id}`, { ...schedule, name: `Return ${n}` });
   const named = (/** @type {import("playwright-core").Page} */ tab, /** @type {number} */ n) => tab.locator("main").getByText(`Return ${n}`, { exact: true }).first();
   const added = /** @type {any[]} */ ([]);
@@ -157,14 +157,13 @@ export async function checkReturnReads(signedIn, origin, h, schedule) {
 
     await returning(history, async ({ tab, reads, show }) => {
       const connect = await holdStream(tab);
-      h.restart();
+      await h.restart();
       const first = ++changes;
       await history.change(first);
       await show();
       await history.shown(tab, first).waitFor();
       assert.equal(reads.length, 1, "a restarted server's page is read on return");
-      // The next server counts its revisions from zero again, so a lower one is not an older one.
-      h.restart();
+      await h.restart();
       const later = ++changes;
       await history.change(later);
       connect();
@@ -197,6 +196,6 @@ export async function checkReturnReads(signedIn, origin, h, schedule) {
     await h.call("PUT", `/api/release-repositories?repository=${RELEASES}`, { patchAfterDays: null });
     await h.call("PUT", `/api/schedules/${schedule.id}`, schedule);
     // The server reads what these deliveries marked a moment later, then tells every page. The next check opens its own after that.
-    for (const end = Date.now() + 10_000; h.app.store.markedAnswers(h.app.source).length && Date.now() < end; ) await Bun.sleep(50);
+    for (const end = Date.now() + 10_000; (await h.app.store.markedAnswers(h.app.source)).length && Date.now() < end; ) await Bun.sleep(50);
   }
 }

@@ -8,7 +8,7 @@ afterEach(() => h?.cleanup());
 const runs = (query = "", headers?: Record<string, string>) => h.call("GET", `/api/runs?repository=${REPOS[0]}${query}`, undefined, headers);
 
 test("the demo run can recover after an outage but an upstream refusal forbids reuse", async () => {
-  h = harness({ demo: true });
+  h = await harness({ demo: true });
   const run = h.fake.runs.find(r => r.ref === "retry-demo")!;
   const read = () => h.call("GET", `/api/runs/${run.id}?repository=${run.repository}`);
   expect((await read()).status).toBe(200);
@@ -21,7 +21,7 @@ test("the demo run can recover after an outage but an upstream refusal forbids r
 });
 
 test("a cold runs list and detail share one read-only token per installation", async () => {
-  h = harness({ repositories: [...REPOS, "other-org/tools"] });
+  h = await harness({ repositories: [...REPOS, "other-org/tools"] });
   const run = h.fake.addRun({ repository: REPOS[0], workflow: "ci.yml", event: "push", ref: "main", status: "in_progress", conclusion: null, createdAt: h.clock.t });
   const [list, detail] = await Promise.all([
     h.call("GET", "/api/runs"),
@@ -35,7 +35,7 @@ test("a cold runs list and detail share one read-only token per installation", a
 });
 
 test("concurrent run readers share each upstream page and a later reader sees new data", async () => {
-  h = harness();
+  h = await harness();
   h.fake.pageSize = 1;
   const repository = REPOS[0];
   const run = h.fake.addRun({ repository, workflow: "ci.yml", event: "push", ref: "main", status: "in_progress", conclusion: null, createdAt: h.clock.t });
@@ -54,7 +54,7 @@ test("concurrent run readers share each upstream page and a later reader sees ne
 
 test("a broad runs refresh stays within GitHub's concurrent request limit", async () => {
   const repositories = Array.from({ length: 16 }, (_, i) => `example-org/repo-${i}`);
-  h = harness({ repositories });
+  h = await harness({ repositories });
   h.fake.concurrencyLimit = 8;
   h.fake.latencyMs = 15;
   for (const repository of repositories) {
@@ -65,7 +65,7 @@ test("a broad runs refresh stays within GitHub's concurrent request limit", asyn
 });
 
 test("runs of every workflow and event are listed newest first, and filter by workflow, branch and event", async () => {
-  h = harness();
+  h = await harness();
   h.fake.setWorkflows(REPOS[0], [{ name: "CI", path: ".github/workflows/ci.yml" }, { name: "Release", path: ".github/workflows/release.yml" }]);
   const ci = h.fake.addRun({ repository: REPOS[0], workflow: "ci.yml", event: "push", ref: "main", status: "completed", conclusion: "failure", createdAt: h.clock.t });
   h.clock.advance(MINUTE);
@@ -88,7 +88,7 @@ test("runs of every workflow and event are listed newest first, and filter by wo
 });
 
 test("a run shows its jobs and steps, and a finished job's log is read through GitHub's redirect without the token", async () => {
-  h = harness();
+  h = await harness();
   const run = h.fake.addRun({ repository: REPOS[0], workflow: "ci.yml", event: "push", ref: "main", status: "in_progress", conclusion: null, createdAt: h.clock.t });
   const jobId = run.id * 10 + 1;
 
@@ -126,7 +126,7 @@ test("a run shows its jobs and steps, and a finished job's log is read through G
 });
 
 test("API tokens need the runs permission and stay inside their repositories", async () => {
-  h = harness();
+  h = await harness();
   const run = h.fake.addRun({ repository: REPOS[1], workflow: "ci.yml", event: "push", ref: "main", status: "completed", conclusion: "success", createdAt: h.clock.t });
   const issue = async (name: string, permissions: object) => {
     const res = await h.call("POST", "/api/tokens", { name, permissions, repositories: [REPOS[0]] });
@@ -146,7 +146,7 @@ test("API tokens need the runs permission and stay inside their repositories", a
 });
 
 test("at most four job logs download at once; the next request is told to retry", async () => {
-  h = harness();
+  h = await harness();
   const run = h.fake.addRun({ repository: REPOS[0], workflow: "ci.yml", event: "push", ref: "main", status: "completed", conclusion: "success", createdAt: h.clock.t });
   const log = () => h.call("GET", `/api/jobs/${run.id * 10 + 1}/log?repository=${REPOS[0]}`);
   h.fake.holdLogs = true;
@@ -161,7 +161,7 @@ test("at most four job logs download at once; the next request is told to retry"
 });
 
 test("with no repository, the newest runs of every reachable repository are listed, reusing each repository's answer for a minute", async () => {
-  h = harness();
+  h = await harness();
   const older = h.fake.addRun({ repository: REPOS[0], workflow: "ci.yml", event: "push", ref: "main", status: "completed", conclusion: "success", createdAt: h.clock.t });
   h.clock.advance(MINUTE);
   const newer = h.fake.addRun({ repository: REPOS[1], workflow: "ci.yml", event: "push", ref: "main", status: "completed", conclusion: "failure", createdAt: h.clock.t });
@@ -188,13 +188,13 @@ test("with no repository, the newest runs of every reachable repository are list
 });
 
 test("the demo's history still opens its runs after a restart, when the fake GitHub has forgotten what it ran", async () => {
-  h = harness({ demo: true });
-  const linked = () => h.app.store.attemptsWithRuns().map((a) => [a.request.repository, a.runId!] as const);
-  const before = linked();
+  h = await harness({ demo: true });
+  const linked = async () => (await h.app.store.attemptsWithRuns()).map((a) => [a.request.repository, a.runId!] as const);
+  const before = await linked();
   expect(before.length).toBeGreaterThan(5);
   // A new process: the same database, and a fake GitHub that holds only what it is seeded with.
   h.fake.runs.length = 0;
-  seedDemo(h.app, h.fake, h.clock.t);
+  await seedDemo(h.app, h.fake, h.clock.t);
   for (const [repository, runId] of before) {
     expect([runId, (await h.call("GET", `/api/runs/${runId}?repository=${repository}`)).status]).toEqual([runId, 200]);
   }

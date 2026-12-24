@@ -11,7 +11,7 @@ const RUNS = "example-org/api";
  * row too. The pages' own reads are answered here, so nothing the server saved changes.
  * @param {import("playwright-core").BrowserContext} signedIn @param {string} origin @param {import("./harness").Harness} h */
 export async function checkAnswerAge(signedIn, origin, h) {
-  seedDemo(h.app, h.fake, Date.now()); // puts the old release view back if a step before this one deleted what was saved
+  await seedDemo(h.app, h.fake, Date.now()); // puts the old release view back if a step before this one deleted what was saved
   const context = await /** @type {import("playwright-core").Browser} */ (signedIn.browser()).newContext({ storageState: await signedIn.storageState(), viewport: { width: 951, height: 585 } });
   /** @param {number} ahead How far this page's clock is ahead of the server's. */
   async function open(ahead) {

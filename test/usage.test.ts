@@ -6,7 +6,7 @@ let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 afterEach(async () => {
   await reader?.cancel();
   reader = undefined;
-  h?.cleanup();
+  await h?.cleanup();
 });
 
 const HOUR = 60 * MINUTE;
@@ -28,7 +28,7 @@ async function session() {
 }
 
 test("every GitHub request counts once, for what caused it", async () => {
-  h = harness();
+  h = await harness();
   const browser = await session();
   h.fake.setRefs(REPOS[1], { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0"] });
   const made: Record<string, number> = {};
@@ -62,7 +62,7 @@ test("every GitHub request counts once, for what caused it", async () => {
 });
 
 test("a read shared by two callers counts for the one that started it", async () => {
-  h = harness();
+  h = await harness();
   const browser = await session();
   const path = `/repos/${REPOS[0]}/actions/runs`;
   await h.call("GET", "/api/meta", undefined, browser);
@@ -79,7 +79,7 @@ test("a read shared by two callers counts for the one that started it", async ()
 });
 
 test("a request counts by its answer, and one refused here during a rate limit does not count", async () => {
-  h = harness();
+  h = await harness();
   const { secret } = (await h.call("POST", "/api/webhook")).body;
   /** Past the lists' lifetime, with the installed repositories to be listed again too. */
   const expire = () => {
@@ -108,10 +108,10 @@ test("a request counts by its answer, and one refused here during a rate limit d
 });
 
 test("counts add up across a restart, and go after 30 days", async () => {
-  h = harness();
+  h = await harness();
   await h.call("GET", "/api/meta");
   await h.app.drain(); // as at shutdown, with no tick since
-  h.restart();
+  await h.restart();
   await h.call("GET", "/api/meta");
   await h.tick();
   const hour = new Date(h.clock.now()).toISOString();
@@ -124,12 +124,12 @@ test("counts add up across a restart, and go after 30 days", async () => {
   h.clock.advance(30 * DAY);
   await h.call("GET", "/api/meta");
   await h.tick();
-  const saved = h.app.store.db.query("SELECT DISTINCT hour FROM github_usage").all();
+  const saved = await h.sql("SELECT DISTINCT hour FROM github_usage");
   expect(saved).toEqual([{ hour: h.clock.now() }]);
 });
 
 test("the usage route shows the operator what each installation has left, and refuses an API token", async () => {
-  h = harness({ repositories: [REPOS[0], "other-org/tools"] });
+  h = await harness({ repositories: [REPOS[0], "other-org/tools"] });
   await h.call("GET", "/api/meta");
   const answer = await h.call("GET", "/api/github-usage");
   expect(answer.status).toBe(200);
@@ -145,18 +145,18 @@ test("the usage route shows the operator what each installation has left, and re
 });
 
 test("saving counts tells no open page to reload, and a tick with none to save writes nothing", async () => {
-  h = harness();
+  h = await harness();
   const stream = await h.app.fetch(new Request("http://scheduler.test/api/events", { headers: { authorization: `Bearer ${OPERATOR_TOKEN}` } }));
   reader = stream.body!.getReader();
   await reader.read(); // the retry line
   await h.call("GET", "/api/meta");
   await h.tick();
   expect(await totals("cause")).toEqual({ api: h.fake.requests.length });
-  const writes = h.app.store.changes();
+  const writes = await h.writes();
   await h.tick();
-  expect(h.app.store.changes()).toBe(writes);
+  expect(await h.writes()).toBe(writes);
 
-  // A frame names the write it is about, so the first one being the schedule's means the ticks sent none.
+  // A frame names the change it is about, so the first one being the schedule's means the ticks sent none.
   await h.createSchedule();
-  expect(new TextDecoder().decode((await reader.read()).value)).toBe(`event: change\ndata: ${h.app.store.changes()}\n\n`);
+  expect(new TextDecoder().decode((await reader.read()).value)).toBe(`event: change\ndata: ${await h.app.store.revision()}\n\n`);
 });

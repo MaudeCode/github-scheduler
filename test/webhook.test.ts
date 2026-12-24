@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { DEPLOY_STAGING, PROMOTE_PRODUCTION, TAG_LAST_RELEASE, TESTFLIGHT_PUBLIC, type FakeRun, type FakeWorkflow } from "../src/fake-github";
 import { deliver as sendDelivery, OPERATOR_TOKEN, REPOS, harness, type Harness } from "./harness";
 
@@ -7,7 +7,7 @@ let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 afterEach(async () => {
   await reader?.cancel();
   reader = undefined;
-  h?.cleanup();
+  await h?.cleanup();
 });
 
 const deliver = (secret: string, event: string, payload: unknown) => sendDelivery(h, secret, event, payload);
@@ -21,7 +21,7 @@ const reads = () => ({
 
 /** v1.0.0 on the Releases page, its view and the run list read and saved. Returns what a delivery about a run has read again. */
 async function saved(workflows: FakeWorkflow[]) {
-  h = harness();
+  h = await harness();
   h.fake.setRefs(repository, { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0"] });
   h.fake.setWorkflows(repository, workflows);
   await h.call("POST", "/api/release-repositories", { repository });
@@ -155,8 +155,8 @@ test("open pages are told of a release read again after a restart, though no del
   const { send } = await saved([TAG_LAST_RELEASE]);
   await send("workflow_run", { workflow: "release.yml" });
   await h.call("DELETE", "/api/webhook"); // so what that delivery marked is all there is to read, with no catch-up
-  h.app.close();
-  h.restart();
+  await h.app.close();
+  await h.restart();
   await listen();
   await h.tick();
   await h.app.drain();
@@ -177,11 +177,31 @@ test("open pages are told of the run a job is in, of the run list for a run, and
   expect(await told("workflow_run", { workflow: "release.yml" })).toEqual([{ resource: "runs", repository, id: 42 }, { resource: "release", repository }]);
 });
 
+test("an answer read before a delivery's marks is not taken to show what it told of, though pages hear of something else meanwhile", async () => {
+  const { send } = await saved([TAG_LAST_RELEASE]);
+  await listen();
+  const { store } = h.app;
+  const mark = store.markSaved.bind(store);
+  let early = 0;
+  const count = (revision: string) => Number(revision.split(":")[1]);
+  spyOn(store, "markSaved").mockImplementationOnce(async (...args) => {
+    await h.createSchedule(); // tells pages of all that is logged by now
+    early = count((await h.call("GET", `/api/runs?repository=${repository}`)).headers.get("x-scheduler-revision")!);
+    await mark(...args);
+  });
+  await send("workflow_run", {});
+  await h.app.drain();
+  let seen: string | undefined;
+  while (!seen) seen = JSON.parse(new TextDecoder().decode((await reader!.read()).value).split("data: ")[1]!).changes.find((c: { resource: string }) => c.resource === "runs")?.seen;
+  expect(early).toBeGreaterThan(0);
+  expect(count(seen)).toBeGreaterThan(early);
+});
+
 const job = { action: "in_progress", repository: { full_name: REPOS[0] }, workflow_job: { id: 1, status: "in_progress" } };
 const started = { action: "in_progress", repository: job.repository, workflow_run: { id: 1, status: "in_progress" } };
 
 test("a signed delivery is recorded, refreshes the all-repositories run list at once, and tells open pages", async () => {
-  h = harness();
+  h = await harness();
   const { secret } = (await h.call("POST", "/api/webhook")).body;
   const stream = await h.app.fetch(new Request("http://scheduler.test/api/events", { headers: { authorization: `Bearer ${OPERATOR_TOKEN}` } }));
   reader = stream.body!.getReader();
@@ -199,7 +219,7 @@ test("a signed delivery is recorded, refreshes the all-repositories run list at 
 });
 
 test("a webhook supersedes any run list captured before its delivery", async () => {
-  h = harness();
+  h = await harness();
   const { secret } = (await h.call("POST", "/api/webhook")).body;
   const hold = h.fake.holdNext(`/repos/${REPOS[0]}/actions/runs`);
   const old = h.call("GET", "/api/runs");
@@ -216,7 +236,7 @@ test("a webhook supersedes any run list captured before its delivery", async () 
 });
 
 test("a delivery updates the linked workflow in History and Schedules before its next poll", async () => {
-  h = harness();
+  h = await harness();
   const { secret } = (await h.call("POST", "/api/webhook")).body;
   const schedule = await h.createSchedule();
   const result = await h.call("POST", `/api/schedules/${schedule.id}/trigger`);
@@ -244,7 +264,7 @@ test("a delivery updates the linked workflow in History and Schedules before its
 });
 
 test("a signed burst is acknowledged before GitHub replies and drains one final status read", async () => {
-  h = harness();
+  h = await harness();
   const { secret } = (await h.call("POST", "/api/webhook")).body;
   const s = await h.createSchedule();
   const id = (await h.call("POST", `/api/schedules/${s.id}/trigger`)).body.occurrence.latestAttempt.run.id;
@@ -265,7 +285,7 @@ test("a signed burst is acknowledged before GitHub replies and drains one final 
 });
 
 test("a delivery is refused with no secret, a wrong signature, or the secret a new one replaced", async () => {
-  h = harness();
+  h = await harness();
   expect((await deliver("anything", "workflow_job", job)).status).toBe(404);
 
   const first = (await h.call("POST", "/api/webhook")).body.secret;
@@ -277,7 +297,7 @@ test("a delivery is refused with no secret, a wrong signature, or the secret a n
 });
 
 test("each event the App should send is on or missing, as GitHub says, and one it cannot be asked about is neither", async () => {
-  h = harness();
+  h = await harness();
   const events = () => h.call("GET", "/api/webhook/events");
   const labels = (body: any) => body.events.map((e: any) => [e.name, e.badge.label, e.late !== null]);
   expect(labels((await events()).body)).toEqual([["Workflow runs", "On", false], ["Workflow jobs", "On", false], ["Pushes", "On", false], ["Branch or tag creation", "On", false], ["Branch or tag deletion", "On", false]]);
@@ -290,7 +310,7 @@ test("each event the App should send is on or missing, as GitHub says, and one i
 });
 
 test("the webhook's secret is the operator's alone", async () => {
-  h = harness();
+  h = await harness();
   const token = (await h.call("POST", "/api/tokens", { name: "agent", repositories: null, permissions: { read: "all", runs: true, release: true } })).body.secret;
   for (const [method, path] of [["GET", "/api/webhook"], ["POST", "/api/webhook"], ["GET", "/api/webhook/events"]] as const) expect((await h.call(method, path, undefined, { authorization: `Bearer ${token}` })).status).toBe(403);
 });

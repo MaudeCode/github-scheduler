@@ -88,7 +88,7 @@ function sessionView(identity: Identity) {
 const initials = (name: string) => (name.match(/\p{L}+/gu) ?? []).slice(0, 2).map((w) => w[0]!.toUpperCase()).join("");
 
 export type AppOptions = { config: Config; now?: () => number; log?: Logger; /** How Cowtail is reached; tests record requests here. */ fetch?: typeof fetch };
-export type App = ReturnType<typeof createApp>;
+export type App = Awaited<ReturnType<typeof createApp>>;
 
 class HttpError extends Error {
   constructor(
@@ -199,26 +199,26 @@ function authorize(principal: Principal, actions: Action | Action[], schedule?: 
   if (!scopes.some((s) => covers(s, token, schedule))) throw denied;
 }
 
-export function createApp({ config, now = Date.now, log = new Logger(undefined, now), fetch: cowtailFetch }: AppOptions) {
+export async function createApp({ config, now = Date.now, log = new Logger(undefined, now), fetch: cowtailFetch }: AppOptions) {
   log.addSecret(config.operatorToken);
   log.addSecret(config.github.privateKey);
-  const store = new Store(config.dbPath);
+  const store = await Store.open(config.dbPath);
   const source = JSON.stringify([config.github.apiUrl, config.github.appId, config.fakeGitHub]);
   if (config.cowtail) {
     log.addSecret(config.cowtail.token);
     store.onOutcome = new CowtailNotifier(config.cowtail, log, cowtailFetch).notify;
   }
-  const webhookSecret = store.getWebhook()?.secret;
+  const webhookSecret = (await store.getWebhook())?.secret;
   if (webhookSecret) log.addSecret(webhookSecret);
   /** When each repository was last written to through Pipeline: a tag or a dispatch. */
   const writtenAt = new Map<string, number>();
   const github = new GitHubClient({
     ...config.github, timeoutMs: config.dispatchTimeoutMs, now, log,
-    onWrite(repository) {
+    async onWrite(repository) {
       writtenAt.set(repository.toLowerCase(), now());
       // What GitHub did stands whether or not this can be noted, and its answer must reach whoever asked for it.
       try {
-        markEverything(repository);
+        await markEverything(repository);
       } catch (err) {
         log.error("Marking saved answers failed", { error: err, repository });
       }
@@ -304,25 +304,26 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   const readKey = (kind: SavedKind, repository: string) => `${kind} ${repository.toLowerCase()}`;
 
   /** What is saved while it is current. Deliveries that are working say when it no longer is, so it then stands for longer. */
-  const currentAnswer = (kind: SavedKind, repository: string) => store.currentAnswer(source, kind, repository, now(), webhooksWork() ? WEBHOOK_ANSWER_MS : IDLE_ANSWER_MS) as Answer | null;
+  const currentAnswer = async (kind: SavedKind, repository: string) => await store.currentAnswer(source, kind, repository, now(), (await webhooksWork()) ? WEBHOOK_ANSWER_MS : IDLE_ANSWER_MS) as Answer | null;
 
   /**
    * An answer about a repository. The saved one stands while it is current: read after the last change Pipeline heard
    * of, and young enough. Otherwise, or when asked for a `fresh` one, GitHub is read and what it says is saved.
    */
-  function answerAbout(kind: SavedKind, repository: string, fresh = false): Promise<Answer> {
+  async function answerAbout(kind: SavedKind, repository: string, fresh = false): Promise<Answer> {
     const key = readKey(kind, repository);
     if (!fresh) {
-      const saved = currentAnswer(kind, repository);
-      if (saved) return Promise.resolve(saved);
+      const saved = await currentAnswer(kind, repository);
+      if (saved) return saved;
       const reading = reads.get(key);
       if (reading) return reading;
     }
-    const checkedAt = new Date(store.readStart(kind, repository, now())).toISOString();
+    // The read is known from here on, so a change that comes even before it has its time overtakes it.
     const readAndSave = async (): Promise<Answer> => {
+      const checkedAt = new Date(await store.readStart(kind, repository, now())).toISOString();
       const { active, settling, ...answer } = kind === "runs" ? await readRuns(repository, checkedAt) : await readRelease(repository, checkedAt);
       const started = now() - (writtenAt.get(repository.toLowerCase()) ?? -Infinity) < START_SHOWS_MS;
-      store.remember(source, kind, repository, answer, { active: active || started, outdated: settling || overtaken.has(read) });
+      await store.remember(source, kind, repository, answer, { active: active || started, outdated: settling || overtaken.has(read) });
       return answer;
     };
     const read = readAndSave();
@@ -338,7 +339,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     const fresh = asksFresh(url);
     const name = url.searchParams.get("repository")?.trim() ?? "";
     // A current answer was read a moment ago, so the App is installed there, and GitHub need not be asked that either.
-    const saved = !fresh && (principal.kind === "operator" || inRepositories(principal.token, name)) ? currentAnswer(kind, name) : null;
+    const saved = !fresh && (principal.kind === "operator" || inRepositories(principal.token, name)) ? await currentAnswer(kind, name) : null;
     return saved ?? answerAbout(kind, await repositoryFor(principal, action, url), fresh);
   }
   const asksFresh = (url: URL) => url.searchParams.get("fresh") === "1";
@@ -368,13 +369,13 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     const lists = await Promise.all(repositories.map((r) => answerAbout("runs", r, fresh).catch(() => null)));
     const unavailable = repositories.filter((_, i) => lists[i] === null);
     if (repositories.length && unavailable.length === repositories.length) throw new HttpError(502, { error: "Could not load workflow runs from GitHub" });
-    if (principal.kind === "operator" && !unavailable.length) store.rememberAllRuns(source, repositories);
+    if (principal.kind === "operator" && !unavailable.length) await store.rememberAllRuns(source, repositories);
     return mergeRuns(lists.filter((l) => l !== null) as RunsAnswer[], limit, unavailable);
   }
 
   /** The run list the Runs page opens on, from what is saved: null when nothing is. */
-  function knownRuns(repository: string) {
-    const lists = store.savedRuns(source, repository) as RunsAnswer[];
+  async function knownRuns(repository: string) {
+    const lists = (await store.savedRuns(source, repository)) as RunsAnswer[];
     return !lists.length ? null : repository ? lists[0] : mergeRuns(lists);
   }
 
@@ -382,8 +383,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
    * When a release was made: its tag's date, or when the scheduler cut it as an automatic patch if that is later. A
    * tag without a date of its own is dated by its commit, and a patch of an unchanged head would read as old as ever.
    */
-  function madeAt(repository: string, tag: string, tagged: number | null): number | null {
-    const cut = store.patchCut(repository);
+  async function madeAt(repository: string, tag: string, tagged: number | null): Promise<number | null> {
+    const cut = await store.patchCut(repository);
     const cutAt = cut?.tag === tag ? cut.at : null;
     return tagged === null ? cutAt : Math.max(tagged, cutAt ?? 0);
   }
@@ -393,10 +394,10 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
    * `read` gets from GitHub. That is saved unless `final` says it can still change.
    */
   async function fixed<T>(kind: FixedKind, repository: string, key: string, read: () => Promise<T>, final = () => true): Promise<T> {
-    const saved = store.fixedAnswer(source, kind, repository, key);
+    const saved = await store.fixedAnswer(source, kind, repository, key);
     if (saved !== undefined) return saved as T;
     const answer = await read();
-    if (final()) store.keepFixed(source, kind, repository, key, answer);
+    if (final()) await store.keepFixed(source, kind, repository, key, answer);
     return answer;
   }
 
@@ -552,9 +553,9 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
    * added here and never out of date: the days allowed without a release, and when the next is due. A repository with
    * no release yet has nothing to patch, so none is due.
    */
-  function withPatch(view: unknown) {
+  async function withPatch(view: unknown) {
     const { repository, latest } = view as { repository: string; latest: { releasedAt: string | null } | null };
-    const days = store.patchAfterDays(repository);
+    const days = await store.patchAfterDays(repository);
     const released = latest?.releasedAt ?? null;
     return { ...(view as object), patch: days && { afterDays: days, dueAt: released === null ? null : new Date(Date.parse(released) + days * DAY).toISOString() } };
   }
@@ -563,8 +564,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
    * A release or deployment was just started: its repository belongs on the Releases page whoever started it, so what
    * an agent releases is what the page shows. The write to GitHub already had its saved answers read again.
    */
-  function afterRelease(repository: string): void {
-    store.addReleaseRepository(repository, now());
+  async function afterRelease(repository: string): Promise<void> {
+    await store.addReleaseRepository(repository, now());
   }
 
   /**
@@ -615,7 +616,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       if (commit !== sha) throw alreadyAt(commit ?? "an unknown commit");
       return json({ release });
     }
-    afterRelease(repository);
+    await afterRelease(repository);
     log.info("Release tag created", { repository, tag, sha, by: who(principal) });
     return json({ release }, 201);
   }
@@ -626,19 +627,19 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
    * build lasts 90 days) is replaced in time. A repository with no release yet is left for its first to be cut by hand.
    */
   async function patchStale(): Promise<void> {
-    for (const { repository, days } of store.claimPatchChecks(now() - PATCH_CHECK_MS, now())) {
+    for (const { repository, days } of await store.claimPatchChecks(now() - PATCH_CHECK_MS, now())) {
       try {
         const state = await github.releaseState(repository);
         const latest = latestRelease(state.tags);
         if (!latest) continue;
-        const made = madeAt(repository, latest, (await taggedAs(repository, state.refs.get(latest)!)).at);
+        const made = await madeAt(repository, latest, (await taggedAs(repository, state.refs.get(latest)!)).at);
         if (made !== null && now() - made < days * DAY) continue;
         // ponytail: a tag-last release of another version still running is not waited for; its tag makes this patch's preflight refuse it, and the next check cuts after it.
         const tag = nextReleases(latest).patch;
         const cut = await cutRelease(SCHEDULER, { repository, tag, sha: state.head.sha });
         if (!cut.ok) throw new HttpError(cut.status, (await cut.json()) as Record<string, unknown>);
         // Counts only once that tag is the latest release, so a patch that fails is tried again.
-        store.recordPatchCut(repository, tag, now());
+        await store.recordPatchCut(repository, tag, now());
       } catch (err) {
         log.warn("Automatic patch release failed", { repository, error: err instanceof HttpError ? err.body.error : err });
       }
@@ -668,7 +669,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     // request's, and answering as if it were would report a commit no workflow was given.
     if (started.from !== sha) throw new HttpError(409, { error: `${tag} is already being released from ${started.from.slice(0, 7)}`, fields: { tag: `${tag} is already being released` } });
     if (!started.created) return json({ release: { ...release, run: started.run } });
-    afterRelease(repository);
+    await afterRelease(repository);
     log.info("Release workflow started", { repository, tag, sha, workflow, by: who(principal) });
     return json({ release: { ...release, run: started.run } }, 202);
   }
@@ -678,7 +679,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
    * While a run for that tag is queued or running, it is returned and nothing starts; after one finished, it starts again.
    */
   async function makePublic(principal: Principal, { repository, tag }: { repository: string; tag: string }): Promise<Response> {
-    if (!store.listReleaseRepositories().some((r) => r.toLowerCase() === repository.toLowerCase())) throw new HttpError(404, { error: `${repository} is not on the Releases page` });
+    if (!(await store.listReleaseRepositories()).some((r) => r.toLowerCase() === repository.toLowerCase())) throw new HttpError(404, { error: `${repository} is not on the Releases page` });
     github.invalidateReads(repository);
     const state = await fromGitHub("the repository's releases", () => github.releaseState(repository));
     const workflow = state.publicWorkflow;
@@ -748,7 +749,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     if (!started.created && environment === "production") throw new HttpError(409, { error: `A promotion of ${repository} is already queued or running`, run: started.run });
     const deployment = { repository, environment, sha, run: started.run };
     if (!started.created) return json({ deployment });
-    afterRelease(repository);
+    await afterRelease(repository);
     log.info(`${name} workflow started`, { repository, sha, workflow, by: who(principal) });
     return json({ deployment }, 202);
   }
@@ -779,7 +780,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     what: string;
     again: string;
     /** Hears a start GitHub accepted or may have: its run when GitHub named one, and the tag's runs listed before it. */
-    onStart?: (run: ReleaseRun | null, before: WorkflowRun[]) => void;
+    onStart?: (run: ReleaseRun | null, before: WorkflowRun[]) => Promise<void>;
   }): Promise<{ run: ReleaseRun | null; from: string; created: boolean }> {
     const { repository, workflow, tag, label = tag } = o;
     // One start at a time per repository: a dispatch has no uniqueness of its own, so two requests that both
@@ -819,7 +820,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       // dispatch before that run is listed would start the version twice.
       const run: ReleaseRun | null = outcome.runId ? { id: outcome.runId, htmlUrl: outcome.htmlUrl ?? null } : null;
       startedReleases.set(key, { at: now(), sha: o.sha, known: new Set(runs.map((r) => r.id)), run });
-      o.onStart?.(run, runs);
+      await o.onStart?.(run, runs);
       if (outcome.state === "unknown") {
         log.warn(`Starting ${o.what} may have failed`, { repository, tag, error: outcome.error });
         throw new HttpError(502, { error: `Could not confirm ${label} started: ${outcome.error}. ${o.again} is safe: a run GitHub did start is found, not started twice.` });
@@ -841,18 +842,18 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   }
 
   /** A token's create: its name finds a schedule from an earlier try, so a retry can't leave a duplicate. */
-  function createForToken(token: TokenRow, fields: ScheduleFields): Response {
-    return store.locked(() => {
-      const existing = store.tokenScheduleNamed(token.id, fields.name);
+  function createForToken(token: TokenRow, fields: ScheduleFields): Promise<Response> {
+    return store.locked(async () => {
+      const existing = await store.tokenScheduleNamed(token.id, fields.name);
       if (existing) {
-        if (Bun.deepEquals(fieldsOf(existing), fields)) return json({ schedule: scheduleView(store, existing) });
+        if (Bun.deepEquals(fieldsOf(existing), fields)) return json({ schedule: await scheduleView(store, existing) });
         throw new HttpError(409, { error: `This token already has a different schedule named ${fields.name}`, scheduleId: existing.id });
       }
       const { maxSchedules } = token.limits;
-      if (maxSchedules && store.countTokenSchedules(token.id) >= maxSchedules) {
+      if (maxSchedules && (await store.countTokenSchedules(token.id)) >= maxSchedules) {
         throw new HttpError(409, { error: `This token may create at most ${count(maxSchedules, "schedule")}` });
       }
-      return json({ schedule: scheduleView(store, scheduleOr404(scheduler.create(fields, token.id))) }, 201);
+      return json({ schedule: await scheduleView(store, await scheduleOr404(await scheduler.create(fields, token.id))) }, 201);
     });
   }
 
@@ -865,35 +866,41 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     for (const r of Array.isArray(requested) ? requested : []) {
       if (typeof r === "string" && r.trim()) installed.set(r.trim(), await installedRepository(r.trim()));
     }
-    const taken = (name: string) => store.listTokens().some((t) => t.name === name && t.id !== own?.id);
+    const tokens = await store.listTokens();
+    const taken = (name: string) => tokens.some((t) => t.name === name && t.id !== own?.id);
     return validateToken(body, taken, (r) => installed.get(r) ?? null, own?.limits);
   }
   let lastTickAt: number | null = null;
   let logDownloads = 0;
 
-  scheduler.recover();
+  await scheduler.recover();
 
   let dispatching: Promise<void> | undefined;
   let maintenance: Promise<void> | undefined;
+  const ticks = new Set<Promise<void>>();
 
-  async function tick(): Promise<void> {
-    await Promise.all([pass(), catchUp()]);
-    rereadMarked();
-    saveUsage();
+  function tick(): Promise<void> {
+    const ticking = (async () => {
+      await Promise.all([pass(), catchUp()]);
+      await rereadMarked();
+      await saveUsage();
+    })();
+    ticks.add(ticking);
+    const done = () => void ticks.delete(ticking);
+    ticking.then(done, done);
+    return ticking;
   }
 
   /** Save the requests to GitHub counted since the last save. Kept for the next one if the database refuses. */
-  function saveUsage(): void {
-    if (!github.usage.size) return;
-    // Open pages show no counts. They are told of everything written before these, and these are then taken as told.
-    publish();
+  async function saveUsage(): Promise<void> {
+    const rows = github.takeUsage();
+    if (!rows.length) return;
     try {
-      store.addUsage(github.usage.values(), now() - USAGE_HOURS * HOUR);
-      github.usage.clear();
+      await store.addUsage(rows, now() - USAGE_HOURS * HOUR);
     } catch (err) {
+      github.count(...rows);
       log.error("Saving GitHub usage failed", { error: err });
     }
-    writes = store.changes();
   }
 
   /** One dispatch pass and one bounded maintenance pass may run side by side. */
@@ -908,7 +915,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       return;
     } finally {
       dispatching = undefined;
-      publish();
+      await publish();
     }
     if (maintenance) return;
     try {
@@ -918,103 +925,101 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       log.error("Scheduler maintenance failed", { error: err });
     } finally {
       maintenance = undefined;
-      publish();
+      await publish();
     }
   }
 
-  /** Once the timer stops, a finishing dispatch pass can still start maintenance. */
+  /** Ends once the ticks under way have, and what deliveries made out of date is read again. */
   async function drain(): Promise<void> {
-    await dispatching?.catch(() => {});
-    await maintenance?.catch(() => {});
-    await catching;
+    await Promise.allSettled(ticks);
     for (const key of settling.keys()) settled(key);
     await checking;
-    saveUsage();
+    await saveUsage();
   }
 
-  function scheduleOr404(scheduleId: number) {
-    const s = store.getSchedule(scheduleId);
+  async function scheduleOr404(scheduleId: number) {
+    const s = await store.getSchedule(scheduleId);
     if (!s) throw new HttpError(404, { error: "Schedule not found" });
     return s;
   }
 
-  function tokenOr404(tokenId: number) {
-    const t = store.getToken(tokenId);
+  async function tokenOr404(tokenId: number) {
+    const t = await store.getToken(tokenId);
     if (!t) throw new HttpError(404, { error: "Token not found" });
     return t;
   }
 
   /** The schedule this caller is about to act on, after its permission is known to allow the action at all. */
-  function scheduleFor(principal: Principal, action: Action, scheduleId: number) {
+  async function scheduleFor(principal: Principal, action: Action, scheduleId: number) {
     authorize(principal, action);
-    const s = scheduleOr404(scheduleId);
+    const s = await scheduleOr404(scheduleId);
     authorize(principal, action, s);
     return s;
   }
 
   /** The attempt this caller is about to act on, judged against its schedule and the repository it dispatched to. */
-  function attemptFor(principal: Principal, attemptId: number) {
+  async function attemptFor(principal: Principal, attemptId: number) {
     authorize(principal, "attempts");
     const missing = "Attempt not found";
-    const attempt = store.getAttempt(attemptId);
+    const attempt = await store.getAttempt(attemptId);
     if (!attempt) throw new HttpError(404, { error: missing });
-    authorize(principal, "attempts", scheduleOr404(store.getOccurrence(attempt.occurrenceId)!.scheduleId), missing);
+    authorize(principal, "attempts", await scheduleOr404((await store.getOccurrence(attempt.occurrenceId))!.scheduleId), missing);
     if (principal.kind === "token" && !inRepositories(principal.token, attempt.request.repository)) throw new HttpError(404, { error: missing });
     return attempt;
   }
 
-  const readableSchedules = (principal: Principal) => {
-    const all = store.listSchedules();
+  const readableSchedules = async (principal: Principal) => {
+    const all = await store.listSchedules();
     return principal.kind === "token" ? all.filter((s) => canRead(principal.token, s)) : all;
   };
-  const schedulesView = (rows = store.listSchedules()) => scheduleViews(store, rows);
+  const schedulesView = async (rows?: ScheduleRow[]) => scheduleViews(store, rows ?? (await store.listSchedules()));
   /**
    * Dispatch history, newest first, of the given schedules (all of them when undefined), narrowed to a repository
    * and to how the dispatch turned out. An outcome is not a stored column, so that filter looks through the newest
    * `HISTORY_SCAN` dispatches.
    */
-  function historyView(scheduleIds?: number[], limit = HISTORY_LIMIT, filter: { repository?: string; outcome?: Outcome } = {}) {
+  async function historyView(scheduleIds?: number[], limit = HISTORY_LIMIT, filter: { repository?: string; outcome?: Outcome } = {}) {
     const { repository, outcome } = filter;
     if (repository) {
-      const inRepository = store.listSchedules().filter((s) => s.repository.toLowerCase() === repository.toLowerCase()).map((s) => s.id);
+      const inRepository = (await store.listSchedules()).filter((s) => s.repository.toLowerCase() === repository.toLowerCase()).map((s) => s.id);
       scheduleIds = scheduleIds ? scheduleIds.filter((i) => inRepository.includes(i)) : inRepository;
     }
-    const views = occurrenceViews(store, store.listOccurrences({ scheduleIds, limit: outcome ? HISTORY_SCAN : limit }));
+    const views = await occurrenceViews(store, await store.listOccurrences({ scheduleIds, limit: outcome ? HISTORY_SCAN : limit }));
     return outcome ? views.filter((o) => o.outcome === outcome).slice(0, limit) : views;
   }
 
   /** The filters a history request carries: `schedule` on the page, `scheduleId` in the API, and `repository` and `outcome` in both. */
-  function historyFilter(params: URLSearchParams, scheduleKey: "schedule" | "scheduleId") {
+  async function historyFilter(params: URLSearchParams, scheduleKey: "schedule" | "scheduleId") {
     const scheduleId = Number(params.get(scheduleKey));
     const outcome = params.get("outcome");
     return {
-      scheduleId: Number.isSafeInteger(scheduleId) && scheduleId > 0 && store.getSchedule(scheduleId) ? scheduleId : null,
+      scheduleId: Number.isSafeInteger(scheduleId) && scheduleId > 0 && (await store.getSchedule(scheduleId)) ? scheduleId : null,
       repository: params.get("repository")?.trim() || undefined,
       outcome: OUTCOMES.find((o) => o === outcome),
     };
   }
 
-  function releasesView() {
-    const { repositories, known } = store.releasePage(source);
-    return { repositories, known: Object.fromEntries(Object.entries(known).map(([r, view]) => [r, withPatch(view)])) };
+  async function releasesView() {
+    const { repositories, known } = await store.releasePage(source);
+    return { repositories, known: Object.fromEntries(await Promise.all(Object.entries(known).map(async ([r, view]) => [r, await withPatch(view)]))) };
   }
 
   /** The signed-in pages in navigation order. `data` is what the page shows, so its first paint needs no request. */
-  const PAGES: Record<string, { name: string; label: string; icon: string; /** Listed under Settings, not in the sidebar. */ settings?: true; data(url: URL): object }> = {
-    "/": { name: "schedules", label: "Schedules", icon: "calendar-sync", data: () => ({ schedules: schedulesView() }) },
+  const PAGES: Record<string, { name: string; label: string; icon: string; /** Listed under Settings, not in the sidebar. */ settings?: true; data(url: URL): Promise<object> }> = {
+    "/": { name: "schedules", label: "Schedules", icon: "calendar-sync", data: async () => ({ schedules: await schedulesView() }) },
     "/history": {
       name: "history",
       label: "History",
       icon: "history",
-      data(url) {
-        const { scheduleId, ...filter } = historyFilter(url.searchParams, "schedule");
-        return { schedules: schedulesView(), occurrences: historyView(scheduleId === null ? undefined : [scheduleId], HISTORY_LIMIT, filter) };
+      async data(url) {
+        const { scheduleId, ...filter } = await historyFilter(url.searchParams, "schedule");
+        return { schedules: await schedulesView(), occurrences: await historyView(scheduleId === null ? undefined : [scheduleId], HISTORY_LIMIT, filter) };
       },
     },
-    "/runs": { name: "runs", label: "Runs", icon: "activity", data: (url) => ({ known: knownRuns(url.searchParams.get("repository")?.trim() ?? "") }) },
+    "/runs": { name: "runs", label: "Runs", icon: "activity", data: async (url) => ({ known: await knownRuns(url.searchParams.get("repository")?.trim() ?? "") }) },
     "/releases": { name: "releases", label: "Releases", icon: "tag", data: () => releasesView() },
-    "/tokens": { name: "tokens", label: "Tokens", icon: "key-round", settings: true, data: () => ({ tokens: store.listTokens().map(tokenView) }) },
-    "/webhook": { name: "webhook", label: "Webhook", icon: "webhook", settings: true, data: () => ({ webhook: webhook(), path: WEBHOOK_PATH }) },
+    "/tokens": { name: "tokens", label: "Tokens", icon: "key-round", settings: true, data: async () => ({ tokens: (await store.listTokens()).map(tokenView) }) },
+    "/webhook": { name: "webhook", label: "Webhook", icon: "webhook", settings: true, data: async () => ({ webhook: await webhook(), path: WEBHOOK_PATH }) },
   };
 
   const SETTINGS_PAGES = () => Object.entries(PAGES).filter(([, p]) => p.settings);
@@ -1031,13 +1036,13 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   /** Folds the sidebar to a rail and back. `reveal.js` owns the state and names the button; both icons are here and the stylesheet shows the one that applies. */
   const SIDE_TOGGLE = `<button type="button" id="side-toggle" class="icon quiet" aria-label="Collapse sidebar" title="Collapse sidebar" aria-expanded="true"><svg class="when-full" aria-hidden="true"><use href="#i-panel-left-close"></use></svg><svg class="when-rail" aria-hidden="true"><use href="#i-panel-left-open"></use></svg></button>`;
 
-  function reviewBadge() {
-    const reviewCount = store.countAttemptsNeedingReview();
+  async function reviewBadge() {
+    const reviewCount = await store.countAttemptsNeedingReview();
     return { reviewCount, reviewTitle: `${reviewCount} waiting for review` };
   }
 
   /** The sidebar of every signed-in page. */
-  function header(current: string, session: ReturnType<typeof sessionView>): string {
+  async function header(current: string, session: ReturnType<typeof sessionView>): Promise<string> {
     // A picture comes from the provider; without one, a person's initials, and for the operator token a figure.
     const avatar = session.picture
       ? `<img src="${escapeHtml(session.picture)}" alt="" data-initials="${escapeHtml(initials(session.name))}" />`
@@ -1045,7 +1050,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         ? escapeHtml(initials(session.name))
         : `<svg aria-hidden="true"><use href="#i-user"></use></svg>`;
     // What is waiting for a person is counted on the page that deals with it.
-    const { reviewCount, reviewTitle } = reviewBadge();
+    const { reviewCount, reviewTitle } = await reviewBadge();
     // The settings pages are one entry, Settings, which opens the first of them and is current on each.
     const settings = SETTINGS_PAGES()[0]![0];
     const entries = Object.entries(PAGES).flatMap(([path, p]): [string, string, string, boolean][] =>
@@ -1059,28 +1064,48 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   }
 
   // Only an operator opting into scoped changes receives record identifiers. Other clients keep the numeric event.
-  type Stream = { tokenId: number | null; change(scoped: string | null): void; end(): void };
+  type Stream = { tokenId: number | null; change(scoped: string): void; end(): void };
   const streams = new Set<Stream>();
-  const instance = randomBytes(12).toString("hex");
-  store.takeChanges();
-  let writes = store.changes();
-  let sequence = 0;
-  let revision = `${instance}:0`;
-  function publish(extra: Change[] = []): void {
-    if (store.changes() === writes && !extra.length) return;
-    const changes = [...store.takeChanges(), ...extra];
-    writes = store.changes();
-    const previous = revision;
-    if (changes.length) revision = `${instance}:${++sequence}`;
-    const review = changes.some((c) => c.resource === "attempts" || c.resource === "schedules") ? reviewBadge() : null;
-    const scoped = changes.length ? JSON.stringify({ previous, revision, changes, webhooks: webhooksWork(), ...review }) : null;
-    for (const stream of streams) stream.change(scoped);
+  /** Whether the server is stopping, so a stream still being let in ends too. */
+  let ended = false;
+  /** The change log's entry open pages were last told up to. The log outlives this process, and so does what this says. */
+  let published = await store.revision();
+  const revision = () => `${store.database}:${published}`;
+  /** The entry of this database's log a revision names, or null for another's. */
+  const entryOf = (revision: string | null) => {
+    const [database, entry] = revision?.split(":") ?? [];
+    return database === store.database && Number.isSafeInteger(Number(entry)) ? Number(entry) : null;
+  };
+
+  /** Telling pages and letting one in take turns, so a page hears of each change once: in what it is let in with, or after. */
+  let telling: Promise<unknown> = Promise.resolve();
+  function inStep<T>(work: () => Promise<T>): Promise<T> {
+    const turn = telling.then(work);
+    telling = turn.catch(() => {});
+    return turn;
+  }
+
+  /** Tell open pages of what was logged since they were last told, by any process, and of `extra`, which goes in the log first. */
+  async function publish(extra: Change[] = []): Promise<void> {
+    await store.record(extra);
+    await inStep(async () => {
+      const newest = await store.revision();
+      if (newest === published) return;
+      const changes = await store.changesBetween(published, newest);
+      const review = !changes || changes.some((c) => c.resource === "attempts" || c.resource === "schedules") ? await reviewBadge() : null;
+      const webhooks = await webhooksWork();
+      const previous = revision();
+      published = newest;
+      // Without `changes`, the log no longer had them all, and a page reads everything.
+      const scoped = JSON.stringify({ previous, revision: revision(), ...(changes && { changes }), webhooks, ...review });
+      for (const stream of streams) stream.change(scoped);
+    });
   }
 
   /** The App was added to repositories or left some, so the run list across all of them covers others than it did. */
-  function installedChanged(): void {
+  async function installedChanged(): Promise<void> {
     github.invalidateInstalled();
-    publish([{ resource: "runs" }]);
+    await publish([{ resource: "runs" }]);
   }
 
   /** A stream outlives the request that authorized it, so changing a token ends its streams; a client that reconnects is judged anew. */
@@ -1088,40 +1113,58 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     for (const s of streams) if (s.tokenId === tokenId) s.end();
   }
 
-  function events(req: Request, principal: Principal): Response {
-    const scoped = principal.kind === "operator" && new URL(req.url).searchParams.get("scoped") === "1";
+  async function events(req: Request, principal: Principal): Promise<Response> {
+    const url = new URL(req.url);
+    const scoped = principal.kind === "operator" && url.searchParams.get("scoped") === "1";
+    // A browser that reconnects by itself sends the last `id` it got, with the address it first asked for.
+    const since = entryOf(req.headers.get("last-event-id") ?? url.searchParams.get("since"));
     let stream: Stream;
-    const body = new ReadableStream<Uint8Array>({
-      start(controller) {
-        const send = (text: string) => {
-          try {
-            controller.enqueue(encoder.encode(text));
-          } catch {
-            stream.end();
-          }
-        };
-        const heartbeat = setInterval(() => send(": ping\n\n"), HEARTBEAT_MS);
-        stream = {
-          tokenId: principal.kind === "token" ? principal.token.id : null,
-          change: (data) => {
-            if (!scoped || data) send(`event: change\ndata: ${scoped ? data : writes}\n\n`);
-          },
-          end: () => {
-            clearInterval(heartbeat);
-            if (!streams.delete(stream)) return;
+    const body = await inStep(async () => {
+      const changes = scoped && since !== null ? await store.changesBetween(since, published) : null;
+      const sync = scoped && { revision: revision(), ...(changes && { changes }), webhooks: await webhooksWork(), ...(await reviewBadge()) };
+      return new ReadableStream<Uint8Array>({
+        start(controller) {
+          const send = (text: string) => {
             try {
-              controller.close();
+              controller.enqueue(encoder.encode(text));
             } catch {
-              // Already closed by the client.
+              stream.end();
             }
-          },
-        };
-        streams.add(stream);
-        req.signal.addEventListener("abort", () => stream.end());
-        send("retry: 3000\n\n" + (scoped ? `event: sync\ndata: ${JSON.stringify({ revision, webhooks: webhooksWork(), ...reviewBadge() })}\n\n` : ""));
-      },
-      cancel: () => stream.end(),
+          };
+          const event = (name: string, data: unknown) => `event: ${name}\n${scoped ? `id: ${revision()}\n` : ""}data: ${data}\n\n`;
+          const heartbeat = setInterval(() => send(": ping\n\n"), HEARTBEAT_MS);
+          stream = {
+            tokenId: principal.kind === "token" ? principal.token.id : null,
+            change: (data) => send(event("change", scoped ? data : published)),
+            end: () => {
+              clearInterval(heartbeat);
+              if (!streams.delete(stream)) return;
+              try {
+                controller.close();
+              } catch {
+                // Already closed by the client.
+              }
+            },
+          };
+          streams.add(stream);
+          req.signal.addEventListener("abort", () => stream.end());
+          send("retry: 3000\n\n" + (sync ? event("sync", JSON.stringify(sync)) : ""));
+          if (ended || req.signal.aborted) stream.end();
+        },
+        cancel: () => stream.end(),
+      });
     });
+    // A token changed after it was judged and before its stream was there to end is judged again.
+    if (principal.kind === "token") {
+      try {
+        const again = await auth.authenticate(req);
+        if (!again) throw new HttpError(401, { error: "Authentication required" });
+        authorize(again, "read");
+      } catch (err) {
+        stream!.end();
+        throw err;
+      }
+    }
     return new Response(body, { headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store" } });
   }
 
@@ -1131,8 +1174,10 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   const pendingRuns = new Map<number, string>();
   /** A repository whose saved answers are to be read again, and what pages are told of then: the changes, each once, and `seen` as in `Change`. */
   type Reread = { repository: string; changes: Map<string, Change>; seen?: string };
+  /** `mark` is the newest change's own. */
+  type Settling = Reread & { since: number; timer?: ReturnType<typeof setTimeout>; mark?: object };
   /** Repositories still being heard of, each until it goes quiet. */
-  const settling = new Map<string, Reread & { since: number; timer?: ReturnType<typeof setTimeout> }>();
+  const settling = new Map<string, Settling>();
   /** Repositories whose turn it is. */
   const due = new Map<string, Reread>();
   /** Repositories whose last re-read failed, and when a tick may try again: at once after one failure, then each minute. */
@@ -1140,14 +1185,14 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   let checking: Promise<void> | undefined;
   const work = () => void (checking ??= Promise.resolve().then(() => github.countAs("webhook", checkDeliveries)));
 
-  function queueRun(repository: string, runId: number): void {
-    if (pendingRuns.size >= 100 || pendingRuns.has(runId) || !(store.openRun(repository, runId) ?? store.openDeployment(repository, runId))) return;
+  async function queueRun(repository: string, runId: number): Promise<void> {
+    if (pendingRuns.size >= 100 || pendingRuns.has(runId) || !((await store.openRun(repository, runId)) ?? (await store.openDeployment(repository, runId)))) return;
     pendingRuns.set(runId, repository);
     work();
   }
 
-  /** Something changed in a repository. What is saved of it no longer stands, and is read again once it goes quiet. */
-  function markChanged(repository: string, changes: Change[]): Reread {
+  /** Something changed in a repository. What is saved of it no longer stands, and is read again once it goes quiet. Give what it returns the revision pages were then told, for `seen`. */
+  async function markChanged(repository: string, changes: Change[]): Promise<(seen: string) => void> {
     const kinds = SAVED_KINDS.filter((kind) => changes.some((c) => c.resource === kind));
     for (const kind of kinds) {
       const key = readKey(kind, repository);
@@ -1155,20 +1200,22 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       if (read) overtaken.add(read);
       reads.delete(key);
     }
-    store.markSaved(source, kinds, repository, now());
+    await store.markSaved(source, kinds, repository, now());
     const key = repository.toLowerCase();
-    const entry = settling.get(key) ?? { repository, changes: new Map<string, Change>(), since: performance.now() };
+    const entry: Settling = settling.get(key) ?? { repository, changes: new Map(), since: performance.now() };
     settling.set(key, entry);
     for (const change of changes) entry.changes.set(JSON.stringify(change), change);
     entry.seen = undefined;
+    const mark = (entry.mark = {});
     clearTimeout(entry.timer);
     entry.timer = setTimeout(() => settled(key), Math.max(0, Math.min(SETTLE_MS, entry.since + SETTLE_LIMIT_MS - performance.now())));
-    return entry;
+    // Another change that came before then is not in what this one's revision shows.
+    return (seen) => void (entry.mark === mark && (entry.seen = seen));
   }
 
   /** Anything may have changed in a repository. */
-  function markEverything(repository: string): void {
-    markChanged(repository, SAVED_KINDS.map((resource) => ({ resource, repository })));
+  async function markEverything(repository: string): Promise<void> {
+    await markChanged(repository, SAVED_KINDS.map((resource) => ({ resource, repository })));
   }
 
   /** A repository went quiet, or was heard of for long enough. */
@@ -1181,9 +1228,9 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   }
 
   /** Queue what is still marked: by a process that stopped, or after a re-read that failed. */
-  function rereadMarked(): void {
+  async function rereadMarked(): Promise<void> {
     if (github.limited) return;
-    for (const { repository } of store.markedAnswers(source)) {
+    for (const { repository } of await store.markedAnswers(source)) {
       const key = repository.toLowerCase();
       if (settling.has(key) || due.has(key) || now() < (failing.get(key) ?? 0)) continue;
       due.set(key, { repository, changes: new Map() });
@@ -1212,11 +1259,11 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   async function checkPendingRuns(): Promise<void> {
     for (const [id, repository] of pendingRuns) {
       pendingRuns.delete(id);
-      const attempt = store.openRun(repository, id);
-      const deployment = attempt ? null : store.openDeployment(repository, id);
+      const attempt = await store.openRun(repository, id);
+      const deployment = attempt ? null : await store.openDeployment(repository, id);
       if (!attempt && !deployment) continue;
       const proceed = attempt ? await scheduler.checkRun(attempt) : await scheduler.checkDeployment(deployment!);
-      publish();
+      await publish();
       if (!proceed) return pendingRuns.clear();
     }
   }
@@ -1229,7 +1276,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     if (github.limited) return;
     // One the App has left can't be read, and its mark would have it tried for good.
     if ((await github.canonicalRepository(repository).catch(() => repository)) === null) return store.unmark(repository);
-    const marked = store.markedAnswers(source).filter((m) => m.repository.toLowerCase() === key);
+    const marked = (await store.markedAnswers(source)).filter((m) => m.repository.toLowerCase() === key);
     const results = await Promise.allSettled(marked.map((m) => answerAbout(m.kind, m.repository)));
     const failed = marked.filter((_, i) => results[i]!.status === "rejected").map((m): string => m.kind);
     if (failed.length) failing.set(key, failing.has(key) ? now() + MINUTE : now());
@@ -1238,13 +1285,13 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     // One marked by an earlier change, which could not be read then, is news too.
     for (const { kind } of marked) if (!told.some((c) => c.resource === kind)) told.push({ resource: kind, repository });
     const readable = told.filter((c) => !failed.includes(c.resource));
-    if (readable.length) publish(readable.map((c) => ({ ...c, ...(seen && { seen }) })));
+    if (readable.length) await publish(readable.map((c) => ({ ...c, ...(seen && { seen }) })));
   }
 
   const check: WebhookCheck = { caughtUp: false, everyEvent: null };
-  const webhook = () => webhookView(store.getWebhook(), check);
+  const webhook = async () => webhookView(await store.getWebhook(), check);
   /** Whether deliveries can be relied on to tell of every change, so GitHub need not be asked as often. */
-  const webhooksWork = () => webhookWorks(store.getWebhook(), check);
+  const webhooksWork = async () => webhookWorks(await store.getWebhook(), check);
 
   /** The events the App sends, as GitHub says now. */
   async function readEvents() {
@@ -1260,7 +1307,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
    * of them: at start, and then every `DELIVERIES_EVERY_MS` while the webhook is on.
    */
   async function catchUp(): Promise<void> {
-    const hook = store.getWebhook();
+    const hook = await store.getWebhook();
     const due = hook && (!check.caughtUp || !hook.catchUp || Math.abs(now() - hook.catchUp.at) >= DELIVERIES_EVERY_MS);
     if (!due || catching || github.limited) return;
     try {
@@ -1269,7 +1316,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       log.error("Catching up on webhook deliveries failed", { error: err });
     } finally {
       catching = undefined;
-      publish();
+      await publish();
     }
   }
 
@@ -1286,7 +1333,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       const failed = deliveries.filter((d) => !d.received);
       // Read to its end, the list holds all there was since a look no older than what GitHub keeps.
       const gap = reached === "limit" || (reached === "end" && found.at - (found.reachedAt ?? 0) >= DELIVERIES_KEPT_MS);
-      if (gap || failed.some((d) => madeStale(d.event, null, null, null).length)) installedChanged();
+      if (gap || failed.some((d) => madeStale(d.event, null, null, null).length)) await installedChanged();
       const about = await Promise.all([...new Set(failed.flatMap((d) => d.repositoryId ?? []))].map((id) => github.repositoryById(id)));
       const known = about.filter((r) => r !== null);
       found.failed = failed.length;
@@ -1299,10 +1346,11 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       if (last?.error) missed = [];
     }
     // Turned off or given a new secret meanwhile, it is a webhook this says nothing of.
-    if (store.getWebhook()?.secret !== secret) return;
-    for (const repository of missed ?? store.knownRepositories(source)) markEverything(repository);
-    store.recordCatchUp(found);
+    if ((await store.getWebhook())?.secret !== secret) return;
+    for (const repository of missed ?? (await store.knownRepositories(source))) await markEverything(repository);
+    // Before the look is recorded, so pages told of that record are told the webhook works.
     check.caughtUp = true;
+    await store.recordCatchUp(secret, found);
     if (found.failed) log.info("Found failed webhook deliveries", { failed: found.failed, repositories: missed });
   }
 
@@ -1311,7 +1359,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
    * job starting or a run finishing is on open pages in moments and on the next page to open.
    */
   async function delivery(req: Request): Promise<Response> {
-    const hook = store.getWebhook();
+    const hook = await store.getWebhook();
     if (!hook) return json({ error: "The webhook is not set up" }, 404);
     if (Number(req.headers.get("content-length")) > WEBHOOK_LIMIT_BYTES) return json({ error: "Payload too large" }, 413);
     const body = await req.text();
@@ -1330,25 +1378,26 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     const name = payload?.repository?.full_name;
     const repository = typeof name === "string" ? name : null;
     const event = req.headers.get("x-github-event") ?? "unknown";
-    store.recordDelivery(event, repository, now());
-    const changes = madeStale(event, repository, payload, repository ? (store.savedRelease(source, repository) as SavedRelease | null) : null);
-    if (changes.some((c) => c.resource === "installed")) installedChanged();
-    let marked: Reread | undefined;
+    const changes = madeStale(event, repository, payload, repository ? ((await store.savedRelease(source, repository)) as SavedRelease | null) : null);
+    let seen: ((revision: string) => void) | undefined;
     if (repository) {
       github.invalidateReads(repository);
-      if (changes.length) marked = markChanged(repository, changes);
+      if (changes.length) seen = await markChanged(repository, changes);
       const run = changes.find((c) => c.id)?.id;
-      if (run) queueRun(repository, run);
+      if (run) await queueRun(repository, run);
     }
-    publish();
-    if (marked) marked.seen = revision;
+    // Logged after the marks, so a request that arrives at the revision this makes gets nothing from before them.
+    await store.recordDelivery(event, repository, now());
+    if (changes.some((c) => c.resource === "installed")) await installedChanged();
+    await publish();
+    seen?.(revision());
     return new Response(null, { status: 204 });
   }
 
-  function occurrenceResponse(occurrenceId: number, status = 200): Response {
-    const o = store.getOccurrence(occurrenceId);
+  async function occurrenceResponse(occurrenceId: number, status = 200): Promise<Response> {
+    const o = await store.getOccurrence(occurrenceId);
     if (!o) throw new HttpError(404, { error: "Occurrence not found" });
-    return json({ occurrence: occurrenceViews(store, [o])[0] }, status);
+    return json({ occurrence: (await occurrenceViews(store, [o]))[0] }, status);
   }
 
   async function api(req: Request, path: string, url: URL, principal: Principal): Promise<Response> {
@@ -1377,7 +1426,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         repositoriesError,
         timeZones: TIME_ZONES,
         catchUpMinutes: CATCH_UP_MS / 60_000,
-        session: principal.kind === "token" ? { method: "apiToken", label: `Token ${principal.token.name}` } : sessionView(auth.identity(req) ?? { method: "token" }),
+        session: principal.kind === "token" ? { method: "apiToken", label: `Token ${principal.token.name}` } : sessionView((await auth.identity(req)) ?? { method: "token" }),
         version: config.version,
       });
     }
@@ -1452,8 +1501,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     if (resource === "release-repositories" && parts.length === 1) {
       if (method === "GET" || method === "POST") authorize(principal, "release");
       else operatorOnly(principal);
-      const listed = () => store.listReleaseRepositories().filter((r) => principal.kind === "operator" || inRepositories(principal.token, r));
-      if (method === "GET") return json({ repositories: listed() });
+      const listed = async () => (await store.listReleaseRepositories()).filter((r) => principal.kind === "operator" || inRepositories(principal.token, r));
+      if (method === "GET") return json({ repositories: await listed() });
       if (method === "POST") {
         const body = await readJson(req);
         const installed = await bodyRepository(principal, body);
@@ -1461,32 +1510,32 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         const days = body && typeof body === "object" && "patchAfterDays" in body ? validatePatchAfterDays(body) : null;
         const fields = { ...(!installed && { repository: "Choose a repository the GitHub App is installed on" }), ...(days && !days.ok && days.errors) };
         if (!installed || (days && !days.ok)) return json({ error: installed ? "Invalid automatic patch release" : "Invalid repository", fields }, 400);
-        store.addReleaseRepository(installed, now());
+        await store.addReleaseRepository(installed, now());
         if (days) {
-          store.setPatchAfterDays(installed, days.value.patchAfterDays);
+          await store.setPatchAfterDays(installed, days.value.patchAfterDays);
           log.info("Automatic patch release set", { repository: installed, days: days.value.patchAfterDays, by: who(principal) });
         }
-        return json({ repositories: listed() }, 201);
+        return json({ repositories: await listed() }, 201);
       }
       const repository = url.searchParams.get("repository")?.trim() ?? "";
       if (method === "PUT") {
         const v = validatePatchAfterDays(await readJson(req));
         if (!v.ok) return json({ error: "Invalid automatic patch release", fields: v.errors }, 400);
-        if (!store.setPatchAfterDays(repository, v.value.patchAfterDays)) throw new HttpError(404, { error: "That repository is not on the list" });
+        if (!(await store.setPatchAfterDays(repository, v.value.patchAfterDays))) throw new HttpError(404, { error: "That repository is not on the list" });
         log.info("Automatic patch release set", { repository, days: v.value.patchAfterDays, by: who(principal) });
         return json({ repository, patchAfterDays: v.value.patchAfterDays });
       }
       if (method === "DELETE") {
         // By stored name, so a repository the App was removed from can still be taken off the list.
-        if (!store.removeReleaseRepository(repository)) throw new HttpError(404, { error: "That repository is not on the list" });
-        return json({ repositories: store.listReleaseRepositories() });
+        if (!(await store.removeReleaseRepository(repository))) throw new HttpError(404, { error: "That repository is not on the list" });
+        return json({ repositories: await store.listReleaseRepositories() });
       }
     }
 
     const rebuild = rawId === "rebuild" && parts.length === 2 && method === "POST";
     if (resource === "releases" && (rebuild || (parts.length === 1 && (method === "GET" || method === "POST")))) {
       // `progress` once asked for part of the view. Pages opened before that ended still send it, and get all of it.
-      if (method === "GET") return json(withPatch(await answerFor(principal, "release", "release", url)));
+      if (method === "GET") return json(await withPatch(await answerFor(principal, "release", "release", url)));
       authorize(principal, "release");
       const body = await readJson(req);
       const repository = await bodyRepository(principal, body);
@@ -1517,42 +1566,42 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     if (resource === "schedules" && parts.length === 1) {
       if (method === "GET") {
         authorize(principal, "read");
-        return json({ schedules: schedulesView(readableSchedules(principal)) });
+        return json({ schedules: await schedulesView(await readableSchedules(principal)) });
       }
       if (method === "POST") {
         authorize(principal, "create");
         const v = await validateBody(req, principal);
         if (!v.ok) return json({ error: "Invalid schedule", fields: v.errors }, 400);
         if (principal.kind === "token") return createForToken(principal.token, v.value);
-        return json({ schedule: scheduleView(store, scheduleOr404(scheduler.create(v.value, null))) }, 201);
+        return json({ schedule: await scheduleView(store, await scheduleOr404(await scheduler.create(v.value, null))) }, 201);
       }
     }
 
     if (resource === "schedules" && parts.length === 2) {
       const scheduleId = id(rawId);
       if (method === "GET") {
-        const s = scheduleFor(principal, "read", scheduleId);
-        const occurrences = historyView([scheduleId], 50);
-        return json({ schedule: scheduleView(store, s), occurrences });
+        const s = await scheduleFor(principal, "read", scheduleId);
+        const occurrences = await historyView([scheduleId], 50);
+        return json({ schedule: await scheduleView(store, s), occurrences });
       }
       if (method === "PUT") {
-        const { createdByTokenId } = scheduleFor(principal, "edit", scheduleId);
+        const { createdByTokenId } = await scheduleFor(principal, "edit", scheduleId);
         const v = await validateBody(req, principal);
         if (!v.ok) return json({ error: "Invalid schedule", fields: v.errors }, 400);
         const { name } = v.value;
-        store.locked(() => {
-          const other = createdByTokenId === null ? null : store.tokenScheduleNamed(createdByTokenId, name);
+        await store.locked(async () => {
+          const other = createdByTokenId === null ? null : await store.tokenScheduleNamed(createdByTokenId, name);
           if (other && other.id !== scheduleId) {
             const error = `The token that created this schedule already has one named ${name}`;
             throw new HttpError(409, { error, fields: { name: error } });
           }
-          scheduler.update(scheduleId, v.value);
+          await scheduler.update(scheduleId, v.value);
         });
-        return json({ schedule: scheduleView(store, scheduleOr404(scheduleId)) });
+        return json({ schedule: await scheduleView(store, await scheduleOr404(scheduleId)) });
       }
       if (method === "DELETE") {
-        scheduleFor(principal, "delete", scheduleId);
-        if (!scheduler.delete(scheduleId)) throw new HttpError(404, { error: "Schedule not found" });
+        await scheduleFor(principal, "delete", scheduleId);
+        if (!(await scheduler.delete(scheduleId))) throw new HttpError(404, { error: "Schedule not found" });
         return new Response(null, { status: 204 });
       }
     }
@@ -1560,13 +1609,13 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     if (resource === "schedules" && parts.length === 3 && method === "POST") {
       const scheduleId = id(rawId);
       if (action === "pause" || action === "resume") {
-        scheduleFor(principal, "pause", scheduleId);
-        const done = action === "pause" ? scheduler.pause(scheduleId) : scheduler.resume(scheduleId);
+        await scheduleFor(principal, "pause", scheduleId);
+        const done = action === "pause" ? await scheduler.pause(scheduleId) : await scheduler.resume(scheduleId);
         if (!done) throw new HttpError(404, { error: "Schedule not found" });
-        return json({ schedule: scheduleView(store, scheduleOr404(scheduleId)) });
+        return json({ schedule: await scheduleView(store, await scheduleOr404(scheduleId)) });
       }
       if (action === "trigger") {
-        scheduleFor(principal, "trigger", scheduleId);
+        await scheduleFor(principal, "trigger", scheduleId);
         const cooldown = principal.kind === "token" ? (principal.token.limits.triggerCooldownMinutes ?? 0) : 0;
         const result = await scheduler.trigger(scheduleId, cooldown * MINUTE);
         if (result === "not_found") throw new HttpError(404, { error: "Schedule not found" });
@@ -1583,14 +1632,14 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       const limit = limitParam(url, HISTORY_LIMIT, 500);
       authorize(principal, "read");
       const requested = scheduleParam ? [id(scheduleParam)] : undefined;
-      const { scheduleId: _, ...filter } = historyFilter(url.searchParams, "scheduleId");
-      if (principal.kind === "operator") return json({ occurrences: historyView(requested, limit, filter) });
-      const readable = readableSchedules(principal).map((s) => s.id);
-      return json({ occurrences: historyView(requested?.filter((i) => readable.includes(i)) ?? readable, limit, filter) });
+      const { scheduleId: _, ...filter } = await historyFilter(url.searchParams, "scheduleId");
+      if (principal.kind === "operator") return json({ occurrences: await historyView(requested, limit, filter) });
+      const readable = (await readableSchedules(principal)).map((s) => s.id);
+      return json({ occurrences: await historyView(requested?.filter((i) => readable.includes(i)) ?? readable, limit, filter) });
     }
 
     if (resource === "attempts" && parts.length === 3 && method === "POST") {
-      const attempt = attemptFor(principal, id(rawId));
+      const attempt = await attemptFor(principal, id(rawId));
       if (action === "reconcile") {
         if (attempt.runId !== null || !["unknown", "accepted"].includes(attempt.state)) {
           throw new HttpError(409, { error: "Only unknown or unlinked accepted attempts can be reconciled" });
@@ -1604,7 +1653,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         // The attempt may have been resolved or linked while this request waited; then nothing is written.
         const changed = new HttpError(409, { error: "This attempt was resolved by someone else" });
         if (body.outcome === "not_dispatched") {
-          if (!store.resolveAttempt(attempt.id, now(), null)) throw changed;
+          if (!(await store.resolveAttempt(attempt.id, now(), null))) throw changed;
         } else if (body.outcome === "dispatched" && Number.isSafeInteger(body.runId) && (body.runId as number) > 0) {
           let run;
           try {
@@ -1613,9 +1662,9 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
             const status = err instanceof GitHubError && err.status === 404 ? 400 : 502;
             throw new HttpError(status, { error: `Could not read run ${body.runId}: ${(err as Error).message}` });
           }
-          store.locked(() => {
-            if (store.linkedRunIds().has(run.id)) throw new HttpError(409, { error: `Run ${run.id} is already linked to another attempt` });
-            if (!store.resolveAttempt(attempt.id, now(), { runId: run.id, runUrl: run.url, htmlUrl: run.htmlUrl })) throw changed;
+          await store.locked(async () => {
+            if ((await store.linkedRunIds()).has(run.id)) throw new HttpError(409, { error: `Run ${run.id} is already linked to another attempt` });
+            if (!(await store.resolveAttempt(attempt.id, now(), { runId: run.id, runUrl: run.url, htmlUrl: run.htmlUrl }))) throw changed;
           });
         } else {
           throw new HttpError(400, { error: 'Send {"outcome":"not_dispatched"} or {"outcome":"dispatched","runId":<id>}' });
@@ -1630,22 +1679,22 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       if (method === "POST") {
         const secret = randomBytes(32).toString("base64url");
         log.addSecret(secret);
-        store.setWebhookSecret(secret, now());
+        await store.setWebhookSecret(secret, now());
         log.info("Webhook secret made", { by: who(principal) });
       }
       if (method === "DELETE") {
-        store.deleteWebhook();
+        await store.deleteWebhook();
         log.info("Webhook turned off", { by: who(principal) });
       }
-      return json(webhook(), method === "POST" ? 201 : 200);
+      return json(await webhook(), method === "POST" ? 201 : 200);
     }
 
     if (resource === "webhook" && rawId === "events" && parts.length === 2 && method === "GET") {
       operatorOnly(principal);
-      const worked = webhooksWork();
+      const worked = await webhooksWork();
       const events = await fromGitHub("the App's events", readEvents);
       // Someone back from the App's settings may have turned on the last one missing, or turned one off.
-      if (webhooksWork() !== worked) publish([{ resource: "webhook" }]);
+      if ((await webhooksWork()) !== worked) await publish([{ resource: "webhook" }]);
       return json(events);
     }
 
@@ -1653,7 +1702,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       operatorOnly(principal);
       const hours = limitParam(url, 24, USAGE_HOURS, "hours");
       return json({
-        usage: store.usageSince(now() - hours * HOUR).map((row) => ({ ...row, hour: new Date(row.hour).toISOString() })),
+        usage: (await store.usageSince(now() - hours * HOUR)).map((row) => ({ ...row, hour: new Date(row.hour).toISOString() })),
         installations: [...github.remaining].map(([installation, { remaining, resetAt }]) => ({ installation, remaining, resetAt: new Date(resetAt).toISOString() })),
       });
     }
@@ -1661,26 +1710,26 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     if (resource === "tokens") operatorOnly(principal);
 
     if (resource === "tokens" && parts.length === 1) {
-      if (method === "GET") return json({ tokens: store.listTokens().map(tokenView) });
+      if (method === "GET") return json({ tokens: (await store.listTokens()).map(tokenView) });
       if (method === "POST") {
         const v = await validateTokenBody(req);
         if (!v.ok) return json({ error: "Invalid token", fields: v.errors }, 400);
         const { secret, hash } = mintTokenSecret();
-        return json({ token: tokenView(store.insertToken(v.value, hash, now())), secret }, 201);
+        return json({ token: tokenView(await store.insertToken(v.value, hash, now())), secret }, 201);
       }
     }
 
     if (resource === "tokens" && parts.length === 2) {
       const tokenId = id(rawId);
       if (method === "PUT") {
-        const v = await validateTokenBody(req, tokenOr404(tokenId));
+        const v = await validateTokenBody(req, await tokenOr404(tokenId));
         if (!v.ok) return json({ error: "Invalid token", fields: v.errors }, 400);
-        store.updateToken(tokenId, v.value);
+        await store.updateToken(tokenId, v.value);
         endTokenStreams(tokenId);
-        return json({ token: tokenView(tokenOr404(tokenId)) });
+        return json({ token: tokenView(await tokenOr404(tokenId)) });
       }
       if (method === "DELETE") {
-        if (!store.revokeToken(tokenId, now())) throw new HttpError(404, { error: "Token not found" });
+        if (!(await store.revokeToken(tokenId, now()))) throw new HttpError(404, { error: "Token not found" });
         endTokenStreams(tokenId);
         return new Response(null, { status: 204 });
       }
@@ -1688,11 +1737,11 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
 
     if (resource === "tokens" && parts.length === 3 && action === "regenerate" && method === "POST") {
       const tokenId = id(rawId);
-      tokenOr404(tokenId);
+      await tokenOr404(tokenId);
       const { secret, hash } = mintTokenSecret();
-      store.setTokenHash(tokenId, hash);
+      await store.setTokenHash(tokenId, hash);
       endTokenStreams(tokenId);
-      return json({ token: tokenView(tokenOr404(tokenId)), secret });
+      return json({ token: tokenView(await tokenOr404(tokenId)), secret });
     }
 
     throw new HttpError(404, { error: "Not found" });
@@ -1721,7 +1770,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     if (path === "/readyz") {
       let ready = false;
       try {
-        ready = store.ping();
+        ready = await store.ping();
       } catch {}
       return json(
         { status: ready ? "ready" : "not_ready", version: config.version, lastTickAt: lastTickAt && new Date(lastTickAt).toISOString() },
@@ -1742,7 +1791,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       const token = form?.get("token");
       if (typeof token === "string" && auth.checkToken(token)) {
         log.info("Sign-in", { method: "token", outcome: "accepted" });
-        const headers = auth.startSession({ method: "token" });
+        const headers = await auth.startSession({ method: "token" });
         if (oidc) headers.append("Set-Cookie", oidc.clearLoginCookie());
         headers.set("Location", "/");
         return new Response(null, { status: 303, headers });
@@ -1760,7 +1809,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       const { code, verifier } = await readJson(req);
       const result = oidc.redeem(code, verifier);
       if (!result) return json({ error: "Sign-in expired or invalid" }, 401);
-      const headers = auth.startSession(result.identity, result.provider);
+      const headers = await auth.startSession(result.identity, result.provider);
       headers.set("Cache-Control", "no-store");
       return Response.json({ returnTo: result.returnTo }, { headers });
     }
@@ -1781,14 +1830,14 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         } });
       }
       // Finish on a same-site navigation after the provider's callback.
-      const headers = auth.startSession(result.identity, result.provider);
+      const headers = await auth.startSession(result.identity, result.provider);
       headers.set("Content-Type", "text/html; charset=utf-8");
       headers.set("Cache-Control", "no-store");
       headers.append("Set-Cookie", oidc.clearLoginCookie());
       return new Response(signedInDocument(result.returnTo), { status: 200, headers });
     }
     if (method === "POST" && path === "/logout") {
-      const headers = auth.endSession(req);
+      const headers = await auth.endSession(req);
       if (oidc) headers.append("Set-Cookie", oidc.clearLoginCookie());
       headers.set("Location", "/");
       return new Response(null, { status: 303, headers });
@@ -1802,9 +1851,9 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         if (oidc && auth.signInChoice(req) !== "manual" && !req.headers.get("user-agent")?.includes("SchedulerDuo/")) return beginOidc({ silent: true, returnTo: url.pathname + url.search });
         return page("login");
       }
-      const identity = auth.identity(req) ?? { method: "token" };
-      const firstView = { session: sessionView(identity), version: config.version, revision, page: signedInPage.name, ...signedInPage.data(url) };
-      const res = await page(signedInPage.name, 200, undefined, firstView, header(path, firstView.session));
+      const identity = (await auth.identity(req)) ?? { method: "token" };
+      const firstView = { session: sessionView(identity), version: config.version, revision: revision(), page: signedInPage.name, ...(await signedInPage.data(url)) };
+      const res = await page(signedInPage.name, 200, undefined, firstView, await header(path, firstView.session));
       // Existing OIDC sessions acquire the recovery hint without another sign-in after an upgrade.
       if (identity.method === "oidc" && auth.signInChoice(req) !== "sso") res.headers.append("Set-Cookie", auth.ssoCookie(true));
       return res;
@@ -1877,7 +1926,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         res = json({ error: "Internal error" }, 500);
       }
     }
-    if (req.method !== "GET") publish();
+    if (req.method !== "GET") await publish();
     return res;
   }
   const mcp = createMcp(respond, config.version, log, TOKEN_ROUTES);
@@ -1885,12 +1934,12 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   async function fetch(req: Request): Promise<Response> {
     const started = performance.now();
     const path = new URL(req.url).pathname;
-    const arrivedAt = revision;
+    const arrivedAt = revision();
     const res = await respond(req);
     // Anything a signed-in browser asks for keeps its session going: a page, or the requests an open page makes.
     // Not when this response already sets the session (signing in or out), which must stand.
     if (!STATIC.has(path.match(VERSIONED)?.[1] ?? path) && !res.headers.getSetCookie().some((c) => c.startsWith(`${SESSION_COOKIE}=`))) {
-      const renewed = auth.renewSession(req);
+      const renewed = await auth.renewSession(req);
       if (renewed) res.headers.append("Set-Cookie", renewed);
     }
     for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.headers.set(k, v);
@@ -1910,11 +1959,14 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     store,
     /** What saved answers are kept under: the GitHub they came from. */
     source,
-    /** Ends open event streams, which would otherwise keep the server from stopping. */
-    endStreams: () => [...streams].forEach((s) => s.end()),
+    /** Ends open event streams, whose clients reconnect. `stopping` ends those let in later too, which would keep the server from stopping. */
+    endStreams: (stopping = false) => {
+      ended = stopping;
+      for (const s of [...streams]) s.end();
+    },
     close() {
       for (const { timer } of settling.values()) clearTimeout(timer);
-      store.close();
+      return store.close();
     },
   };
 }

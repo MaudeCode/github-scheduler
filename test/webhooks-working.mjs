@@ -10,7 +10,7 @@ const UNREADABLE = tagList(/** @type {string} */ (DEMO_REPOSITORIES.at(-1)));
  * idle page stops asking while it is told of every change. It has a server of its own, whose scheduler loop it runs.
  * @param {import("playwright-core").Browser} browser @param {number[][]} sizes @param {(state: string, width: number) => string} shot Where a screenshot goes. */
 export async function checkWebhooksWorking(browser, sizes, shot) {
-  const h = harness({ realTime: true, demo: true, env: { DISPATCH_TIMEOUT_SECONDS: "10" } });
+  const h = await harness({ realTime: true, demo: true, env: { DISPATCH_TIMEOUT_SECONDS: "10" } });
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (req) => h.app.fetch(req) });
   const origin = `http://localhost:${server.port}`;
   const context = await browser.newContext({ colorScheme: "dark" });
@@ -88,19 +88,19 @@ export async function checkWebhooksWorking(browser, sizes, shot) {
     }
     h.fake.refusedReads.add(UNREADABLE);
     await h.call("GET", `/api/releases?repository=${DEMO_REPOSITORIES.at(-1)}&fresh=1`);
-    h.app.store.db.exec("UPDATE page_snapshots SET checked_at = 1 WHERE kind = 'release'");
+    await h.sql("UPDATE page_snapshots SET checked_at = 1 WHERE kind = 'release'");
     await idle("/releases?repository=example-org/api", "/api/releases", async (_, asked) => {
       assert(await asked(MINUTE) > 0, "a page with a row that could not be read keeps asking");
     });
 
-    h.restart();
+    await h.restart();
     h.fake.faults.deliveries.push({ kind: "status", status: 500, body: { message: "Server Error" } });
     await loop();
     await page.goto(`${origin}/webhook`);
     await says("failed", "Catch-up failed", "Listing webhook deliveries failed: HTTP 500 Server Error");
     await page.locator("#turn-off").click();
     await page.locator("#ask .actions button", { hasText: "Cancel" }).click();
-    assert.notEqual(h.app.store.getWebhook(), null, "cancelling the question keeps the webhook on");
+    assert.notEqual(await h.app.store.getWebhook(), null, "cancelling the question keeps the webhook on");
     await page.locator("#turn-off").click();
     await page.locator("#ask-submit").waitFor();
     await page.screenshot({ path: shot("turn-off", page.viewportSize()?.width ?? 0), animations: "disabled" });
@@ -109,11 +109,11 @@ export async function checkWebhooksWorking(browser, sizes, shot) {
     assert.equal(await page.locator("#turn-off:visible").count(), 0, "a webhook that is off can't be turned off");
     await page.getByRole("button", { name: "Make a secret" }).click();
     await says("unheard", "No delivery yet", null);
-    await deliver(h, h.app.store.getWebhook()?.secret ?? "", "ping", {});
+    await deliver(h, (await h.app.store.getWebhook())?.secret ?? "", "ping", {});
     await says("catching-up", "Catching up", null);
   } finally {
     await context.close();
     server.stop(true);
-    h.cleanup();
+    await h.cleanup();
   }
 }

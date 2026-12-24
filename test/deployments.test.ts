@@ -16,8 +16,8 @@ const refusal = async (response: ReturnType<typeof stage>) => {
 };
 
 /** A repository with both workflows and two commits that passed CI; returns them, oldest first. */
-function hosted(options: Parameters<typeof harness>[0] = {}, workflows: FakeWorkflow[] = [DEPLOY_STAGING, PROMOTE_PRODUCTION]) {
-  h = harness(options);
+async function hosted(options: Parameters<typeof harness>[0] = {}, workflows: FakeWorkflow[] = [DEPLOY_STAGING, PROMOTE_PRODUCTION]) {
+  h = await harness(options);
   h.fake.setWorkflows(repository, workflows);
   const commits = [h.fake.commit(repository, "Add a feature"), h.fake.commit(repository, "Fix a bug")] as const;
   for (const sha of commits) h.fake.ranCi(repository, sha);
@@ -32,7 +32,7 @@ function ran(environment: "staging" | "production", sha: string, options: { conc
 }
 
 test("a repository has a deployment only with a workflow named for it that takes a sha", async () => {
-  hosted({}, []);
+  await hosted({}, []);
   expect(await view()).toBeNull();
   const untaking = (w: FakeWorkflow) => ({ ...w, content: `name: ${w.name}\non: workflow_dispatch\n` });
   h.fake.setWorkflows(repository, [untaking(DEPLOY_STAGING), untaking(PROMOTE_PRODUCTION)]);
@@ -46,7 +46,7 @@ test("a repository has a deployment only with a workflow named for it that takes
 });
 
 test("a run deploys a commit only when its title names it in full, and nothing else", async () => {
-  const [, sha] = hosted();
+  const [, sha] = await hosted();
   // The fake titles a run `Deploy Staging <its sha input>`, as the workflow's run-name does.
   for (const named of [sha.slice(0, 7), sha.toUpperCase(), `${sha} again`, "main"]) ran("staging", named);
   expect((await view()).staging).toMatchObject({ deployedSha: null, latestRun: null });
@@ -55,7 +55,7 @@ test("a run deploys a commit only when its title names it in full, and nothing e
 });
 
 test("each environment shows the commit its last successful run deployed, and whether staging is ahead", async () => {
-  const [older, newer] = hosted();
+  const [older, newer] = await hosted();
   ran("staging", older);
   ran("production", older);
   expect(await view()).toMatchObject({ staging: { deployedSha: older }, production: { deployedSha: older }, aheadOfProduction: false, canPromote: false });
@@ -70,7 +70,7 @@ test("each environment shows the commit its last successful run deployed, and wh
 });
 
 test("a run that skipped its deploying job, or came from a pull request, deployed nothing and cannot be promoted", async () => {
-  const [older, newer] = hosted();
+  const [older, newer] = await hosted();
   ran("staging", newer, { undeployed: true });
   expect(await view()).toMatchObject({ staging: { deployedSha: null, badge: { label: "Nothing deployed", tone: "neutral" } }, canPromote: false });
   expect(await refusal(promote())).toEqual([409, `Staging has not deployed any commit of ${repository}`]);
@@ -82,7 +82,7 @@ test("a run that skipped its deploying job, or came from a pull request, deploye
 });
 
 test("staging deploys the head or a named commit of the default branch, once while that commit's run is going", async () => {
-  const [older, newer] = hosted();
+  const [older, newer] = await hosted();
   const started = await stage();
   expect([started.status, started.body.deployment]).toEqual([202, { repository, environment: "staging", sha: newer, run: expect.objectContaining({ id: expect.any(Number) }) }]);
   expect(h.fake.dispatchRequests).toEqual([{ repository, workflow: "deploy-staging.yml", ref: "main", inputs: { sha: newer } }]);
@@ -98,12 +98,12 @@ test("staging deploys the head or a named commit of the default branch, once whi
 });
 
 test("production takes what staging runs or an earlier commit staging deployed, one promotion at a time", async () => {
-  const [older, newer] = hosted();
+  const [older, newer] = await hosted();
   ran("staging", older);
   ran("staging", newer);
   // GitHub's list can trail a dispatch: the second request, for another commit, is refused before the first one's run shows.
   h.fake.runListLagMs = 3000;
-  const [first, second] = await Promise.all([promote(), promote(older)]);
+  const [first, second] = await Promise.all([promote(newer), promote(older)]);
   expect([first.status, first.body.deployment.sha]).toEqual([202, newer]);
   expect([second.status, second.body]).toEqual([409, { error: `A promotion of ${repository} is already queued or running`, run: first.body.deployment.run }]);
   h.clock.advance(5000);
@@ -112,11 +112,15 @@ test("production takes what staging runs or an earlier commit staging deployed, 
   expect(h.fake.dispatchRequests).toEqual([{ repository, workflow: "promote-production.yml", ref: "main", inputs: { sha: newer } }]);
   h.fake.completeRun(first.body.deployment.run.id);
   expect(await view()).toMatchObject({ production: { deployedSha: newer }, canPromote: false });
-  expect((await promote(older)).body.deployment.sha).toBe(older);
+  const back = await promote(older);
+  expect(back.body.deployment.sha).toBe(older);
+  h.clock.advance(5000);
+  h.fake.completeRun(back.body.deployment.run.id);
+  expect((await promote()).body.deployment.sha).toBe(newer);
 });
 
 test("a staging deployment Vercel announced can be promoted, and its announcement of any other deployment is not staging's", async () => {
-  const [older, newer] = hosted({}, [RECORD_STAGING, PROMOTE_PRODUCTION]);
+  const [older, newer] = await hosted({}, [RECORD_STAGING, PROMOTE_PRODUCTION]);
   const announced = { event: "repository_dispatch" };
   const recorded = ran("staging", older, announced);
   expect(await view()).toMatchObject({ staging: { deployedSha: older, latestRun: { id: recorded.id }, badge: { label: "Success" } }, canPromote: true });
@@ -135,7 +139,7 @@ test("a staging deployment Vercel announced can be promoted, and its announcemen
 });
 
 test("a commit Vercel is announcing can still be deployed to staging by hand", async () => {
-  const [, newer] = hosted({}, [RECORD_STAGING, PROMOTE_PRODUCTION]);
+  const [, newer] = await hosted({}, [RECORD_STAGING, PROMOTE_PRODUCTION]);
   const announcement = h.fake.addRun({ repository, workflow: "deploy-staging.yml", event: "repository_dispatch", ref: "main", inputs: { sha: newer }, status: "queued", conclusion: null, createdAt: h.clock.t });
   const started = await stage(newer);
   expect(started.status).toBe(202);
@@ -143,7 +147,7 @@ test("a commit Vercel is announcing can still be deployed to staging by hand", a
 });
 
 test("only a commit CI passed on the default branch can be promoted, and the refusal says what CI did", async () => {
-  const [passed] = hosted({}, [RECORD_STAGING, PROMOTE_PRODUCTION]);
+  const [passed] = await hosted({}, [RECORD_STAGING, PROMOTE_PRODUCTION]);
   ran("production", passed);
   const sha = h.fake.commit(repository, "Break the build");
   ran("staging", sha, { event: "repository_dispatch" });
@@ -167,7 +171,7 @@ test("only a commit CI passed on the default branch can be promoted, and the ref
 });
 
 test("a deployment needs the release permission in the token's repositories, and puts its repository on the Releases page", async () => {
-  hosted();
+  await hosted();
   const token = async (name: string, permissions: object, repositories: string[] | null = null) => ({ authorization: `Bearer ${(await h.call("POST", "/api/tokens", { name, permissions, repositories })).body.secret}` });
   const [reader, elsewhere, releaser] = [await token("reader", { runs: true }), await token("elsewhere", { release: true }, [REPOS[1]]), await token("releaser", { release: true })];
   for (const start of [stage, promote]) {

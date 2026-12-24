@@ -17,7 +17,7 @@ const WORKFLOWS: FakeWorkflow[] = [
 const listed = (body: { workflows: { name: string }[] }) => body.workflows.map((w) => w.name);
 
 test("only active workflows with a workflow_dispatch trigger are listed, lists are reused for a minute, and unchanged files are read once", async () => {
-  h = harness();
+  h = await harness();
   h.fake.setWorkflows(REPOS[0], WORKFLOWS);
 
   const first = await h.call("GET", `/api/workflows?repository=${REPOS[0]}`);
@@ -42,7 +42,7 @@ test("only active workflows with a workflow_dispatch trigger are listed, lists a
 });
 
 test("without Contents: read, every active workflow is listed, refs fall back to the default branch, and dispatch still works", async () => {
-  h = harness();
+  h = await harness();
   h.fake.contentsGranted = false;
   h.fake.setWorkflows(REPOS[0], WORKFLOWS);
   h.fake.setRefs(REPOS[0], { defaultBranch: "trunk", branches: ["trunk", "dev"], tags: ["v1"] });
@@ -61,7 +61,7 @@ test("without Contents: read, every active workflow is listed, refs fall back to
 });
 
 test("unchanged reference pages revalidate without bodies and retain pagination through a changed page", async () => {
-  h = harness();
+  h = await harness();
   h.fake.pageSize = 1;
   const refs = (last: string) => h.fake.setRefs(REPOS[0], { defaultBranch: "main", branches: ["main", last], tags: ["v1"] });
   const read = async () => (await h.call("GET", `/api/refs?repository=${REPOS[0]}`)).body;
@@ -84,7 +84,7 @@ test("unchanged reference pages revalidate without bodies and retain pagination 
 });
 
 test("refs list the default branch first, then branches and tags, and report truncation at the page cap", async () => {
-  h = harness();
+  h = await harness();
   h.fake.setRefs(REPOS[0], { defaultBranch: "main", branches: ["develop", "main", "release"], tags: ["v1.0.0", "v2.0.0"] });
   const refs = await h.call("GET", `/api/refs?repository=${REPOS[0]}`);
   expect(refs.body).toEqual({ defaultBranch: "main", branches: ["main", "develop", "release"], tags: ["v1.0.0", "v2.0.0"], available: true, truncated: false });
@@ -98,7 +98,7 @@ test("refs list the default branch first, then branches and tags, and report tru
 });
 
 test("the listing routes require the operator credential, reject uninstalled repositories, and report GitHub failures", async () => {
-  h = harness();
+  h = await harness();
   for (const route of ["workflows", "refs"]) {
     expect((await h.call("GET", `/api/${route}?repository=${REPOS[0]}`, undefined, { authorization: "" })).status).toBe(401);
     expect((await h.call("GET", `/api/${route}?repository=other-org/elsewhere`)).status).toBe(404);
@@ -111,7 +111,7 @@ test("the listing routes require the operator credential, reject uninstalled rep
 });
 
 test("a workflow whose file name cannot be scheduled is offered by ID, and any valid git ref name can be saved", async () => {
-  h = harness();
+  h = await harness();
   h.fake.setWorkflows(REPOS[0], [file("Nightly", "workflow_dispatch"), { ...file("Odd", "workflow_dispatch"), path: ".github/workflows/my workflow.yml" }]);
   const { workflows } = (await h.call("GET", `/api/workflows?repository=${REPOS[0]}`)).body;
   const [nightly, odd] = workflows;
@@ -123,7 +123,7 @@ test("a workflow whose file name cannot be scheduled is offered by ID, and any v
 });
 
 test("a revoked token is dropped after a 401 on a paginated read, so the next listing recovers", async () => {
-  h = harness();
+  h = await harness();
   h.fake.setWorkflows(REPOS[0], [file("Nightly", "workflow_dispatch")]);
   expect((await h.call("GET", `/api/workflows?repository=${REPOS[0]}`)).status).toBe(200);
   h.fake.revokeTokens({ actions: "read" });

@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { CHANGES_KEPT } from "../src/store";
 import { MINUTE, OPERATOR_TOKEN, REPOS, deliver, harness, type Harness } from "./harness";
 
 let h: Harness;
@@ -7,7 +8,7 @@ let pending: ReturnType<ReadableStreamDefaultReader<Uint8Array>["read"]> | undef
 afterEach(async () => {
   await reader?.cancel();
   reader = pending = undefined;
-  h?.cleanup();
+  await h?.cleanup();
 });
 
 const decoder = new TextDecoder();
@@ -30,15 +31,15 @@ function firstView(html: string) {
 const names = (list: { name: string }[]) => list.map((x) => x.name);
 
 test("first paint after an upgrade retains releases through a failed refresh and replaces them on success", async () => {
-  h = harness({ demo: true });
+  h = await harness({ demo: true });
   const repository = REPOS[0];
   const path = `/api/releases?repository=${repository}`;
   const latest = async () => firstView((await h.call("GET", "/releases")).text).known[repository]?.latest.tag;
   expect((await h.call("GET", path)).body.latest.tag).toBe("v1.4.0");
 
   // The version before snapshots carried the time of their read.
-  h.app.store.db.exec("ALTER TABLE page_snapshots DROP COLUMN checked_at; ALTER TABLE page_snapshots DROP COLUMN marked_at; ALTER TABLE page_snapshots DROP COLUMN active; ALTER TABLE webhook DROP COLUMN catch_up; PRAGMA user_version = 13;");
-  h.restart({ PIPELINE_VERSION: "2.0.0" });
+  await h.sql("ALTER TABLE page_snapshots DROP COLUMN checked_at; ALTER TABLE page_snapshots DROP COLUMN marked_at; ALTER TABLE page_snapshots DROP COLUMN active; ALTER TABLE webhook DROP COLUMN catch_up; PRAGMA user_version = 13;");
+  await h.restart({ PIPELINE_VERSION: "2.0.0" });
   const before = h.fake.requests.length;
   expect(await latest()).toBe("v1.4.0");
   expect(h.fake.requests).toHaveLength(before);
@@ -55,20 +56,20 @@ test("first paint after an upgrade retains releases through a failed refresh and
 });
 
 test("first paint after restart keeps global and repository run lists separate", async () => {
-  h = harness({ demo: true });
+  h = await harness({ demo: true });
   const path = `/runs?repository=${REPOS[0]}`;
   const global = (await h.call("GET", "/api/runs")).body;
   const scoped = (await h.call("GET", `/api${path}`)).body;
   expect(global.runs.length).toBeGreaterThan(scoped.runs.length);
   expect(scoped.runs.length).toBeGreaterThan(0);
   await h.call("GET", "/api/runs?limit=1");
-  h.restart();
+  await h.restart();
   expect(firstView((await h.call("GET", "/runs")).text).known?.runs).toEqual(global.runs);
   expect(firstView((await h.call("GET", path)).text).known?.runs).toEqual(scoped.runs);
 });
 
 test("a page embeds the answer whose read started last, whatever a webhook or a slower read does meanwhile", async () => {
-  h = harness();
+  h = await harness();
   const repository = REPOS[0];
   const { secret } = (await h.call("POST", "/api/webhook")).body;
   await h.call("POST", "/api/release-repositories", { repository });
@@ -121,7 +122,7 @@ test("a page embeds the answer whose read started last, whatever a webhook or a 
 });
 
 test("/history arrives with schedules and runs embedded, with stored text unable to break out of the script element", async () => {
-  h = harness();
+  h = await harness();
   const s = await h.createSchedule({ name: "</script><img src=x onerror=alert(1)>$`" });
   await h.call("POST", `/api/schedules/${s.id}/trigger`);
 
@@ -134,7 +135,7 @@ test("/history arrives with schedules and runs embedded, with stored text unable
 });
 
 test("/ arrives with schedules embedded and has no history", async () => {
-  h = harness();
+  h = await harness();
   const s = await h.createSchedule();
   await h.call("POST", `/api/schedules/${s.id}/trigger`);
 
@@ -146,45 +147,44 @@ test("/ arrives with schedules embedded and has no history", async () => {
 });
 
 test("global and single-schedule history read newest first without sorting the full history", async () => {
-  h = harness();
+  h = await harness();
   const a = await h.createSchedule({ name: "A" });
   const b = await h.createSchedule({ name: "B" });
-  const { db } = h.app.store;
   const at = h.clock.t;
-  db.exec(`WITH RECURSIVE times(t) AS (VALUES (1) UNION ALL SELECT t+1 FROM times WHERE t < 1000)
+  await h.sql(`WITH RECURSIVE times(t) AS (VALUES (1) UNION ALL SELECT t+1 FROM times WHERE t < 1000)
     INSERT INTO occurrences(schedule_id, kind, scheduled_at, status, created_at)
     SELECT s.id, 'scheduled', ${at} - t * 60000, 'skipped', ${at} FROM times CROSS JOIN schedules s`);
-  const first = h.app.store.insertOccurrence(a.id, "manual", at, "claimed", at);
-  const second = h.app.store.insertOccurrence(b.id, "manual", at, "claimed", at);
+  const first = await h.app.store.insertOccurrence(a.id, "manual", at, "claimed", at);
+  const second = await h.app.store.insertOccurrence(b.id, "manual", at, "claimed", at);
 
   if (first === null || second === null) throw new Error("Expected two distinct occurrences");
 
   // Explain the actual statements sent by the store, including the history limit and tie-breaker.
   for (const schedule of [null, a.id]) {
-    const query = spyOn(db, "query");
-    const rows = h.app.store.listOccurrences({ scheduleIds: schedule ? [schedule] : undefined, limit: 500 });
+    const query = spyOn(h.app.store.db, "unsafe");
+    const rows = await h.app.store.listOccurrences({ scheduleIds: schedule ? [schedule] : undefined, limit: 500 });
     const sql = query.mock.calls[0]![0];
     query.mockRestore();
     expect(rows).toHaveLength(500);
     expect(rows.slice(0, schedule ? 1 : 2).map((row) => row.id)).toEqual(schedule ? [first] : [second, first]);
-    const plan = db.query("EXPLAIN QUERY PLAN " + sql).all(...(schedule ? [schedule, 500] : [500]));
+    const plan = await h.sql("EXPLAIN QUERY PLAN " + sql, ...(schedule ? [schedule, 500] : [500]));
     expect(JSON.stringify(plan)).not.toContain("TEMP B-TREE");
   }
 });
 
 test("one and 100 populated schedules take the same number of reads for the API and first paint", async () => {
-  h = harness();
+  h = await harness();
   const store = h.app.store;
   const at = h.clock.t;
   const seed = await h.createSchedule({ name: "A" });
-  const populate = (id: number) => {
-    store.insertOccurrence(id, "scheduled", at, "skipped", at);
-    const current = store.insertOccurrence(id, "manual", at, "claimed", at)!;
-    store.beginAttempt(current, at);
+  const populate = async (id: number) => {
+    await store.insertOccurrence(id, "scheduled", at, "skipped", at);
+    const current = (await store.insertOccurrence(id, "manual", at, "claimed", at))!;
+    await store.beginAttempt(current, at);
   };
-  populate(seed.id);
+  await populate(seed.id);
   const read = async (path: string) => {
-    const query = spyOn(store.db, "query");
+    const query = spyOn(store.db, "unsafe");
     try {
       const response = await h.call("GET", path);
       expect(response.status).toBe(200);
@@ -197,7 +197,7 @@ test("one and 100 populated schedules take the same number of reads for the API 
   const paths = ["/api/schedules", "/", "/history"];
   const baseline = [];
   for (const path of paths) baseline.push((await read(path)).reads);
-  for (let i = 1; i < 100; i++) populate(store.insertSchedule({ ...seed, name: `B${i}` }, at, null, at, null));
+  for (let i = 1; i < 100; i++) await populate(await store.insertSchedule({ ...seed, name: `B${i}` }, at, null, at, null));
   const detail = (await h.call("GET", `/api/schedules/${seed.id}`)).body.schedule;
   expect(detail.lastOccurrence).toMatchObject({ trigger: "manual", latestAttempt: { dispatch: { state: "pending" } } });
   const actual = [];
@@ -213,7 +213,7 @@ test("one and 100 populated schedules take the same number of reads for the API 
 
 describe("the /history filter", () => {
   async function twoSchedules() {
-    h = harness();
+    h = await harness();
     const a = await h.createSchedule({ name: "A" });
     const b = await h.createSchedule({ name: "B" });
     for (const s of [a, b]) await h.call("POST", `/api/schedules/${s.id}/trigger`);
@@ -233,7 +233,7 @@ describe("the /history filter", () => {
   });
 
   test("history narrows by repository and by how the dispatch turned out, in the first paint and in the API alike", async () => {
-    h = harness();
+    h = await harness();
     const api = await h.createSchedule({ name: "Api" });
     const web = await h.createSchedule({ name: "Web", repository: REPOS[1] });
     h.fake.faults.dispatch.push({ kind: "status", status: 422, body: { message: "No ref found" } });
@@ -254,9 +254,9 @@ describe("the /history filter", () => {
 });
 
 test("/tokens arrives with tokens embedded, without secrets or hashes, and stored text can't break out; signed out it is the login page", async () => {
-  h = harness();
+  h = await harness();
   const created = await h.call("POST", "/api/tokens", { name: "</script><img src=x onerror=alert(1)>$`", permissions: { read: "own" }, repositories: null });
-  const { token_hash: hash } = h.app.store.db.query("SELECT token_hash FROM api_tokens").get() as { token_hash: string };
+  const [{ token_hash: hash }] = await h.sql("SELECT token_hash FROM api_tokens") as [{ token_hash: string }];
 
   const page = await h.call("GET", "/tokens");
   expect(page.status).toBe(200);
@@ -271,7 +271,7 @@ test("/tokens arrives with tokens embedded, without secrets or hashes, and store
 });
 
 test("every entry page advertises the same installable app, whose launch URL and icons work without a session", async () => {
-  h = harness();
+  h = await harness();
   const signedOut = await h.app.fetch(new Request("http://scheduler.test/"));
   const pages = [await signedOut.text()];
   for (const path of ["/", "/history", "/tokens"]) pages.push((await h.call("GET", path)).text);
@@ -302,7 +302,7 @@ test("every entry page advertises the same installable app, whose launch URL and
 });
 
 test("every page has the same sidebar, marking itself or its section as the current page", async () => {
-  h = harness();
+  h = await harness();
   const sidebar = async (path: string) => (await h.call("GET", path)).text.match(/<aside.*?<\/aside>/s)?.[0] ?? "";
   // Every link names itself, since narrow widths hide the visible label.
   const link = (path: string, label: string, current = false) => `<a href="${path}" aria-label="${label}" title="${label}"${current ? ' aria-current="page"' : ""}><svg aria-hidden="true"><use href="#i-`;
@@ -326,7 +326,7 @@ test("every page has the same sidebar, marking itself or its section as the curr
 });
 
 test.each(["/", "/history", "/runs", "/releases", "/tokens", "/webhook"])("the icons %s uses are in the page itself, so they need no request", async (path) => {
-  h = harness();
+  h = await harness();
   const { text } = await h.call("GET", path);
   const icons = [...text.matchAll(/<use href="([^"]+)"/g)].map((m) => m[1]!);
   expect(icons.length).toBeGreaterThan(0);
@@ -334,7 +334,7 @@ test.each(["/", "/history", "/runs", "/releases", "/tokens", "/webhook"])("the i
 });
 
 test.each(["/", "/history", "/tokens"])("the scripts %s loads are served, including what they import", async (path) => {
-  h = harness();
+  h = await harness();
   const [, entry] = (await h.call("GET", path)).text.match(/<script type="module" src="([^"]+)"/) ?? [];
   const script = await h.call("GET", entry ?? "/missing");
   expect(script.status).toBe(200);
@@ -343,8 +343,8 @@ test.each(["/", "/history", "/tokens"])("the scripts %s loads are served, includ
   expect(imported.headers.get("content-type")).toBe("text/javascript");
 });
 
-test("operator streams carry scoped changes and a restart-safe revision, token streams stay opaque", async () => {
-  h = harness();
+test("operator streams carry scoped changes, token streams stay opaque", async () => {
+  h = await harness();
   const created = await h.call("POST", "/api/tokens", { name: "agent", permissions: { read: "own" }, repositories: [REPOS[1]] });
   const initial = firstView((await h.call("GET", "/")).text);
   const open = async (secret: string) => (await h.app.fetch(new Request("http://scheduler.test/api/events?scoped=1", {
@@ -371,15 +371,42 @@ test("operator streams carry scoped changes and a restart-safe revision, token s
     expect(triggered.previous).toBe(event.revision);
     expect(triggered.changes).toContainEqual({ resource: "attempts", id: s.id });
     expect(triggered.changes).toContainEqual({ resource: "runs", repository: REPOS[0] });
-    h.restart();
-    expect(firstView((await h.call("GET", "/")).text).revision).not.toBe(initial.revision);
   } finally {
     await restricted.cancel();
   }
 });
 
+test("revisions go on after a restart, and a page that reconnects is told exactly what it missed", async () => {
+  h = await harness();
+  const revision = async () => firstView((await h.call("GET", "/")).text).revision as string;
+  /** What a page that last heard `since` is told on connecting; undefined says to read everything. */
+  const missed = async (since: string, headers: Record<string, string> = {}) => {
+    const url = `http://scheduler.test/api/events?scoped=1&since=${encodeURIComponent(since)}`;
+    const stream = (await h.app.fetch(new Request(url, { headers: { authorization: `Bearer ${OPERATOR_TOKEN}`, ...headers } }))).body!.getReader();
+    const greeting = decoder.decode((await stream.read()).value);
+    await stream.cancel();
+    return JSON.parse(greeting.split("data: ")[1]!).changes;
+  };
+  const first = await revision();
+  const { id } = await h.createSchedule();
+  const last = await revision();
+  await h.restart();
+  expect(await revision()).toBe(last);
+  expect(await missed(last)).toEqual([]);
+  await h.call("POST", `/api/schedules/${id}/pause`);
+  expect(await missed(last)).toEqual([{ resource: "schedules", id }]);
+  // A browser that reconnects by itself asks with its first address, and names the last event it got.
+  expect(await missed(first, { "last-event-id": await revision() })).toEqual([]);
+  // A log with other numbers is another database's, and one that no longer reaches back cannot say.
+  expect(await missed(last.replace(/^[^:]+/, "another"))).toBeUndefined();
+  await h.app.store.record(Array.from({ length: CHANGES_KEPT }, (_, n) => ({ resource: "runs", id: n })));
+  await h.call("DELETE", `/api/schedules/${id}`);
+  expect(await missed(last)).toBeUndefined();
+  expect(await missed(await revision())).toEqual([]);
+});
+
 test("an API answer carries the revision its request arrived at, even when something changes before GitHub answers", async () => {
-  h = harness();
+  h = await harness();
   const { revision } = firstView((await h.call("GET", "/")).text);
   const hold = h.fake.holdNext(`/repos/${REPOS[0]}/actions/runs`);
   const pending = h.call("GET", `/api/runs?repository=${REPOS[0]}`);
@@ -393,7 +420,7 @@ test("an API answer carries the revision its request arrived at, even when somet
 });
 
 test("review totals follow unknown attempts and return to zero without reloading the page", async () => {
-  h = harness();
+  h = await harness();
   const a = await h.createSchedule();
   const b = await h.createSchedule({ repository: REPOS[1] });
   const res = await h.app.fetch(new Request("http://scheduler.test/api/events?scoped=1", { headers: { authorization: `Bearer ${OPERATOR_TOKEN}` } }));
@@ -414,7 +441,7 @@ test("review totals follow unknown attempts and return to zero without reloading
 });
 
 test("an open event stream is told about API writes and scheduler ticks that change something, and nothing else", async () => {
-  h = harness({ start: "2026-11-02T12:00:30Z" });
+  h = await harness({ start: "2026-11-02T12:00:30Z" });
   const res = await h.app.fetch(new Request("http://scheduler.test/api/events", { headers: { authorization: `Bearer ${OPERATOR_TOKEN}` } }));
   expect(res.headers.get("content-type")).toBe("text/event-stream");
   reader = res.body!.getReader();
@@ -435,7 +462,7 @@ test("an open event stream is told about API writes and scheduler ticks that cha
 });
 
 test("an open event stream learns of a token's new last-used time at the next tick", async () => {
-  h = harness();
+  h = await harness();
   const created = await h.call("POST", "/api/tokens", { name: "agent", repositories: null });
   const res = await h.app.fetch(new Request("http://scheduler.test/api/events", { headers: { authorization: `Bearer ${OPERATOR_TOKEN}` } }));
   reader = res.body!.getReader();
@@ -450,6 +477,6 @@ test("an open event stream learns of a token's new last-used time at the next ti
 });
 
 test("the event stream requires the operator credential", async () => {
-  h = harness();
+  h = await harness();
   expect((await h.app.fetch(new Request("http://scheduler.test/api/events"))).status).toBe(401);
 });

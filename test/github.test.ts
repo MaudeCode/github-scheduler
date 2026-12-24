@@ -9,7 +9,7 @@ const dispatchTokens = () => h.fake.tokenRequests.filter((t) => t.permissions?.a
 const listingTokens = () => h.fake.tokenRequests.filter((t) => t.permissions.metadata === "read");
 
 test("installation tokens are scoped to one repository with actions:write and refreshed before expiry", async () => {
-  h = harness();
+  h = await harness();
   const s = await h.createSchedule();
   const trigger = () => h.call("POST", `/api/schedules/${s.id}/trigger`);
 
@@ -26,7 +26,7 @@ test("installation tokens are scoped to one repository with actions:write and re
 });
 
 test("a revoked installation token is replaced and the dispatch retried", async () => {
-  h = harness();
+  h = await harness();
   const s = await h.createSchedule();
   await h.call("POST", `/api/schedules/${s.id}/trigger`);
   h.fake.revokeTokens({ actions: "write" });
@@ -41,7 +41,7 @@ test("a revoked installation token is replaced and the dispatch retried", async 
 });
 
 test("schedulable repositories are the App's installations, across owners and pages", async () => {
-  h = harness({ repositories: [...REPOS, "other-org/tools"] });
+  h = await harness({ repositories: [...REPOS, "other-org/tools"] });
   h.fake.pageSize = 1;
   const meta = (await h.call("GET", "/api/meta")).body;
   expect(meta.repositories).toEqual(["example-org/api", "example-org/web", "other-org/tools"]);
@@ -58,7 +58,7 @@ test("schedulable repositories are the App's installations, across owners and pa
 });
 
 test("a suspended installation is skipped without hiding healthy installations", async () => {
-  h = harness({ repositories: [...REPOS, "other-org/tools"] });
+  h = await harness({ repositories: [...REPOS, "other-org/tools"] });
   h.fake.suspend("other-org");
   const meta = (await h.call("GET", "/api/meta")).body;
   expect(meta).toMatchObject({ repositories: REPOS });
@@ -68,7 +68,7 @@ test("a suspended installation is skipped without hiding healthy installations",
 });
 
 test.each([true, false])("an uninstalled repository's dispatch is rejected and not retried, once Pipeline knows (told by a delivery: %p)", async (told) => {
-  h = harness();
+  h = await harness();
   const { secret } = (await h.call("POST", "/api/webhook")).body;
   const s = await h.createSchedule({ repository: REPOS[1], cron: "*/10 * * * *" });
   h.fake.uninstall(REPOS[1]);
@@ -88,14 +88,14 @@ test.each([true, false])("an uninstalled repository's dispatch is rejected and n
 });
 
 test("an unreachable GitHub keeps the last repository list, and with none, refuses new schedules", async () => {
-  h = harness();
+  h = await harness();
   await h.createSchedule();
   h.fake.stop();
   h.clock.advance(61 * MINUTE); // past the cache lifetime: the refresh fails
   expect((await h.call("GET", "/api/meta")).body.repositories).toEqual(REPOS);
   expect((await h.call("POST", "/api/schedules", { name: "B", repository: REPOS[1], workflow: "b.yml", ref: "main", cron: "0 3 * * *", timezone: "UTC" })).status).toBe(201);
 
-  h.restart(); // a fresh process has never listed repositories
+  await h.restart(); // a fresh process has never listed repositories
   const meta = (await h.call("GET", "/api/meta")).body;
   expect(meta).toMatchObject({ repositories: [], repositoriesError: "Could not load repositories from GitHub" });
   const res = await h.call("POST", "/api/schedules", { name: "C", repository: REPOS[0], workflow: "c.yml", ref: "main", cron: "0 3 * * *", timezone: "UTC" });
@@ -110,7 +110,7 @@ test("a leftover GITHUB_REPOSITORIES setting stops startup instead of silently w
 });
 
 test("a rate limit hit while refreshing the repository list holds back dispatches", async () => {
-  h = harness();
+  h = await harness();
   const { secret } = (await h.call("POST", "/api/webhook")).body;
   const s = await h.createSchedule();
   await h.call("POST", `/api/schedules/${s.id}/trigger`);
@@ -123,7 +123,7 @@ test("a rate limit hit while refreshing the repository list holds back dispatche
 });
 
 test("an unreadable Retry-After waits the default minute, and the rate-limit block still holds", async () => {
-  h = harness();
+  h = await harness();
   const list = () => h.call("GET", `/api/workflows?repository=${REPOS[0]}`);
   expect((await list()).status).toBe(200);
   h.clock.advance(61 * MINUTE); // past every cache and token

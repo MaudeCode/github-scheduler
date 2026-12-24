@@ -124,7 +124,7 @@ export type GitHubOptions = {
   /** Signs release tags; null leaves them unsigned. */
   tagSigner: TagSigner | null;
   /** Hears of each write to a repository once GitHub answered it or failed to: a tag, a dispatch. */
-  onWrite(repository: string): void;
+  onWrite(repository: string): Promise<void>;
   timeoutMs: number;
   now: () => number;
   log: Logger;
@@ -170,8 +170,8 @@ export class GitHubClient {
   private dispatchWaiters: Array<() => void> = [];
   private dispatchContext = new AsyncLocalStorage<boolean>();
   private cause = new AsyncLocalStorage<Cause>();
-  /** Requests made and not yet saved, by hour, cause and answer. Whoever saves them clears it. */
-  readonly usage = new Map<string, UsageRow>();
+  /** Requests made and not yet saved, by hour, cause and answer. */
+  private usage = new Map<string, UsageRow>();
   /** What each installation's newest answer said is left of its rate limit, and when (epoch ms) that starts over. */
   readonly remaining = new Map<number, { remaining: number; resetAt: number }>();
   private priorityStreak = 0;
@@ -201,15 +201,27 @@ export class GitHubClient {
     return this.cause.run(cause, work);
   }
 
-  private count(answer: Answer): void {
+  private countOne(answer: Answer): void {
     const now = this.opts.now();
-    const hour = now - (now % HOUR_MS);
     // What nobody asked for is the scheduler loop's own work.
-    const cause = this.cause.getStore() ?? "scheduler";
-    const key = `${hour} ${cause} ${answer}`;
-    const row = this.usage.get(key);
-    if (row) row.n++;
-    else this.usage.set(key, { hour, cause, answer, n: 1 });
+    this.count({ hour: now - (now % HOUR_MS), cause: this.cause.getStore() ?? "scheduler", answer, n: 1 });
+  }
+
+  /** Add to the requests not yet saved: one just made, or those `takeUsage` gave to someone who could not save them. */
+  count(...rows: UsageRow[]): void {
+    for (const { n, ...of } of rows) {
+      const key = `${of.hour} ${of.cause} ${of.answer}`;
+      const row = this.usage.get(key);
+      if (row) row.n += n;
+      else this.usage.set(key, { ...of, n });
+    }
+  }
+
+  /** The requests not yet saved, for whoever saves them. Those made from now on are counted anew. */
+  takeUsage(): UsageRow[] {
+    const rows = [...this.usage.values()];
+    this.usage.clear();
+    return rows;
   }
 
   /** `path` is relative to the API URL, or an absolute pagination URL on the same origin. */
@@ -266,12 +278,12 @@ export class GitHubClient {
       }
       return res;
     } finally {
-      if (answer) this.count(answer);
+      if (answer) this.countOne(answer);
       if (method === "POST" && path.startsWith("/repos/")) {
         const repository = path.split("/").slice(2, 4).map(decodeURIComponent).join("/");
         this.invalidateReads(repository);
         // Reading again what a dispatch changed does not have the dispatch's priority.
-        this.dispatchContext.run(false, () => this.opts.onWrite(repository));
+        await this.dispatchContext.run(false, () => this.opts.onWrite(repository));
       }
       // Give a waiting read a turn after three priority handoffs, even under sustained dispatch load.
       const priority = this.dispatchWaiters.length > 0 && (!this.requestWaiters.length || this.priorityStreak < 3);
