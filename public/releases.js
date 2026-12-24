@@ -350,7 +350,7 @@ function renderDetail() {
         // Tag last, a release stays on the commit it was started for, so any unreleased commit can be the one.
         if (v.mode === "dispatch") {
           const release = button(`Release ${c.sha.slice(0, 7)}`, "tag", () => cut(c), "quiet");
-          // Like the main button: nothing is released from a view this visit has not read from GitHub.
+          // Like the main button: nothing is released from a view this visit has not had from the server.
           release.disabled = Boolean(cutting) || !fresh();
           aside.append(release);
         }
@@ -393,24 +393,21 @@ function render() {
   renderDetail();
 }
 
-/** Which run lists still need following for the selected release. @param {any} v */
-function progressOf(v) {
-  if (!v) return "";
+/** Whether something in a release view is still on its way. @param {any} v */
+function moving(v) {
+  if (!v) return false;
   const releasing = v.rebuild?.run?.active || v.runs.some((/** @type {any} */ r) => r.active) || v.attempt?.state === "running" || awaiting(v);
-  const promoting = promotion(v)?.run.active || awaitingPromotion(v);
-  const deployments = deploymentActive(v, "staging") || deploymentActive(v, "production");
-  const kinds = [releasing && "release", promoting && "public", deployments && "deployment"].filter((k) => k !== false);
-  return kinds.length > 1 ? "1" : (kinds[0] ?? "");
+  return Boolean(releasing || promotion(v)?.run.active || awaitingPromotion(v) || deploymentActive(v, "staging") || deploymentActive(v, "production"));
 }
 
-/** Read one repository's release state and show it. @param {string} repository */
-async function load(repository, progress = "") {
+/** Read one repository's release state and show it. @param {string} repository @param {boolean} [asked] As in `readAll`. */
+async function load(repository, asked) {
   const request = Symbol();
   loading.set(repository, request);
   const current = () => loading.get(repository) === request && repositories.includes(repository);
   try {
     const query = new URLSearchParams({ repository });
-    if (progress) query.set("progress", progress);
+    if (asked) query.set("fresh", "1");
     const result = await api("GET", `/api/releases?${query}`);
     if (!current()) return;
     views[repository] = result;
@@ -427,8 +424,9 @@ async function load(repository, progress = "") {
 }
 
 /** Read the chosen repository, and any row not read lately. True while the chosen one's runs can still change, or a new tag's runs are awaited.
- * @param {import("./lib/api.js").Change[]} [changes] */
-async function readAll(changes) {
+ * @param {import("./lib/api.js").Change[]} [changes]
+ * @param {boolean} [asked] A person asked for this: have the server read GitHub rather than answer with what it saved. */
+async function readAll(changes, asked) {
   const previous = split.selected;
   const poll = changes?.every((c) => c.resource === "poll");
   if (!changes || changes.some((c) => c.resource === "releases") || (poll && Date.now() - inventoryAt >= ROW_FRESH_MS)) {
@@ -445,29 +443,23 @@ async function readAll(changes) {
     split.render();
   }
   const due = repositories.filter((r) => {
+    // With no repository chosen the list is what they are looking at.
+    if (asked && !split.selected) return true;
     if (r === split.selected && r !== previous) return true;
     // A targeted invalidation supersedes the normal row lifetime, including in list-only mode.
     if (changes?.some((c) => c.repository && sameName(c.repository, r))) return true;
     if (changes && !changes.some((c) => !c.repository)) return false;
     return r === split.selected || Boolean(read.get(r)?.error) || Date.now() - (read.get(r)?.at ?? 0) >= ROW_FRESH_MS;
   });
-  // A just-cut tag must become visible before progress reads can reuse its snapshot.
-  const progress = poll && previous === split.selected && fresh() && !awaiting(view()) ? progressOf(view()) : "";
-  await Promise.all(due.map((r) => {
-    if (poll) return load(r, r === split.selected ? progress : "");
-    const hints = changes?.filter((c) => !c.repository || sameName(c.repository, r));
-    if (!hints?.length || !read.has(r) || read.get(r)?.error || hints.some((c) => !c.progress)) return load(r);
-    const modes = new Set(hints.map((c) => c.progress));
-    return load(r, modes.size > 1 ? "1" : hints[0]?.progress);
-  }));
+  await Promise.all(due.map((r) => load(r, asked)));
   if (settle()) {
     resetSelection();
     split.render();
-    if (split.selected && !due.includes(split.selected)) await load(split.selected);
+    if (split.selected && !due.includes(split.selected)) await load(split.selected, asked);
   }
   // Publish one complete snapshot, including when the last repository was removed.
   keepAnswer(KEPT, Object.fromEntries(repositories.filter((r) => views[r]).map((r) => [r, views[r]])));
-  return Boolean(progressOf(view()));
+  return moving(view());
 }
 
 /** Cut the chosen version at `at`, one of the unreleased commits; the head when none is given. @param {any} [at] */

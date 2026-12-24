@@ -144,6 +144,9 @@ try {
         await idle.goto(origin + "/runs?repository=" + repository);
         await idle.locator("#runs-empty").waitFor();
         const run = h.fake.addRun({ repository, workflow: "ci.yml", event: "push", ref: "main", status: "in_progress", conclusion: null, createdAt: Date.now() });
+        // Only the page's clock jumps ahead, so the server is told to read what its saved answer would still stand for.
+        const reread = () => h.call("GET", "/api/runs?fresh=1&repository=" + repository);
+        await reread();
         try {
           await idle.clock.fastForward(60_000);
           assert.equal(await idle.getByRole("button", { name: "Retry live updates" }).count(), 1, "pending stream offers one retry");
@@ -160,6 +163,7 @@ try {
           assert.equal(await idle.locator("#live-status").isVisible(), false);
         } finally {
           h.fake.runs.splice(h.fake.runs.indexOf(run), 1);
+          await reread();
         }
       } finally {
         await idle.close();
@@ -778,24 +782,25 @@ try {
           const html = new DOMParser().parseFromString(await (await fetch(path)).text(), "text/html");
           return JSON.parse(html.getElementById("first-view").textContent);
         }, path);
+        // The page's own read stays unanswered: the server would answer it from its saved copy, over what was painted.
+        const reads = /\/api\/(releases|runs)\?/;
+        await page.route(reads, () => {});
         for (const [path, key, content, copy] of [
           ["/releases?repository=example-org/api", "releases.views", "#d-hero .big", (known, checkedAt) => ({ "example-org/api": { ...known["example-org/api"], checkedAt, latest: { ...known["example-org/api"].latest, tag: "v9.9.9" } } })],
           ["/runs?repository=example-org/api", "runs.view", "#run-list a .name", (known, checkedAt) => ({ ...known, repository: "example-org/api", checkedAt, runs: known.runs.map(r => ({ ...r, workflow: "v9.9.9" })) })],
         ]) {
           for (const [age, hours] of [["newer", 1], ["older", -1]]) {
-            h.fake.latencyMs = 0;
             // Tokens keeps neither copy, so nothing rewrites the one put there.
             await page.goto(origin + "/tokens");
             const { version, known } = await embeddedView(path);
             const answer = copy(known, new Date(Date.now() + hours * 3_600_000).toISOString());
             await page.evaluate(([key, value]) => localStorage.setItem(key, value), [key, JSON.stringify({ build: String(version), answer })]);
-            h.fake.latencyMs = 4_000;
             await page.goto(origin + path, { waitUntil: "commit" });
             const painted = await page.locator(content).first().textContent({ timeout: 3_000 });
             assert.equal(painted === "v9.9.9", age === "newer", `${engine} ${path}: the browser's ${age} copy, painted ${painted}`);
           }
         }
-        h.fake.latencyMs = 150;
+        await page.unroute(reads);
         // What the browser kept can go stale: an answer in a shape this build no longer draws, and a list of
         // repositories that has since changed. Both are replaced, and neither leaves the page stuck or showing an error.
         await page.evaluate(() => {
@@ -821,6 +826,7 @@ try {
         await page.locator("#cut-button:not([disabled])", { hasText: "Cut v0.8.1" }).waitFor();
         await page.locator(".versions label", { hasText: "Major" }).click();
         h.fake.commit("example-org/mobile", "feat: a new screen");
+        await deliver(h, h.app.store.getWebhook().secret, "push", { repository: { full_name: "example-org/mobile" } });
         await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
         await page.locator("#h-suggested", { hasText: "Minor suggested · 1 feature since v0.8.0" }).waitFor();
         assert.equal(await page.locator("#cut-button").textContent(), "Cut v1.0.0", `${engine}: a refresh with a new suggestion keeps the version the person chose`);

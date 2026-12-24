@@ -37,7 +37,7 @@ test("first paint after an upgrade retains releases through a failed refresh and
   expect((await h.call("GET", path)).body.latest.tag).toBe("v1.4.0");
 
   // The version before snapshots carried the time of their read.
-  h.app.store.db.exec("ALTER TABLE page_snapshots DROP COLUMN checked_at; PRAGMA user_version = 13;");
+  h.app.store.db.exec("ALTER TABLE page_snapshots DROP COLUMN checked_at; ALTER TABLE page_snapshots DROP COLUMN marked_at; ALTER TABLE page_snapshots DROP COLUMN active; PRAGMA user_version = 13;");
   h.restart({ GITHUB_SCHEDULER_VERSION: "2.0.0" });
   const before = h.fake.requests.length;
   expect(await latest()).toBe("v1.4.0");
@@ -90,7 +90,7 @@ test("a page embeds the answer whose read started last, whatever a webhook or a 
     },
   ];
   for (const { path, held, change, told, embedded } of kinds) {
-    const read = async () => (await h.call("GET", `${path}?repository=${repository}`)).body;
+    const read = async () => (await h.call("GET", `${path}?repository=${repository}&fresh=1`)).body;
     change(1);
     await read();
 

@@ -18,8 +18,10 @@ test("scoped webhook changes identify the affected run, not its job", async () =
   reader = stream.body!.getReader();
   await reader.read();
   await deliver(secret, "workflow_job", { repository: { full_name: REPOS[0] }, workflow_job: { id: 101, run_id: 42 } });
+  await h.app.drain();
+  await reader.read(); // the delivery itself; the runs follow once they can be read
   const frame = new TextDecoder().decode((await reader.read()).value);
-  expect(JSON.parse(frame.split("data: ")[1]!).changes).toContainEqual({ resource: "runs", repository: REPOS[0], id: 42 });
+  expect(JSON.parse(frame.split("data: ")[1]!).changes).toMatchObject([{ resource: "runs", repository: REPOS[0], id: 42 }]);
 });
 
 const job = { action: "in_progress", repository: { full_name: REPOS[0] }, workflow_job: { id: 1, status: "in_progress" } };

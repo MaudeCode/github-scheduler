@@ -3,7 +3,7 @@ import { readdirSync } from "node:fs";
 import { extname, join } from "node:path";
 import { Auth, SESSION_COOKIE, mintTokenSecret, type Identity, type Principal } from "./auth";
 import type { Config } from "./config";
-import { GitHubClient, GitHubError, LOG_LIMIT_BYTES, PROMOTE_WORKFLOW, STAGING_WORKFLOW, type WorkflowRun } from "./github";
+import { GitHubClient, GitHubError, LOG_LIMIT_BYTES, PROMOTE_WORKFLOW, STAGING_WORKFLOW, type ReleaseState, type WorkflowRun } from "./github";
 import { Logger } from "./log";
 import { createMcp } from "./mcp";
 import { CALLBACK_PATH, Oidc } from "./oidc";
@@ -11,7 +11,7 @@ import { DEPLOY_JOBS, OUTCOMES, deployedRunSha, environmentView, jobView, occurr
 import { TIME_ZONES, occurrences, parseCron, runsCloserThan } from "./cron";
 import { CowtailNotifier } from "./notify";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
-import { Store, type Change, type Permissions, type Progress, type ScheduleFields, type ScheduleRow, type TokenRow } from "./store";
+import { Store, type Change, type Permissions, type SavedKind, type ScheduleFields, type ScheduleRow, type TokenRow } from "./store";
 import { compareVersions, latestRelease, nextReleases, parseVersion, suggestRelease, validateDeployment, validatePatchAfterDays, validatePromotion, validateRelease, validateSchedule, validateTiming, validateToken, workflowReference, type DeploymentFields, type ReleaseFields, type Validation } from "./validation";
 
 const PUBLIC_DIR = join(import.meta.dir, "..", "public");
@@ -60,12 +60,13 @@ const HISTORY_LIMIT = 100;
 /** How far back a history filtered by outcome looks. */
 const HISTORY_SCAN = 500;
 const RUNS_LIMIT = 30;
-/** Across every repository: how many runs are listed, and how many of each repository's newest are considered. */
+/** Across every repository: how many runs are listed. */
 const ALL_RUNS_LIMIT = 50;
-const RUNS_PER_REPOSITORY = 10;
-/** How long a repository's recent runs are reused for the all-repositories list: briefly while one is running, a minute otherwise. */
-const RECENT_RUNS_MS = 60_000;
-const ACTIVE_RUNS_MS = 8_000;
+/** Saved answers are read again once deliveries about their repository pause for this long, or this long after the first at most. */
+const SETTLE_MS = 1_000;
+const SETTLE_LIMIT_MS = 5_000;
+/** After a start, how long GitHub's lists may take to show its run. Until then an answer without it is not taken for idle. */
+const START_SHOWS_MS = 2 * 60_000;
 /** Job logs downloading at once. Each holds up to LOG_LIMIT_BYTES, so this bounds their memory. */
 const LOG_DOWNLOADS = 4;
 const encoder = new TextEncoder();
@@ -105,8 +106,6 @@ const UNRELEASED_SHOWN = 20;
 /** How many of an environment's newest successful runs are asked whether they deployed. One is, unless they skipped for want of credentials. */
 // ponytail: a commit deployed before that many skipped runs shows as not deployed; deploying it again shows it.
 const DEPLOYED_LOOKBACK = 10;
-/** The views of a release that a progress read can ask for alone; "1" asks for all of them. */
-const PROGRESS = new Set<string | null>(["1", "release", "public", "deployment"]);
 const SCHEDULER: Principal = { kind: "operator", via: "scheduler" };
 const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 /** A schedule's fields, for comparing with a validated body. */
@@ -205,10 +204,19 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   }
   const webhookSecret = store.getWebhook()?.secret;
   if (webhookSecret) log.addSecret(webhookSecret);
-  const recent = new Map<string, { expires: number; runs: Promise<WorkflowRun[]> }>();
+  /** When each repository was last written to through Scheduler: a tag or a dispatch. */
+  const writtenAt = new Map<string, number>();
   const github = new GitHubClient({
     ...config.github, timeoutMs: config.dispatchTimeoutMs, now, log,
-    onInvalidate: (repository) => recent.delete(repository.toLowerCase()),
+    onWrite(repository) {
+      writtenAt.set(repository.toLowerCase(), now());
+      // What GitHub did stands whether or not this can be noted, and its answer must reach whoever asked for it.
+      try {
+        markChanged(repository);
+      } catch (err) {
+        log.error("Marking saved answers failed", { error: err, repository });
+      }
+    },
   });
   const scheduler = new Scheduler(store, github, now, log);
   const oidc = config.oidc && new Oidc(config.oidc, config.cookieSecure, now, log);
@@ -279,27 +287,67 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   const startedReleases = new Map<string, { at: number; sha: string; known: Set<number>; run: ReleaseRun | null }>();
   /** How long a start stands for a run GitHub has not listed yet. */
   const RELEASE_START_MS = 30_000;
-  /** A repository's newest runs for the all-repositories list, reused briefly so that list costs GitHub about one call per repository a minute. */
-  // ponytail: a fixed TTL per repository. An unchanged list is a 304, which costs no rate limit but is still a request.
-  async function recentRuns(repository: string): Promise<WorkflowRun[]> {
-    const key = repository.toLowerCase();
-    const kept = recent.get(key);
-    if (kept && now() < kept.expires) return kept.runs;
-    // A webhook can detach this entry while the read is pending. Never insert it again on completion.
-    const entry = { expires: Infinity, runs: github.listRuns(repository, { limit: RUNS_PER_REPOSITORY }) };
-    recent.set(key, entry);
-    try {
-      const runs = await entry.runs;
-      entry.expires = now() + (runs.some((r) => r.status !== "completed") ? ACTIVE_RUNS_MS : RECENT_RUNS_MS);
-      return runs;
-    } catch (err) {
-      if (recent.get(key) === entry) recent.delete(key);
-      throw err;
+
+  /** An answer about a repository as it is saved. */
+  type Answer = { checkedAt: string };
+  type RunsAnswer = Answer & { repository: string; runs: ReturnType<typeof runView>[] };
+  /** Reads of GitHub under way for each kind of answer and repository, which callers at the same moment share. */
+  const reads = new Map<string, Promise<Answer>>();
+  /** Reads that started before a change they may not show. */
+  const overtaken = new WeakSet<Promise<Answer>>();
+  const readKey = (kind: SavedKind, repository: string) => `${kind} ${repository.toLowerCase()}`;
+
+  /**
+   * An answer about a repository. The saved one stands while it is current: read after the last change Scheduler heard
+   * of, and young enough. Otherwise, or when asked for a `fresh` one, GitHub is read and what it says is saved.
+   */
+  function answerAbout(kind: SavedKind, repository: string, fresh = false): Promise<Answer> {
+    const key = readKey(kind, repository);
+    if (!fresh) {
+      const saved = store.currentAnswer(source, kind, repository, now()) as Answer | null;
+      if (saved) return Promise.resolve(saved);
+      const reading = reads.get(key);
+      if (reading) return reading;
     }
+    const checkedAt = new Date(store.readStart(kind, repository, now())).toISOString();
+    const readAndSave = async (): Promise<Answer> => {
+      const { active, settling, ...answer } = kind === "runs" ? await readRuns(repository, checkedAt) : await readRelease(repository, checkedAt);
+      const started = now() - (writtenAt.get(repository.toLowerCase()) ?? -Infinity) < START_SHOWS_MS;
+      store.remember(source, kind, repository, answer, { active: active || started, outdated: settling || overtaken.has(read) });
+      return answer;
+    };
+    const read = readAndSave();
+    reads.set(key, read);
+    const done = () => void (reads.get(key) === read && reads.delete(key));
+    read.then(done, done);
+    return read;
+  }
+
+  /** The answer a route gives about the repository its query names, to a caller with the permission for it. */
+  async function answerFor(principal: Principal, kind: SavedKind, action: Action, url: URL): Promise<Answer> {
+    authorize(principal, action);
+    const fresh = asksFresh(url);
+    const name = url.searchParams.get("repository")?.trim() ?? "";
+    // A current answer was read a moment ago, so the App is installed there, and GitHub need not be asked that either.
+    const saved = !fresh && (principal.kind === "operator" || inRepositories(principal.token, name)) ? (store.currentAnswer(source, kind, name, now()) as Answer | null) : null;
+    return saved ?? answerAbout(kind, await repositoryFor(principal, action, url), fresh);
+  }
+  const asksFresh = (url: URL) => url.searchParams.get("fresh") === "1";
+
+  async function readRuns(repository: string, checkedAt: string) {
+    const runs = (await fromGitHub("workflow runs", () => github.listRuns(repository, { limit: RUNS_LIMIT }))).map((r) => runView(r, repository));
+    return { repository, checkedAt, runs, active: runs.some((r) => r.active), settling: false };
+  }
+
+  /** The newest of several repositories' runs. The list is as old as the oldest of them. */
+  function mergeRuns(lists: RunsAnswer[], limit = ALL_RUNS_LIMIT, unavailable: string[] = []) {
+    const runs = lists.flatMap((l) => l.runs).sort((a, b) => (b.createdAt ?? "").localeCompare(a.createdAt ?? "") || b.id - a.id);
+    const checkedAt = lists.map((l) => l.checkedAt).sort()[0] ?? new Date(now()).toISOString();
+    return { repository: null, checkedAt, runs: runs.slice(0, limit), unavailable };
   }
 
   /** The newest runs across every repository this caller can reach. A repository GitHub would not answer for is named, not fatal. */
-  async function allRuns(principal: Principal, limit: number) {
+  async function allRuns(principal: Principal, limit: number, fresh: boolean) {
     let repositories: string[];
     try {
       repositories = await github.installedRepositories();
@@ -308,12 +356,17 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       throw new HttpError(503, { error: REPOSITORIES_UNAVAILABLE });
     }
     if (principal.kind === "token") repositories = repositories.filter((r) => inRepositories(principal.token, r));
-    const checkedAt = new Date(now()).toISOString();
-    const lists = await Promise.all(repositories.map((r) => recentRuns(r).then((runs) => runs.map((run) => runView(run, r)), () => null)));
+    const lists = await Promise.all(repositories.map((r) => answerAbout("runs", r, fresh).catch(() => null)));
     const unavailable = repositories.filter((_, i) => lists[i] === null);
     if (repositories.length && unavailable.length === repositories.length) throw new HttpError(502, { error: "Could not load workflow runs from GitHub" });
-    const runs = lists.flatMap((l) => l ?? []).sort((a, b) => (b.createdAt ?? "").localeCompare(a.createdAt ?? "") || b.id - a.id);
-    return { repository: null, checkedAt, runs: runs.slice(0, limit), unavailable };
+    if (principal.kind === "operator" && !unavailable.length) store.rememberAllRuns(source, repositories);
+    return mergeRuns(lists.filter((l) => l !== null) as RunsAnswer[], limit, unavailable);
+  }
+
+  /** The run list the Runs page opens on, from what is saved: null when nothing is. */
+  function knownRuns(repository: string) {
+    const lists = store.savedRuns(source, repository) as RunsAnswer[];
+    return !lists.length ? null : repository ? lists[0] : mergeRuns(lists);
   }
 
   /**
@@ -383,14 +436,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return { staging, production, aheadOfProduction, canPromote: state.promoteWorkflow !== null && aheadOfProduction && !promoting };
   }
 
-  // Keep the projected comparison with the exact release snapshot that produced it. Only follow-up
-  // reads can opt into reuse. The ordinary API, release decisions and automatic patch checks stay fresh.
-  async function releaseSnapshot(repository: string) {
-    const { tags, ...state } = await fromGitHub("the repository's releases", () => github.releaseState(repository));
-    return { state, latest: latestRelease(tags), stable: state.rebuild ? latestRelease(tags, true) : null };
-  }
-
-  async function compareRelease(repository: string, { state, latest }: Awaited<ReturnType<typeof releaseSnapshot>>) {
+  async function compareRelease(repository: string, state: Omit<ReleaseState, "tags">, latest: string | null) {
     const unreleased = latest ? await fromGitHub("unreleased commits", () => github.unreleased(repository, latest, state.head.sha)) : null;
     return {
       unreleased: unreleased && unreleased.count,
@@ -402,64 +448,27 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     };
   }
 
-  type ReleaseInputs = {
-    at: number;
-    snapshot: ReturnType<typeof releaseSnapshot>;
-    comparison?: ReturnType<typeof compareRelease>;
-    runs?: WorkflowRun[];
-    promotions?: WorkflowRun[];
-    deployments?: Record<Environment, WorkflowRun[]>;
-    active?: Map<number, Progress>;
-  };
-  const releaseInputs = new Map<string, ReleaseInputs>();
-
-  async function releaseView(repository: string, progress: string | null) {
-    const cached = PROGRESS.has(progress) && releaseInputs.get(repository);
-    if (cached && now() - cached.at < 60_000) {
-      const view = await readRelease(repository, cached, progress);
-      if (view) return view;
-    }
-    const entry = { at: now(), snapshot: releaseSnapshot(repository) };
-    // Bound retained comparisons and workflow lists even when API callers rotate through many repositories.
-    releaseInputs.delete(repository);
-    if (releaseInputs.size >= 64) releaseInputs.delete(releaseInputs.keys().next().value!);
-    releaseInputs.set(repository, entry);
-    try {
-      return await readRelease(repository, entry, null);
-    } catch (err) {
-      if (releaseInputs.get(repository) === entry) releaseInputs.delete(repository);
-      throw err;
-    }
-  }
-
-  async function readRelease(repository: string, entry: ReleaseInputs, progress: string | null) {
-    const checkedAt = new Date(now()).toISOString();
-    const snapshot = await entry.snapshot;
-    const { state, latest, stable } = snapshot;
-    /** Whether this read is to ask GitHub for a kind of run again, or can use what the last one found. */
-    const rereads = (kind: Progress) => !progress || progress === "1" || progress === kind;
+  /** A repository's release view, all of it read from GitHub. */
+  async function readRelease(repository: string, checkedAt: string) {
+    const { tags, ...state } = await fromGitHub("the repository's releases", () => github.releaseState(repository));
+    const latest = latestRelease(tags);
+    const stable = state.rebuild ? latestRelease(tags, true) : null;
     const [comparison, runs, released, promotions, staging, production] = await Promise.all([
-      entry.comparison ??= compareRelease(repository, snapshot),
-      !rereads("release") && entry.runs ? entry.runs : state.workflow
+      compareRelease(repository, state, latest),
+      state.workflow
         ? releaseRuns(repository, state.workflow)
         : latest ? fromGitHub("the release's runs", () => github.listRuns(repository, { branch: latest, event: "push", limit: 10 })) : [],
       latest ? releasedAt(repository, latest) : null,
-      !rereads("public") && entry.promotions ? entry.promotions : state.publicWorkflow ? releaseRuns(repository, state.publicWorkflow) : [],
-      !rereads("deployment") && entry.deployments ? entry.deployments.staging : state.stagingWorkflow ? deploymentRuns(repository, state.stagingWorkflow, state.defaultBranch) : [],
-      !rereads("deployment") && entry.deployments ? entry.deployments.production : state.promoteWorkflow ? deploymentRuns(repository, state.promoteWorkflow, state.defaultBranch) : [],
+      state.publicWorkflow ? releaseRuns(repository, state.publicWorkflow) : [],
+      state.stagingWorkflow ? deploymentRuns(repository, state.stagingWorkflow, state.defaultBranch) : [],
+      state.promoteWorkflow ? deploymentRuns(repository, state.promoteWorkflow, state.defaultBranch) : [],
     ]);
     const attempt = state.workflow ? releaseAttempt(runs, latest, repository, now()) : null;
-    // A successful tag-last run can precede its tag in GitHub's list. Check until the tag appears.
-    if (progress && attempt?.run.conclusion === "success") return null;
-    entry.runs = runs;
-    entry.promotions = promotions;
-    entry.deployments = { staging, production };
     const builds = stable ? runs.filter((r) => rebuildRunTag(r) === stable) : null;
     const processed = builds?.find((r) => r.conclusion === "success");
     // Public review belongs to a specific build. An older promotion cannot cover a replacement.
     const currentPromotions = processed ? promotions.filter((r) => promotionRunTag(r) !== stable || r.id > processed.id) : promotions;
     const publicTag = processed ? stable : latest;
-    const patchAfterDays = store.patchAfterDays(repository);
     const view = {
       rebuild: builds && {
         tag: stable,
@@ -477,9 +486,6 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       head: state.head,
       latest: latest && { tag: latest, url: `${state.htmlUrl}/releases/tag/${encodeURIComponent(latest)}`, releasedAt: released === null ? null : new Date(released).toISOString() },
       ...comparison,
-      // The operator's automatic patch release: the days allowed without one, and when the next is due. A repository
-      // with no release yet has nothing to patch, so none is due.
-      patch: patchAfterDays && { afterDays: patchAfterDays, dueAt: released === null ? null : new Date(released + patchAfterDays * DAY).toISOString() },
       runs: (state.workflow ? runs.filter((r) => latest !== null && (releaseRunTag(r) === latest || rebuildRunTag(r) === latest)) : runs).map((r) => runView(r, repository)),
       // Making the shipped version's TestFlight build public, when the repository has the workflow for it: the newest
       // run for the version the page shows.
@@ -488,29 +494,31 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         runs: [publicTag && promotionView(currentPromotions, publicTag, repository)].filter((p) => p !== null),
       },
       // What staging and production run, when the repository has a workflow for either.
-      deployment: state.stagingWorkflow || state.promoteWorkflow ? await deploymentView(repository, state, entry.deployments) : null,
+      deployment: state.stagingWorkflow || state.promoteWorkflow ? await deploymentView(repository, state, { staging, production }) : null,
     };
-    if (releaseInputs.get(repository) === entry) {
-      const active = entry.active = new Map<number, Progress>();
-      for (const run of view.runs) if (run.active) active.set(run.id, "release");
-      if (view.rebuild?.run?.active) active.set(view.rebuild.run.id, "release");
-      if (attempt?.run.active) active.set(attempt.run.id, "release");
-      if (view.public) for (const p of view.public.runs) if (p && p.run.active) active.set(p.run.id, "public");
-      for (const r of [...staging, ...production]) if (r.status !== "completed") active.set(r.id, "deployment");
-    }
-    // A webhook may have made this read's inputs obsolete meanwhile. It is still newer than what was saved.
-    store.remember(source, "release", repository, view);
-    return view;
+    const active = [...runs, ...promotions, ...staging, ...production].some((r) => r.status !== "completed");
+    // A successful tag-last run can precede its tag in GitHub's list, and no delivery says when the tag appears.
+    return { ...view, active, settling: attempt?.run.conclusion === "success" };
   }
 
   /**
-   * A release or deployment was just started: its run should show in the all-repositories list at once, and the
-   * repository on the Releases page whoever started it, so what an agent releases is what the page shows.
+   * A release view as it is given out. The operator's automatic patch release is Scheduler's own setting, so it is
+   * added here and never out of date: the days allowed without a release, and when the next is due. A repository with
+   * no release yet has nothing to patch, so none is due.
+   */
+  function withPatch(view: unknown) {
+    const { repository, latest } = view as { repository: string; latest: { releasedAt: string | null } | null };
+    const days = store.patchAfterDays(repository);
+    const released = latest?.releasedAt ?? null;
+    return { ...(view as object), patch: days && { afterDays: days, dueAt: released === null ? null : new Date(Date.parse(released) + days * DAY).toISOString() } };
+  }
+
+  /**
+   * A release or deployment was just started: its repository belongs on the Releases page whoever started it, so what
+   * an agent releases is what the page shows. The write to GitHub already had its saved answers read again.
    */
   function afterRelease(repository: string): void {
-    releaseInputs.delete(repository);
     store.addReleaseRepository(repository, now());
-    publish([{ resource: "runs", repository }]);
   }
 
   /**
@@ -646,7 +654,6 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     });
     const promotion = { repository, tag, run: started.run };
     if (!started.created) return json({ promotion });
-    publish([{ resource: "runs", repository }]);
     log.info("TestFlight Public workflow started", { repository, tag, workflow, by: who(principal) });
     return json({ promotion }, 202);
   }
@@ -823,6 +830,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
 
   async function tick(): Promise<void> {
     await pass();
+    rereadMarked();
     saveUsage();
   }
 
@@ -870,6 +878,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   async function drain(): Promise<void> {
     await dispatching?.catch(() => {});
     await maintenance?.catch(() => {});
+    for (const key of settling.keys()) settled(key);
     await checking;
     saveUsage();
   }
@@ -936,6 +945,11 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     };
   }
 
+  function releasesView() {
+    const { repositories, known } = store.releasePage(source);
+    return { repositories, known: Object.fromEntries(Object.entries(known).map(([r, view]) => [r, withPatch(view)])) };
+  }
+
   /** The signed-in pages in navigation order. `data` is what the page shows, so its first paint needs no request. */
   const PAGES: Record<string, { name: string; label: string; icon: string; /** Listed under Settings, not in the sidebar. */ settings?: true; data(url: URL): object }> = {
     "/": { name: "schedules", label: "Schedules", icon: "calendar-sync", data: () => ({ schedules: schedulesView() }) },
@@ -948,8 +962,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         return { schedules: schedulesView(), occurrences: historyView(scheduleId === null ? undefined : [scheduleId], HISTORY_LIMIT, filter) };
       },
     },
-    "/runs": { name: "runs", label: "Runs", icon: "activity", data: (url) => ({ known: store.knownRuns(source, url.searchParams.get("repository") ?? "") }) },
-    "/releases": { name: "releases", label: "Releases", icon: "tag", data: () => store.releasePage(source) },
+    "/runs": { name: "runs", label: "Runs", icon: "activity", data: (url) => ({ known: knownRuns(url.searchParams.get("repository")?.trim() ?? "") }) },
+    "/releases": { name: "releases", label: "Releases", icon: "tag", data: () => releasesView() },
     "/tokens": { name: "tokens", label: "Tokens", icon: "key-round", settings: true, data: () => ({ tokens: store.listTokens().map(tokenView) }) },
     "/webhook": { name: "webhook", label: "Webhook", icon: "webhook", settings: true, data: () => ({ webhook: webhookView(store.getWebhook()), path: WEBHOOK_PATH }) },
   };
@@ -1056,38 +1070,114 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return new Response(body, { headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store" } });
   }
 
-  // Deliveries are hints. One worker checks linked runs, keeping at most one follow-up per run.
-  // A burst larger than the queue falls back to the normal poll.
+  // Deliveries are hints. One worker acts on them: it checks linked runs, keeping at most one follow-up per run, and
+  // then reads the saved answers again, one repository at a time. A burst of runs larger than the queue falls back to
+  // the normal poll. Marks are stored, so a repository this process never gets to is found by a later tick.
   const pendingRuns = new Map<number, string>();
+  /** A repository whose saved answers are to be read again, and what pages are told of then: the runs that were heard of, and `seen` as in `Change`. */
+  type Reread = { repository: string; runs: Set<number | undefined>; seen?: string };
+  /** Repositories still being heard of, each until it goes quiet. */
+  const settling = new Map<string, Reread & { since: number; timer?: ReturnType<typeof setTimeout> }>();
+  /** Repositories whose turn it is. */
+  const due = new Map<string, Reread>();
+  /** Repositories whose last re-read failed, and when a tick may try again: at once after one failure, then each minute. */
+  const failing = new Map<string, number>();
   let checking: Promise<void> | undefined;
+  const work = () => void (checking ??= Promise.resolve().then(() => github.countAs("webhook", checkDeliveries)));
+
   function queueRun(repository: string, runId: number): void {
     if (pendingRuns.size >= 100 || pendingRuns.has(runId) || !(store.openRun(repository, runId) ?? store.openDeployment(repository, runId))) return;
     pendingRuns.set(runId, repository);
-    checking ??= Promise.resolve().then(checkDeliveries);
+    work();
+  }
+
+  /** Something changed in a repository, perhaps in one run. What is saved about it no longer stands, and is read again once it goes quiet. */
+  function markChanged(repository: string, runId?: number): Reread {
+    for (const kind of ["runs", "release"] as const) {
+      const key = readKey(kind, repository);
+      const read = reads.get(key);
+      if (read) overtaken.add(read);
+      reads.delete(key);
+    }
+    store.markSaved(source, repository, now());
+    const key = repository.toLowerCase();
+    const entry = settling.get(key) ?? { repository, runs: new Set(), since: performance.now() };
+    settling.set(key, entry);
+    entry.runs.add(runId);
+    entry.seen = undefined;
+    clearTimeout(entry.timer);
+    entry.timer = setTimeout(() => settled(key), Math.max(0, Math.min(SETTLE_MS, entry.since + SETTLE_LIMIT_MS - performance.now())));
+    return entry;
+  }
+
+  /** A repository went quiet, or was heard of for long enough. */
+  function settled(key: string): void {
+    const { timer, repository, runs, seen } = settling.get(key)!;
+    clearTimeout(timer);
+    settling.delete(key);
+    due.set(key, { repository, runs: runs.union(due.get(key)?.runs ?? new Set()), seen });
+    work();
+  }
+
+  /** Queue what is still marked: by a process that stopped, or after a re-read that failed. */
+  function rereadMarked(): void {
+    if (github.limited) return;
+    for (const { repository } of store.markedAnswers(source)) {
+      const key = repository.toLowerCase();
+      if (settling.has(key) || due.has(key) || now() < (failing.get(key) ?? 0)) continue;
+      due.set(key, { repository, runs: new Set([undefined]) });
+    }
+    if (due.size) work();
   }
 
   async function checkDeliveries(): Promise<void> {
     try {
-      for (const [id, repository] of pendingRuns) {
-        pendingRuns.delete(id);
-        const attempt = store.openRun(repository, id);
-        const deployment = attempt ? null : store.openDeployment(repository, id);
-        if (!attempt && !deployment) continue;
-        const proceed = attempt ? await scheduler.checkRun(attempt) : await scheduler.checkDeployment(deployment!);
-        publish();
-        if (!proceed) break;
+      while (pendingRuns.size || due.size) {
+        await checkPendingRuns();
+        const [key, next] = due.entries().next().value ?? [];
+        if (!key || !next) continue;
+        due.delete(key);
+        await reread(key, next);
       }
     } catch (err) {
-      log.error("Checking delivered run failed", { error: err });
+      log.error("Acting on deliveries failed", { error: err });
     } finally {
       pendingRuns.clear();
+      due.clear();
       checking = undefined;
     }
   }
 
+  async function checkPendingRuns(): Promise<void> {
+    for (const [id, repository] of pendingRuns) {
+      pendingRuns.delete(id);
+      const attempt = store.openRun(repository, id);
+      const deployment = attempt ? null : store.openDeployment(repository, id);
+      if (!attempt && !deployment) continue;
+      const proceed = attempt ? await scheduler.checkRun(attempt) : await scheduler.checkDeployment(deployment!);
+      publish();
+      if (!proceed) return pendingRuns.clear();
+    }
+  }
+
   /**
-   * A webhook delivery from the GitHub App. A signed one is recorded, drops the cached runs of its repository, and
-   * tells open pages to read GitHub again, so a job starting or a run finishing shows at once instead of at the next poll.
+   * Read a repository's marked answers again, then tell open pages there is something new to read. Another caller may
+   * have read some of them since; pages are told all the same. One that fails stays marked, for a later tick.
+   */
+  async function reread(key: string, { repository, runs, seen }: Reread): Promise<void> {
+    if (github.limited) return;
+    const marked = store.markedAnswers(source).filter((m) => m.repository.toLowerCase() === key);
+    const results = await Promise.allSettled(marked.map((m) => answerAbout(m.kind, m.repository)));
+    const read = results.filter((r) => r.status === "fulfilled").length;
+    if (read < marked.length) failing.set(key, failing.has(key) ? now() + MINUTE : now());
+    else failing.delete(key);
+    if (marked.length && !read) return;
+    publish([...runs].map((id) => ({ resource: "runs", repository, ...(id !== undefined && { id }), ...(seen && { seen }) })));
+  }
+
+  /**
+   * A webhook delivery from the GitHub App. A signed one is recorded, and what is saved about its repository is read
+   * again, so a job starting or a run finishing is on open pages in moments and on the next page to open.
    */
   async function delivery(req: Request): Promise<Response> {
     const hook = store.getWebhook();
@@ -1100,7 +1190,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       log.warn("Webhook delivery rejected", { reason: "signature", delivery: req.headers.get("x-github-delivery") });
       return json({ error: "Invalid signature" }, 401);
     }
-    let payload: { repository?: { full_name?: unknown }; workflow_run?: { id?: number; event?: string; status?: string }; workflow_job?: { run_id?: number } };
+    let payload: { repository?: { full_name?: unknown }; workflow_run?: { id?: number }; workflow_job?: { run_id?: number } };
     try {
       payload = JSON.parse(body);
     } catch {
@@ -1110,24 +1200,16 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     const repository = typeof name === "string" ? name : null;
     const event = req.headers.get("x-github-event") ?? "unknown";
     const runId = event === "workflow_run" ? payload?.workflow_run?.id : event === "workflow_job" ? payload?.workflow_job?.run_id : undefined;
-    let progress: Change["progress"];
+    const run = Number.isSafeInteger(runId) ? runId : undefined;
+    store.recordDelivery(event, repository, now());
+    let marked: Reread | undefined;
     if (repository) {
       github.invalidateReads(repository);
-      // A job or an ongoing dispatch we already follow does not change the release inputs.
-      // Pushes, completed runs and unfamiliar deliveries must rediscover the head and tags.
-      const ongoing = event === "workflow_job" || (payload?.workflow_run?.event === "workflow_dispatch"
-        && ["queued", "in_progress", "waiting"].includes(payload.workflow_run.status ?? ""));
-      for (const [key, entry] of releaseInputs) {
-        if (key.toLowerCase() !== repository.toLowerCase()) continue;
-        if (ongoing && runId && Number.isSafeInteger(runId)) progress = entry.active?.get(runId);
-        if (!progress) releaseInputs.delete(key);
-      }
+      marked = markChanged(repository, run);
+      if (run) queueRun(repository, run);
     }
-    store.recordDelivery(event, repository, now());
-    if (repository && runId && Number.isSafeInteger(runId)) queueRun(repository, runId);
-    publish(repository && (event === "workflow_run" || event === "workflow_job")
-      ? [{ resource: "runs", repository, progress, ...(Number.isSafeInteger(runId) && { id: runId }) }]
-      : []);
+    publish();
+    if (marked) marked.seen = revision;
     return new Response(null, { status: 204 });
   }
 
@@ -1193,21 +1275,18 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
 
     if (resource === "runs" && parts.length === 1 && method === "GET" && !url.searchParams.get("repository")?.trim()) {
       authorize(principal, "runs");
-      const answer = await allRuns(principal, limitParam(url, ALL_RUNS_LIMIT, 100));
-      if (principal.kind === "operator" && !url.searchParams.size && !answer.unavailable.length) store.remember(source, "runs", "", answer);
-      return json(answer);
+      return json(await allRuns(principal, limitParam(url, ALL_RUNS_LIMIT, 100), asksFresh(url)));
     }
 
     if (resource === "runs" && parts.length === 1 && method === "GET") {
+      // Only the plain list is saved, since that is what the page opens on.
+      if (!["workflow", "branch", "event", "limit"].some((k) => url.searchParams.has(k))) return json(await answerFor(principal, "runs", "runs", url));
       const repository = await repositoryFor(principal, "runs", url);
       const filter = Object.fromEntries(["workflow", "branch", "event"].map((k) => [k, url.searchParams.get(k)?.trim() || undefined]));
       const limit = limitParam(url, RUNS_LIMIT, 100);
       const checkedAt = new Date(now()).toISOString();
       const runs = await fromGitHub("workflow runs", () => github.listRuns(repository, { ...filter, limit }));
-      const answer = { repository, checkedAt, runs: runs.map((r) => runView(r, repository)) };
-      // Only the plain list is what the page opens on.
-      if (url.searchParams.size === 1) store.remember(source, "runs", repository, answer);
-      return json(answer);
+      return json({ repository, checkedAt, runs: runs.map((r) => runView(r, repository)) });
     }
 
     if (resource === "runs" && parts.length === 2 && method === "GET") {
@@ -1274,7 +1353,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
 
     const rebuild = rawId === "rebuild" && parts.length === 2 && method === "POST";
     if (resource === "releases" && (rebuild || (parts.length === 1 && (method === "GET" || method === "POST")))) {
-      if (method === "GET") return json(await releaseView(await repositoryFor(principal, "release", url), url.searchParams.get("progress")));
+      // `progress` once asked for part of the view. Pages opened before that ended still send it, and get all of it.
+      if (method === "GET") return json(withPatch(await answerFor(principal, "release", "release", url)));
       authorize(principal, "release");
       const body = await readJson(req);
       const repository = await bodyRepository(principal, body);
@@ -1685,6 +1765,9 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     store,
     /** Ends open event streams, which would otherwise keep the server from stopping. */
     endStreams: () => [...streams].forEach((s) => s.end()),
-    close: () => store.close(),
+    close() {
+      for (const { timer } of settling.values()) clearTimeout(timer);
+      store.close();
+    },
   };
 }

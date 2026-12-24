@@ -164,7 +164,7 @@ export function paintKept(paint, forget) {
   }
 }
 
-/** @typedef {{ resource: string, repository?: string, id?: number, progress?: "release" | "public" | "deployment" }} Change */
+/** @typedef {{ resource: string, repository?: string, id?: number, seen?: string }} Change `seen` is a revision: an answer at least that new shows the change already. */
 let revision = "";
 let pageName = "";
 
@@ -231,7 +231,7 @@ async function retryLive() {
     connection("Reconnecting…");
     listen();
   }
-  await refresh();
+  await refresh(undefined, true);
 }
 
 function stopListening() {
@@ -317,7 +317,7 @@ addEventListener("pagehide", () => {
   refreshing = null;
   reading = full = null;
   resuming = null;
-  refreshAgain = false;
+  refreshAgain = freshAgain = false;
   queued.clear();
 });
 addEventListener("pageshow", () => {
@@ -325,7 +325,7 @@ addEventListener("pageshow", () => {
   if (departure.signal.aborted) departure = new AbortController();
 });
 
-/** @type {(changes?: Change[]) => Promise<void>} */
+/** @type {(changes?: Change[], fresh?: boolean) => Promise<void>} */
 let loadPage;
 /** @type {(() => Promise<unknown> | undefined) | undefined} */
 let paneRead;
@@ -334,21 +334,29 @@ let refreshing = /** @type {Promise<void> | null} */ (null);
 
 /** A full read subsumes queued changes. Otherwise retain every affected resource until the next read. */
 let refreshAgain = false;
+/** Whether that full read is one a person asked for. */
+let freshAgain = false;
 /** @type {Map<string, Change>} */
 const queued = new Map();
 
 let refreshError = "";
 
-/** Reload the page's lists; calls during a reload run once after it. An error stays shown until a later reload succeeds. @param {Change[]} [changes] */
-export async function refresh(changes) {
+/** Reload the page's lists; calls during a reload run once after it. An error stays shown until a later reload succeeds.
+ * @param {Change[]} [changes]
+ * @param {boolean} [fresh] A person asked: have the server read GitHub rather than answer with what it saved. */
+export async function refresh(changes, fresh = false) {
   if (refreshing) {
+    if (fresh) freshAgain = true;
     if (!changes) refreshAgain = true;
     else if (!refreshAgain) for (const change of changes) queued.set(JSON.stringify(change), change);
     return;
   }
+  // Someone who came back to the page read this before the server told of it.
+  if (!refreshError) changes = changes?.filter((c) => !c.seen || !asNewAs(full, c.seen));
+  if (changes && !changes.length) return;
   const generation = departure;
   if (!changes) reading = full = { revisions: [] };
-  const pending = loadPage(changes).then(
+  const pending = loadPage(changes, fresh).then(
     () => {
       if (generation.signal.aborted) return;
       if (refreshError && $("status").textContent === refreshError) notify("");
@@ -368,9 +376,10 @@ export async function refresh(changes) {
   refreshing = reading = null;
   if (refreshAgain || queued.size) {
     const next = refreshAgain ? undefined : [...queued.values()];
-    refreshAgain = false;
+    const asked = freshAgain;
+    refreshAgain = freshAgain = false;
     queued.clear();
-    void refresh(next);
+    void refresh(next, asked);
   }
 }
 
@@ -389,7 +398,7 @@ function resume() {
 /**
  * Fill in the shared shell and keep the page live with its own load function. Returns the data the
  * page arrived with, so its first paint needs no request.
- * @param {(changes?: Change[]) => Promise<void>} load
+ * @param {(changes?: Change[], fresh?: boolean) => Promise<void>} load
  * @param {(count: number) => void} [review]
  * @param {() => Promise<unknown> | undefined} [detailRead] Independent pane work started by the page loader.
  * @returns {any}
@@ -403,7 +412,7 @@ export function start(load, review, detailRead) {
     // Join an existing read and its queued full refresh before ending the native indicator.
     const previous = detailRead?.();
     const pending = refreshing;
-    await refresh();
+    await refresh(undefined, true);
     if (pending) {
       await pending;
       await refreshing;
@@ -442,7 +451,7 @@ const IDLE_MS = 60_000;
 const MAX_IDLE_MS = 4 * IDLE_MS;
 
 /** One timer for active steps and idle discovery. An unrelated event cannot postpone a pending poll.
- * @param {(changes?: Change[]) => Promise<boolean>} read
+ * @param {(changes?: Change[], fresh?: boolean) => Promise<boolean>} read
  */
 export function following(read) {
   /** @type {ReturnType<typeof setTimeout> | undefined} */
@@ -468,10 +477,10 @@ export function following(read) {
     }, active ? FOLLOW_MS : delay);
   }
 
-  return async (/** @type {Change[] | undefined} */ changes = undefined) => {
+  return async (/** @type {Change[] | undefined} */ changes = undefined, fresh = false) => {
     const generation = departure;
     try {
-      const next = await read(changes);
+      const next = await read(changes, fresh);
       if (generation.signal.aborted) return;
       if (next !== active) stop();
       active = next;

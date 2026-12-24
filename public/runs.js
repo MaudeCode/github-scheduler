@@ -215,8 +215,9 @@ function settle() {
 }
 
 /** Read the list again, and the chosen run. True while anything shown can still change.
- * @param {import("./lib/api.js").Change[]} [changes] */
-async function read(changes) {
+ * @param {import("./lib/api.js").Change[]} [changes]
+ * @param {boolean} [fresh] Have the server read GitHub rather than answer with what it saved. */
+async function read(changes, fresh) {
   const listed = repository;
   const current = () => listed === repository;
   const one = async (/** @type {string} */ id, replacement = false) => {
@@ -251,7 +252,7 @@ async function read(changes) {
   if (!selectionOnly) {
     // A failure for a repository the page has since left is not this page's news; that happens when the remembered
     // repository is gone and the fresh list picks another.
-    const list = await listReads.get(`/api/runs${listed ? `?${new URLSearchParams({ repository: listed })}` : ""}`).catch((err) => (current() ? Promise.reject(err) : null));
+    const list = await listReads.get(`/api/runs?${new URLSearchParams({ ...(listed && { repository: listed }), ...(fresh && { fresh: "1" }) })}`).catch((err) => (current() ? Promise.reject(err) : null));
     if (!list || !current()) return false; // Another repository was chosen while loading; that choice reloads.
     runs = list.runs;
     unavailable = list.unavailable ?? [];
