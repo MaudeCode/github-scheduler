@@ -82,7 +82,7 @@ test("a repository under a new installation is read in full", async () => {
 /** A client on its own, for what no route shows: which reads its cache still holds. */
 function client() {
   const server = (fake = FakeGitHub.start([repository]));
-  const github = new GitHubClient({ apiUrl: server.url, appId: server.appId, privateKey: server.privateKeyPem, tagSigner: null, async onWrite() {}, timeoutMs: 5000, now: Date.now, log: new Logger(() => {}) });
+  const github = new GitHubClient({ apiUrl: server.url, appId: server.appId, privateKey: server.privateKeyPem, tagSigner: null, async onWrite() {}, async onLimit() {}, timeoutMs: 5000, now: Date.now, log: new Logger(() => {}) });
   /** Read a run and return how GitHub answered each request that took. */
   const run = async (id: number) => {
     server.transfers.length = 0;

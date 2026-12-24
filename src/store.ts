@@ -305,6 +305,8 @@ const MIGRATIONS: (string | ((sql: SQL) => Promise<void>))[] = [
      number BIGINT, workflow TEXT, tag TEXT, sha TEXT, known TEXT, run_id BIGINT, html_url TEXT
    );
    CREATE UNIQUE INDEX IF NOT EXISTS starts_turn ON starts (repository) WHERE copy_id IS NOT NULL;`,
+  // Until when GitHub refuses an installation's requests, for every copy. Installation 0 is the App itself.
+  `CREATE TABLE IF NOT EXISTS rate_limits (installation BIGINT PRIMARY KEY, ends_at BIGINT NOT NULL);`,
 ];
 
 /** The number of migrations a database this release has opened has had. */
@@ -360,8 +362,8 @@ const ATTEMPT_COLUMNS = `a.id, a.occurrence_id AS "occurrenceId", a.state, a.req
   a.html_url AS "htmlUrl", a.workflow_status AS "workflowStatus", a.workflow_conclusion AS "workflowConclusion",
   a.workflow_checked_at AS "workflowCheckedAt", a.reconcile_count AS "reconcileCount", a.reconciled_at AS "reconciledAt"`;
 
-/** What a page shows of a token: itself, and its name on the schedules it created. */
-const TOKEN_AND_CREATOR: Change[] = [{ resource: "tokens" }, { resource: "schedules" }];
+/** What a page shows of a token: itself, and its name on the schedules it created. With its ID, the token's open streams end. */
+const tokenAndCreator = (id: number): Change[] => [{ resource: "tokens", id }, { resource: "schedules" }];
 
 function schedule({ creatorName, creatorRevokedAt, ...raw }: Raw): ScheduleRow {
   return {
@@ -385,8 +387,11 @@ function attempt(raw: Raw): AttemptRow {
   return { ...(raw as AttemptRow), request: JSON.parse(raw.request as string) };
 }
 
-/** `seen` is the event stream's revision after what happened: an answer whose request arrived no earlier shows it already. */
-export type Change = { resource: string; repository?: string; id?: number; seen?: string };
+/**
+ * `seen` is the event stream's revision after what happened: an answer whose request arrived no earlier shows it already.
+ * An entry with `by` is news from the copy it names for the others, and pages are not told of it.
+ */
+export type Change = { resource: string; repository?: string; id?: number; seen?: string; by?: string };
 
 /** The answers about a repository that are saved: its newest runs, and its release view. A `Change` names them the same. */
 export const SAVED_KINDS = ["runs", "release"] as const;
@@ -434,6 +439,15 @@ export class Store {
   private constructor(private readonly on: Database) {}
 
   static async open(on: Database): Promise<Store> {
+    try {
+      return await Store.ready(on);
+    } catch (err) {
+      await on.close().catch(() => {});
+      throw err;
+    }
+  }
+
+  private static async ready(on: Database): Promise<Store> {
     await on.open();
     await on.transaction(async (sql) => {
       await migrate(on, sql);
@@ -447,6 +461,19 @@ export class Store {
   /** The connection to the database, for tests. */
   get db(): SQL {
     return this.on.db;
+  }
+
+  /** Whether this is the only copy there can be. */
+  get alone(): boolean {
+    return this.on.alone;
+  }
+
+  /** Call `heard` when another copy has added to the change log, with its newest entry, or without when some of that may have gone unheard. */
+  listen(heard: (revision?: number) => void): Promise<void> {
+    return this.on.listen((message) => {
+      const [revision, copy] = message?.split(" ") ?? [];
+      if (copy !== this.copy) heard(revision === undefined ? undefined : Number(revision));
+    });
   }
 
   /** This copy is gone from here on, and another need not wait to take over. If the database can't be told, it finds out in time. */
@@ -518,6 +545,7 @@ export class Store {
     const { revision } = (await this.get("UPDATE change_counter SET revision = revision + ? RETURNING revision", entries.length)) as { revision: number };
     for (const [i, entry] of entries.entries()) await this.run("INSERT INTO changes (revision, change) VALUES (?, ?)", revision - entries.length + 1 + i, entry);
     await this.run("DELETE FROM changes WHERE revision <= ?", revision - CHANGES_KEPT);
+    await this.on.ring(this.transaction.getStore()!.sql, `${revision} ${this.copy}`);
   }
 
   /** Log something that happened without a write that says so, such as a delivery or a run's progress. */
@@ -530,10 +558,10 @@ export class Store {
     return ((await this.get("SELECT revision FROM change_counter")) as { revision: number }).revision;
   }
 
-  /** The log's entries after `since` up to `through`, each once; null when it does not have them all, or never had that `since`. */
+  /** The log's entries after `since` up to `through`, oldest first and each once; null when it does not have them all, or never had that `since`. */
   async changesBetween(since: number, through: number): Promise<Change[] | null> {
     if (since === through) return [];
-    const rows = await this.all("SELECT change FROM changes WHERE revision > ? AND revision <= ?", since, through);
+    const rows = await this.all("SELECT change FROM changes WHERE revision > ? AND revision <= ? ORDER BY revision", since, through);
     return rows.length === through - since ? [...new Set(rows.map((r) => r.change as string))].map((change) => JSON.parse(change)) : null;
   }
 
@@ -630,6 +658,17 @@ export class Store {
   }
 
   // GitHub usage
+
+  /** GitHub refuses an installation's requests until `endsAt`. The latest such time stands. */
+  async limit(installation: number, endsAt: number): Promise<void> {
+    await this.write([{ resource: "limits", by: this.copy }], `INSERT INTO rate_limits (installation, ends_at) VALUES (?, ?)
+      ON CONFLICT (installation) DO UPDATE SET ends_at = excluded.ends_at WHERE rate_limits.ends_at < excluded.ends_at`, installation, endsAt);
+  }
+
+  /** The limits in effect. */
+  async limits(now: number): Promise<{ installation: number; endsAt: number }[]> {
+    return await this.all(`SELECT installation, ends_at AS "endsAt" FROM rate_limits WHERE ends_at > ?`, now) as { installation: number; endsAt: number }[];
+  }
 
   /** Add counts to their hours' totals, and drop the hours before `keepSince`. */
   async addUsage(rows: Iterable<UsageRow>, keepSince: number): Promise<void> {
@@ -739,14 +778,14 @@ export class Store {
   }
 
   async updateToken(id: number, f: TokenFields): Promise<void> {
-    await this.write(TOKEN_AND_CREATOR,
+    await this.write(tokenAndCreator(id),
       "UPDATE api_tokens SET name = ?, permissions = ?, repositories = ?, limits = ? WHERE id = ? AND revoked_at IS NULL",
       f.name, JSON.stringify(f.permissions), f.repositories && JSON.stringify(f.repositories), JSON.stringify(f.limits), id,
     );
   }
 
   async setTokenHash(id: number, hash: string): Promise<void> {
-    await this.write([{ resource: "tokens" }], "UPDATE api_tokens SET token_hash = ? WHERE id = ? AND revoked_at IS NULL", hash, id);
+    await this.write([{ resource: "tokens", id }], "UPDATE api_tokens SET token_hash = ? WHERE id = ? AND revoked_at IS NULL", hash, id);
   }
 
   /**
@@ -779,6 +818,7 @@ export class Store {
    */
   async markSaved(source: string, kinds: SavedKind[], repository: string, now: number): Promise<void> {
     await this.locked(async () => {
+      this.changed(...kinds.map((resource) => ({ resource, repository, by: this.copy })));
       if (kinds.includes("release")) await this.run(`INSERT INTO page_snapshots (kind, repository, source, answer)
         SELECT 'release', repository, ?, ? FROM release_repositories WHERE repository = ? ON CONFLICT DO NOTHING`, source, UNREAD, repository);
       await this.run(`UPDATE page_snapshots SET marked_at = ${this.on.greatest}(?, checked_at, marked_at + 1) WHERE repository = ? AND kind IN (SELECT value FROM ${this.on.entries("?")})`, now, repository, JSON.stringify(kinds));
@@ -939,11 +979,11 @@ export class Store {
   }
 
   async recordDelivery(event: string, repository: string | null, now: number): Promise<void> {
-    await this.write([{ resource: "webhook" }], "UPDATE webhook SET delivered_at = ?, event = ?, repository = ?", now, event, repository);
+    await this.write([{ resource: "webhook" }, ...(repository ? [{ resource: "reads", repository, by: this.copy }] : [])], "UPDATE webhook SET delivered_at = ?, event = ?, repository = ?", now, event, repository);
   }
 
   async revokeToken(id: number, now: number): Promise<boolean> {
-    return (await this.write(TOKEN_AND_CREATOR, "UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", now, id)) === 1;
+    return (await this.write(tokenAndCreator(id), "UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", now, id)) === 1;
   }
 
   /** Record a use, unless one was recorded within the interval. Most uses were, and then nothing waits for the write lock. */

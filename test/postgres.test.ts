@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConfigError, loadConfig } from "../src/config";
 import { TAG_LAST_RELEASE } from "../src/fake-github";
-import { MINUTE, OPERATOR_TOKEN, POSTGRES, REPOS, emptyDatabase, harness, type Harness } from "./harness";
+import { MINUTE, OPERATOR_TOKEN, POSTGRES, REPOS, deliver, emptyDatabase, harness, type Harness } from "./harness";
 
 let h: Harness | undefined;
 const after: (() => unknown)[] = [];
@@ -43,13 +43,17 @@ async function between(url: string) {
   type Link = { up?: Socket; early: Buffer[] };
   const links = new Set<Socket<Link>>();
   let silent = false;
+  let deaf = false;
+  const kept = Promise.withResolvers<void>();
+  /** A NotificationResponse. One sent to an idle connection comes by itself. */
+  const unasked = (bytes: Buffer) => deaf && bytes[0] === "A".charCodeAt(0);
   const listen = (port: number) => Bun.listen<Link>({
     hostname: "127.0.0.1", port, data: { early: [] },
     socket: {
       async open(down) {
         down.data = { early: [] };
         links.add(down);
-        const up = await Bun.connect({ hostname: target.hostname, port: Number(target.port || 5432), socket: { data: (_, bytes) => void (silent || down.write(bytes)), close: () => void down.end() } });
+        const up = await Bun.connect({ hostname: target.hostname, port: Number(target.port || 5432), socket: { data: (_, bytes) => void (unasked(bytes) ? kept.resolve() : silent || down.write(bytes)), close: () => void down.end() } });
         for (const bytes of down.data.early) up.write(bytes);
         down.data.up = up;
       },
@@ -75,6 +79,11 @@ async function between(url: string) {
     },
     start: () => void (listener = listen(port)),
     silence: (on: boolean) => void (silent = on),
+    /** Keep from the app what the server sends unasked, as a pooler in transaction mode does. Resolves once something was. */
+    deafen() {
+      deaf = true;
+      return kept.promise;
+    },
   };
 }
 
@@ -85,7 +94,7 @@ describe.if(Boolean(POSTGRES))("on Postgres", () => {
     after.push(drop);
     const copies = await Promise.all([h.start({ DATABASE_URL: url }), h.start({ DATABASE_URL: url })]);
     after.push(() => Promise.all(copies.map((copy) => copy.close())));
-    expect([...(await copies[0]!.store.query("SELECT version FROM migrations", []))]).toEqual([{ version: 18 }, { version: 19 }, { version: 20 }, { version: 21 }]);
+    expect([...(await copies[0]!.store.query("SELECT MIN(version) AS first, MAX(version) - MIN(version) + 1 - COUNT(*) AS missing FROM migrations", []))]).toEqual([{ first: 18, missing: 0 }]);
     await copies[0]!.store.addReleaseRepository(REPOS[0], 1);
     expect(await copies[1]!.store.listReleaseRepositories()).toEqual([REPOS[0]]);
     expect(copies[0]!.store.database).toBe(copies[1]!.store.database);
@@ -165,5 +174,213 @@ describe.if(Boolean(POSTGRES))("on Postgres", () => {
     jest.useRealTimers();
     server.silence(false);
     expect((await h.call("GET", "/api/schedules")).status).toBe(200);
+  });
+
+  test("a connection that delivers no notifications, as through a transaction-mode pooler, is refused at start", async () => {
+    h = await harness();
+    const pooler = await between(h.env.DATABASE_URL!);
+    const kept = pooler.deafen();
+    jest.useFakeTimers();
+    const started = h.start({ DATABASE_URL: pooler.url });
+    await Promise.race([kept, started]);
+    jest.advanceTimersByTime(5_000);
+    await expect(started).rejects.toThrow("LISTEN gets no notifications over this connection, as through a pooler in transaction mode. Use a pooler in session mode, or connect to Postgres directly");
+  });
+});
+
+describe.if(Boolean(POSTGRES))("two copies on one Postgres database", () => {
+  const repository = REPOS[0];
+  const RUNS = `/api/runs?repository=${repository}`;
+  const addRun = () => h!.fake.addRun({ repository, workflow: "ci.yml", event: "push", ref: "main", status: "completed", conclusion: "success", createdAt: h!.clock.now() });
+
+  async function copies(options: Parameters<typeof harness>[0] = {}) {
+    h = await harness(options);
+    return [h.at(h.app), h.at(await h.start())] as const;
+  }
+  /** Two of them, and what stands between the second and the server. */
+  async function copiesWithBetween() {
+    h = await harness();
+    const server = await between(h.env.DATABASE_URL!);
+    return [h.at(h.app), h.at(await h.start({ DATABASE_URL: server.url })), server] as const;
+  }
+  type Copy = Awaited<ReturnType<typeof copies>>[number];
+
+  /** An open page: what it is told on connecting, and then as it comes. */
+  async function open({ app }: Copy, since = "", token = OPERATOR_TOKEN) {
+    const res = await app.fetch(new Request(`http://scheduler.test/api/events?scoped=1&since=${encodeURIComponent(since)}`, { headers: { authorization: `Bearer ${token}` } }));
+    expect(res.status).toBe(200);
+    const reader = res.body!.getReader();
+    after.push(() => reader.cancel());
+    const waiting: any[] = [];
+    let buffer = "";
+    async function next(): Promise<any> {
+      while (!waiting.length) {
+        const { done, value } = await reader.read();
+        if (done) return null;
+        buffer += new TextDecoder().decode(value);
+        const events = buffer.split("\n\n");
+        buffer = events.pop()!;
+        waiting.push(...events.flatMap((event) => event.match(/^data: (.*)$/m)?.[1] ?? []).map((data) => JSON.parse(data)));
+      }
+      return waiting.shift();
+    }
+    /** Every event up to the one that tells of `resource`, which something the test does last changes. */
+    async function upTo(resource: string) {
+      const events = [];
+      do events.push(await next());
+      while (!events.at(-1).changes.some((c: { resource: string }) => c.resource === resource));
+      return events;
+    }
+    return { next, upTo };
+  }
+  const told = (events: any[], resource: string) => events.flatMap((e) => e.changes).filter((c) => c.resource === resource);
+  /** A change through a copy that nothing else in a test makes. */
+  const last = ({ call }: Copy) => call("POST", "/api/tokens", { name: "last", repositories: null });
+
+  test("a delivery to one has a page on the other told once", async () => {
+    const [a, b] = await copies();
+    const { secret } = (await a.call("POST", "/api/webhook")).body;
+    const page = await open(b);
+    await page.next();
+    const run = addRun();
+    expect((await deliver(a, secret, "workflow_run", { repository: { full_name: repository }, workflow_run: { id: run.id } })).status).toBe(204);
+    await a.app.drain();
+    await last(a);
+    expect(told(await page.upTo("tokens"), "runs")).toEqual([{ resource: "runs", repository, id: run.id, seen: expect.any(String) }]);
+    expect((await b.call("GET", RUNS)).body.runs).toHaveLength(1);
+  });
+
+  test("after a delivery to one no read on the other answers with what was before it, though no notification came", async () => {
+    const [a, b, server] = await copiesWithBetween();
+    const { secret } = (await a.call("POST", "/api/webhook")).body;
+    server.deafen();
+    const hold = h!.fake.holdNext(`/repos/${repository}/actions/runs`);
+    const old = b.call("GET", RUNS);
+    await hold.captured;
+    addRun();
+    await deliver(a, secret, "workflow_run", { repository: { full_name: repository }, workflow_run: {} });
+    expect((await b.call("GET", RUNS)).body.runs).toHaveLength(1);
+    hold.release();
+    await old;
+    expect((await b.call("GET", RUNS)).body.runs).toHaveLength(1);
+  });
+
+  test("a read under way on one when the other hears of a change is not saved as current, even by a clock that is ahead", async () => {
+    const [a, b] = await copies();
+    const { secret } = (await a.call("POST", "/api/webhook")).body;
+    const hold = h!.fake.holdNext(`/repos/${repository}/actions/runs`);
+    h!.clock.advance(MINUTE);
+    const old = b.call("GET", RUNS);
+    await hold.captured;
+    h!.clock.advance(-MINUTE);
+    addRun();
+    await deliver(a, secret, "workflow_run", { repository: { full_name: repository }, workflow_run: {} });
+    hold.release();
+    await old;
+    h!.clock.advance(MINUTE);
+    expect((await b.call("GET", RUNS)).body.runs).toHaveLength(1);
+  });
+
+  test("a repository the App was added to is known to both once one hears of it", async () => {
+    const [a, b] = await copies();
+    const { secret } = (await a.call("POST", "/api/webhook")).body;
+    const known = async () => (await b.call("GET", "/api/meta")).body.repositories;
+    expect(await known()).toEqual(REPOS);
+    h!.fake.install("example-org/added");
+    await deliver(a, secret, "installation_repositories", { action: "added" });
+    expect(await known()).toContain("example-org/added");
+  });
+
+  test("a run started through one that GitHub does not list yet has the other ask again soon", async () => {
+    const [a, b] = await copies();
+    const { id } = await h!.createSchedule();
+    h!.fake.runListLagMs = 5_000;
+    await a.call("POST", `/api/schedules/${id}/trigger`);
+    expect((await b.call("GET", RUNS)).body.runs).toHaveLength(0);
+    h!.clock.advance(15_000);
+    expect((await b.call("GET", RUNS)).body.runs).toHaveLength(1);
+  });
+
+  test("changes made through one reach a page on the other once, in the order they were made", async () => {
+    const [a, b] = await copies();
+    const page = await open(a);
+    let { revision } = await page.next();
+    const ids = [];
+    for (const name of ["One", "Two", "Three"]) ids.push((await b.call("POST", "/api/schedules", { name, repository, workflow: "nightly.yml", ref: "main", cron: "0 3 * * *", timezone: "UTC" })).body.schedule.id);
+    await last(b);
+    const events = await page.upTo("tokens");
+    expect(told(events, "schedules").map((c) => c.id)).toEqual(ids);
+    for (const event of events) {
+      expect(event.previous).toBe(revision);
+      ({ revision } = event);
+    }
+  });
+
+  test("a copy that could not listen for a while tells its pages, once and in order, what was changed meanwhile", async () => {
+    const [a, b, server] = await copiesWithBetween();
+    const page = await open(b);
+    await page.next();
+    server.stop();
+    const ids = [];
+    for (const name of ["One", "Two", "Three"]) ids.push((await h!.createSchedule({ name })).id);
+    server.start();
+    const events = await page.upTo("schedules");
+    await last(a);
+    expect(told([...events, ...(await page.upTo("tokens"))], "schedules").map((c) => c.id)).toEqual(ids);
+  });
+
+  test("a tick finds what no notification told of", async () => {
+    const [a, b] = await copies();
+    const page = await open(b);
+    await page.next();
+    await a.app.store.query(`WITH next AS (UPDATE change_counter SET revision = revision + 1 RETURNING revision) INSERT INTO changes SELECT revision, '{"resource":"webhook"}' FROM next`, []);
+    await b.app.tick();
+    expect((await page.next()).changes).toEqual([{ resource: "webhook" }]);
+  });
+
+  test("a page that moves from one to the other is told what it missed, and nothing when it missed nothing", async () => {
+    const [a, b] = await copies();
+    const { id } = await h!.createSchedule();
+    const { revision } = await (await open(a)).next();
+    expect((await (await open(b, revision)).next()).changes).toEqual([]);
+    await a.call("POST", `/api/schedules/${id}/pause`);
+    expect((await (await open(b, revision)).next()).changes).toEqual([{ resource: "schedules", id }]);
+  });
+
+  test("a transaction that is rolled back is heard of nowhere", async () => {
+    const [a, b] = await copies();
+    const page = await open(b);
+    const { revision } = await page.next();
+    const { store } = a.app;
+    await expect(store.locked(async () => {
+      await store.addReleaseRepository(repository, 1);
+      throw new Error("rolled back");
+    })).rejects.toThrow("rolled back");
+    await last(a);
+    expect(await page.next()).toMatchObject({ previous: revision, changes: [{ resource: "tokens" }] });
+  });
+
+  test("a token revoked through one loses its open stream on the other", async () => {
+    const [a, b] = await copies();
+    const { token, secret } = (await a.call("POST", "/api/tokens", { name: "agent", repositories: null, permissions: { read: "all" } })).body;
+    const stream = await open(b, "", secret);
+    await a.call("DELETE", `/api/tokens/${token.id}`);
+    while ((await stream.next()) !== null);
+  });
+
+  test("a rate limit one meets stops the other's requests for that installation until it ends, and no others", async () => {
+    const other = "other-org/tools";
+    const [a, b] = await copies({ repositories: [repository, other] });
+    const refs = async (name: string) => (await b.call("GET", `/api/refs?repository=${name}`)).status;
+    await b.call("GET", "/api/meta");
+    const { id } = await h!.createSchedule();
+    h!.fake.faults.dispatch.push({ kind: "status", status: 429, headers: { "retry-after": "120" }, body: { message: "API rate limit exceeded" } });
+    await a.call("POST", `/api/schedules/${id}/trigger`);
+    const before = h!.fake.requests.length;
+    expect(await refs(repository)).toBe(502);
+    expect(h!.fake.requests).toHaveLength(before);
+    expect(await refs(other)).toBe(200);
+    h!.clock.advance(2 * MINUTE);
+    expect(await refs(repository)).toBe(200);
   });
 });

@@ -115,6 +115,8 @@ const UNRELEASED_SHOWN = 20;
 /** How many of an environment's newest successful runs are asked whether they deployed. One is, unless they skipped for want of credentials. */
 // ponytail: a commit deployed before that many skipped runs shows as not deployed; deploying it again shows it.
 const DEPLOYED_LOOKBACK = 10;
+/** Names in the change log that Pipeline itself wrote to a repository, for the other copies. */
+const WRITTEN = "written";
 const SCHEDULER: Principal = { kind: "operator", via: "scheduler" };
 const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 /** A schedule's fields, for comparing with a validated body. */
@@ -225,12 +227,22 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
       writtenAt.set(repository.toLowerCase(), now());
       // What GitHub did stands whether or not this can be noted, and its answer must reach whoever asked for it.
       try {
+        await store.record([{ resource: WRITTEN, repository, by: store.copy }]);
         await markEverything(repository);
       } catch (err) {
         log.error("Marking saved answers failed", { error: err, repository });
       }
     },
+    async onLimit(installation, endsAt) {
+      try {
+        await store.limit(installation, endsAt);
+      } catch (err) {
+        log.error("Saving a GitHub rate limit failed", { error: err, installation });
+      }
+    },
   });
+  const heedLimits = async () => (await store.limits(now())).forEach((l) => github.block(l.installation, l.endsAt));
+  await heedLimits();
   const scheduler = new Scheduler(store, github, now, log);
   const oidc = config.oidc && new Oidc(config.oidc, config.cookieSecure, now, log, store);
   const auth = new Auth(config.operatorToken, config.cookieSecure, now, store, config.sessionMs, oidc ? (...args) => oidc.recheck(...args) : undefined);
@@ -302,6 +314,15 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
   const overtaken = new WeakSet<Promise<Answer>>();
   const readKey = (kind: SavedKind, repository: string) => `${kind} ${repository.toLowerCase()}`;
 
+  /** From here on, whoever wants an answer of this kind about the repository, or without them any answer, has GitHub asked anew. */
+  function detach(kind?: SavedKind, repository?: string): void {
+    for (const [key, read] of reads) {
+      if (kind && repository && key !== readKey(kind, repository)) continue;
+      overtaken.add(read);
+      reads.delete(key);
+    }
+  }
+
   /** What is saved while it is current. Deliveries that are working say when it no longer is, so it then stands for longer. */
   const currentAnswer = async (kind: SavedKind, repository: string) => await store.currentAnswer(source, kind, repository, now(), (await webhooksWork()) ? WEBHOOK_ANSWER_MS : IDLE_ANSWER_MS) as Answer | null;
 
@@ -312,15 +333,19 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
   async function answerAbout(kind: SavedKind, repository: string, fresh = false): Promise<Answer> {
     const key = readKey(kind, repository);
     if (!fresh) {
+      // One that ends while the saved answer is asked for can be too late for that and gone from `reads`.
+      const before = reads.get(key);
       const saved = await currentAnswer(kind, repository);
       if (saved) return saved;
-      const reading = reads.get(key);
-      if (reading) return reading;
+      const reading = reads.get(key) ?? before;
+      if (reading && !overtaken.has(reading)) return reading;
     }
     // The read is known from here on, so a change that comes even before it has its time overtakes it.
     const readAndSave = async (): Promise<Answer> => {
       const checkedAt = new Date(await store.readStart(kind, repository, now())).toISOString();
       const { active, settling, ...answer } = kind === "runs" ? await readRuns(repository, checkedAt) : await readRelease(repository, checkedAt);
+      // Another copy's news of a change overtakes this read too, and may not have been heard yet.
+      if (!store.alone) await publish();
       const started = now() - (writtenAt.get(repository.toLowerCase()) ?? -Infinity) < START_SHOWS_MS;
       await store.remember(source, kind, repository, answer, { active: active || started, outdated: settling || overtaken.has(read) });
       return answer;
@@ -912,6 +937,8 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
 
   function tick(): Promise<void> {
     const ticking = (async () => {
+      // For what was not heard of, and first, so that a rate limit another copy met holds here too.
+      await publish().catch((err) => log.error("Reading the change log failed", { error: err }));
       try {
         // A copy that can't renew does no background work, and still dispatches what is due.
         const leads = await renew().catch((err) => {
@@ -1105,7 +1132,7 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
   }
 
   // Only an operator opting into scoped changes receives record identifiers. Other clients keep the numeric event.
-  type Stream = { tokenId: number | null; change(scoped: string): void; end(): void };
+  type Stream = { tokenId: number | null; /** `news` is false when nothing changed that a page shows. */ change(scoped: string, news: boolean): void; end(): void };
   const streams = new Set<Stream>();
   /** Whether the server is stopping, so a stream still being let in ends too. */
   let ended = false;
@@ -1126,32 +1153,69 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
     return turn;
   }
 
-  /** Tell open pages of what was logged since they were last told, by any process, and of `extra`, which goes in the log first. */
-  async function publish(extra: Change[] = []): Promise<void> {
+  /**
+   * Act on what another copy logged for the others, as if it had happened here. What GitHub was asked about its
+   * repository can be out of date, and so is the saved answer it names.
+   */
+  async function hear({ resource, repository, by }: Change): Promise<void> {
+    if (!by || by === store.copy) return;
+    if (resource === "limits") await heedLimits();
+    if (resource === "installed") github.invalidateInstalled();
+    if (!repository) return;
+    github.invalidateReads(repository);
+    if (resource === WRITTEN) writtenAt.set(repository.toLowerCase(), now());
+    const kind = SAVED_KINDS.find((k) => k === resource);
+    if (kind) detach(kind, repository);
+  }
+
+  /** The log no longer has all that happened, so anything may have. */
+  async function missedAll(): Promise<void> {
+    github.invalidateReads();
+    github.invalidateInstalled();
+    detach();
+    await heedLimits();
+    endTokenStreams();
+  }
+
+  /** What of the log pages are told. */
+  const forPages = (changes: Change[] | null) => changes && changes.filter((c) => !c.by);
+
+  /**
+   * Hear what was logged since this was last done, by any copy, and tell open pages of it. `extra` goes in the log
+   * first. With `upTo`, only if that entry has not been heard yet.
+   */
+  async function publish(extra: Change[] = [], upTo = Infinity): Promise<void> {
     await store.record(extra);
     await inStep(async () => {
+      if (published >= upTo) return;
       const newest = await store.revision();
       if (newest === published) return;
-      const changes = await store.changesBetween(published, newest);
+      const logged = await store.changesBetween(published, newest);
+      if (!logged) await missedAll();
+      for (const change of logged ?? []) {
+        await hear(change);
+        if (change.resource === "tokens" && change.id !== undefined) endTokenStreams(change.id);
+      }
+      const changes = forPages(logged);
       const review = !changes || changes.some((c) => c.resource === "attempts" || c.resource === "schedules") ? await reviewBadge() : null;
       const webhooks = await webhooksWork();
       const previous = revision();
       published = newest;
       // Without `changes`, the log no longer had them all, and a page reads everything.
       const scoped = JSON.stringify({ previous, revision: revision(), ...(changes && { changes }), webhooks, ...review });
-      for (const stream of streams) stream.change(scoped);
+      for (const stream of streams) stream.change(scoped, !changes || changes.length > 0);
     });
   }
 
   /** The App was added to repositories or left some, so the run list across all of them covers others than it did. */
   async function installedChanged(): Promise<void> {
     github.invalidateInstalled();
-    await publish([{ resource: "runs" }]);
+    await publish([{ resource: "runs" }, { resource: "installed", by: store.copy }]);
   }
 
-  /** A stream outlives the request that authorized it, so changing a token ends its streams; a client that reconnects is judged anew. */
-  function endTokenStreams(tokenId: number): void {
-    for (const s of streams) if (s.tokenId === tokenId) s.end();
+  /** A stream outlives the request that authorized it, so changing a token, or any, ends its streams; a client that reconnects is judged anew. */
+  function endTokenStreams(tokenId?: number): void {
+    for (const s of streams) if (s.tokenId !== null && (tokenId === undefined || s.tokenId === tokenId)) s.end();
   }
 
   async function events(req: Request, principal: Principal): Promise<Response> {
@@ -1161,7 +1225,7 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
     const since = entryOf(req.headers.get("last-event-id") ?? url.searchParams.get("since"));
     let stream: Stream;
     const body = await inStep(async () => {
-      const changes = scoped && since !== null ? await store.changesBetween(since, published) : null;
+      const changes = forPages(scoped && since !== null ? await store.changesBetween(since, published) : null);
       const sync = scoped && { revision: revision(), ...(changes && { changes }), webhooks: await webhooksWork(), ...(await reviewBadge()) };
       return new ReadableStream<Uint8Array>({
         start(controller) {
@@ -1176,7 +1240,9 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
           const heartbeat = setInterval(() => send(": ping\n\n"), HEARTBEAT_MS);
           stream = {
             tokenId: principal.kind === "token" ? principal.token.id : null,
-            change: (data) => send(event("change", scoped ? data : published)),
+            change: (data, news) => {
+              if (scoped || news) send(event("change", scoped ? data : published));
+            },
             end: () => {
               clearInterval(heartbeat);
               if (!streams.delete(stream)) return;
@@ -1236,12 +1302,7 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
   /** Something changed in a repository. What is saved of it no longer stands, and is read again once it goes quiet. Give what it returns the revision pages were then told, for `seen`. */
   async function markChanged(repository: string, changes: Change[]): Promise<(seen: string) => void> {
     const kinds = SAVED_KINDS.filter((kind) => changes.some((c) => c.resource === kind));
-    for (const kind of kinds) {
-      const key = readKey(kind, repository);
-      const read = reads.get(key);
-      if (read) overtaken.add(read);
-      reads.delete(key);
-    }
+    for (const kind of kinds) detach(kind, repository);
     await store.markSaved(source, kinds, repository, now());
     const key = repository.toLowerCase();
     const entry: Settling = settling.get(key) ?? { repository, changes: new Map(), since: performance.now() };
@@ -1271,10 +1332,9 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
 
   /** Queue what is still marked: by a process that stopped, or after a re-read that failed. */
   async function rereadMarked(): Promise<void> {
-    if (github.limited) return;
     for (const { repository } of await store.markedAnswers(source)) {
       const key = repository.toLowerCase();
-      if (settling.has(key) || due.has(key) || now() < (failing.get(key) ?? 0)) continue;
+      if (settling.has(key) || due.has(key) || now() < (failing.get(key) ?? 0) || github.limited(repository)) continue;
       due.set(key, { repository, changes: new Map() });
     }
     if (due.size) work();
@@ -1304,9 +1364,8 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
       const attempt = await store.openRun(repository, id);
       const deployment = attempt ? null : await store.openDeployment(repository, id);
       if (!attempt && !deployment) continue;
-      const proceed = attempt ? await scheduler.checkRun(attempt) : await scheduler.checkDeployment(deployment!);
+      await (attempt ? scheduler.checkRun(attempt) : scheduler.checkDeployment(deployment!));
       await publish();
-      if (!proceed) return pendingRuns.clear();
     }
   }
 
@@ -1316,7 +1375,7 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
    */
   async function reread(key: string, { repository, changes, seen }: Reread): Promise<void> {
     const leads = await store.leads();
-    if (leads && github.limited) return;
+    if (leads && github.limited(repository)) return;
     // One the App has left can't be read, and its mark would have it tried for good.
     if (leads && (await github.canonicalRepository(repository).catch(() => repository)) === null) return store.unmark(repository);
     const marked = leads ? (await store.markedAnswers(source)).filter((m) => m.repository.toLowerCase() === key) : [];
@@ -1351,7 +1410,8 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
   async function catchUp(): Promise<void> {
     const hook = await store.getWebhook();
     const due = hook && (!hook.caughtUp || !hook.catchUp || Math.abs(now() - hook.catchUp.at) >= DELIVERIES_EVERY_MS);
-    if (!due || catching || github.limited) return;
+    // What it finds can be about any repository, so it waits while any is limited.
+    if (!due || catching || github.limited()) return;
     try {
       await (catching = github.countAs("webhook", () => findMissed(hook)));
     } catch (err) {
@@ -1764,12 +1824,10 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
         const v = await validateTokenBody(req, await tokenOr404(tokenId));
         if (!v.ok) return json({ error: "Invalid token", fields: v.errors }, 400);
         await store.updateToken(tokenId, v.value);
-        endTokenStreams(tokenId);
         return json({ token: tokenView(await tokenOr404(tokenId)) });
       }
       if (method === "DELETE") {
         if (!(await store.revokeToken(tokenId, now()))) throw new HttpError(404, { error: "Token not found" });
-        endTokenStreams(tokenId);
         return new Response(null, { status: 204 });
       }
     }
@@ -1779,7 +1837,6 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
       await tokenOr404(tokenId);
       const { secret, hash } = mintTokenSecret();
       await store.setTokenHash(tokenId, hash);
-      endTokenStreams(tokenId);
       return json({ token: tokenView(await tokenOr404(tokenId)), secret });
     }
 
@@ -1905,6 +1962,8 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
       return mcp(req);
     }
     if (path.startsWith("/api/")) {
+      // What another copy heard of before this request holds for its answer, however late the news of it is.
+      if (method === "GET" && !store.alone) await publish();
       const principal = await auth.authenticate(req);
       if (!principal) return json({ error: "Authentication required" }, 401, { "WWW-Authenticate": "Bearer" });
       // Browsers cannot send a cross-site JSON request without a CORS preflight, which this server never grants.
@@ -1974,6 +2033,8 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
     return res;
   }
   const mcp = createMcp(respond, config.version, log, TOKEN_ROUTES);
+  await store.listen((revision) => void publish([], revision).catch((err) => log.error("Reading the change log failed", { error: err })));
+  await publish();
 
   async function fetch(req: Request): Promise<Response> {
     const started = performance.now();

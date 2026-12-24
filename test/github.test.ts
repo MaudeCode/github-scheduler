@@ -126,6 +126,22 @@ test("a rate limit hit while refreshing the repository list holds back dispatche
   expect(h.fake.dispatchRequests).toHaveLength(1);
 });
 
+test("a rate limit holds after a restart, for its own installation alone", async () => {
+  const other = "other-org/tools";
+  h = await harness({ repositories: [REPOS[0], other] });
+  const s = await h.createSchedule();
+  h.fake.faults.dispatch.push({ kind: "status", status: 429, headers: { "retry-after": "120" }, body: { message: "API rate limit exceeded" } });
+  await h.call("POST", `/api/schedules/${s.id}/trigger`);
+  await h.restart(); // which knows of no repository yet, and can't ask about this installation's
+  const status = async (repository: string) => (await h.call("GET", `/api/refs?repository=${repository}`)).status;
+  expect([await status(REPOS[0]), await status(other)]).toEqual([503, 200]);
+  h.clock.advance(1_000); // two at one instant are one
+  const { latestAttempt } = (await h.call("POST", `/api/schedules/${s.id}/trigger`)).body.occurrence;
+  expect(latestAttempt.dispatch.state).toBe("rate_limited"); // not "rejected", as for a repository the App is not on
+  h.clock.advance(2 * MINUTE);
+  expect(await status(REPOS[0])).toBe(200);
+});
+
 test("an unreadable Retry-After waits the default minute, and the rate-limit block still holds", async () => {
   h = await harness();
   const list = () => h.call("GET", `/api/workflows?repository=${REPOS[0]}`);

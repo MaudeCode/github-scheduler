@@ -79,8 +79,8 @@ export async function harness(opts: { start?: string; realTime?: boolean; reposi
   let app = await start();
   if (opts.demo) await seedDemo(app, fake, now());
 
-  async function call(method: string, path: string, body?: unknown, headers: Record<string, string> = {}) {
-    const res = await app.fetch(
+  const caller = (to: () => App) => async (method: string, path: string, body?: unknown, headers: Record<string, string> = {}) => {
+    const res = await to().fetch(
       new Request(`http://scheduler.test${path}`, {
         method,
         headers: { authorization: `Bearer ${OPERATOR_TOKEN}`, "content-type": "application/json", ...headers },
@@ -89,7 +89,8 @@ export async function harness(opts: { start?: string; realTime?: boolean; reposi
     );
     const text = await res.text();
     return { status: res.status, headers: res.headers, text, body: text && res.headers.get("content-type")?.includes("json") ? JSON.parse(text) : null };
-  }
+  };
+  const call = caller(() => app);
 
   return {
     clock,
@@ -109,6 +110,8 @@ export async function harness(opts: { start?: string; realTime?: boolean; reposi
       return app;
     },
     call,
+    /** One of several apps on the database, to call and deliver to. */
+    at: (copy: App) => ({ app: copy, call: caller(() => copy) }),
     /** Run SQL on the app's database as it stands, while the app has nothing of its own running. */
     sql: async (text: string, ...values: unknown[]): Promise<any[]> => [...(await app.store.query(text, values))],
     /** Differs once anything has been written to the database, but for a copy saying that it is there. */

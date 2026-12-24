@@ -37,6 +37,10 @@ export interface Database {
   statement(text: string, values: unknown[]): Promise<Rows>;
   /** Run `work` in a transaction that is the only one writing. While `opening` it waits for as long as it takes. */
   transaction<T>(work: (sql: SQL) => Promise<T>, opening?: boolean): Promise<T>;
+  /** Have every copy that listens hear `message` once the transaction `sql` is commits. */
+  ring(sql: SQL, message: string): Promise<void>;
+  /** Call `heard` with each message, and without one when some may have gone unheard: as it starts to listen, and again after losing its connection. */
+  listen(heard: (message?: string) => void): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -93,12 +97,17 @@ export function sqlite(path: string): Database {
     send,
     statement: (text, values) => inTurn(() => send(db, text, values)),
     transaction: (work) => inTurn(() => db.begin("immediate", work)),
+    ring: async () => {},
+    listen: async () => {},
     close: () => inTurn(() => db.close()),
   };
 }
 
-/** Connections one process opens at most, whatever they are for. */
-const CONNECTIONS = 4;
+/** Connections one process opens at most: these for queries, and one that listens. */
+const CONNECTIONS = 3;
+/** What the copies ring and listen on. The change log says what the ring was about. */
+const CHANNEL = "pipeline_changes";
+const UNHEARD = "LISTEN gets no notifications over this connection, as through a pooler in transaction mode. Use a pooler in session mode, or connect to Postgres directly";
 /** How long a statement or transaction may take. Past that the connection is taken for dead: a host that is gone says nothing. */
 const ANSWER_MS = 15_000;
 const OLDEST_POSTGRES = 16;
@@ -141,8 +150,10 @@ function gate(size: number) {
 
 export function postgres(url: string): Database {
   // Bun gives a 64-bit integer as text unless asked for a BigInt, which `send` makes the number SQLite gives.
-  const connect = () => new SQL(url, { adapter: "postgres", max: CONNECTIONS, connectionTimeout: WAIT_MS / 1000, bigint: true });
+  const connect = (max = CONNECTIONS) => new SQL(url, { adapter: "postgres", max, connectionTimeout: WAIT_MS / 1000, bigint: true });
   let db = connect();
+  /** Listens, on a connection of its own that Bun opens again whenever it is lost. */
+  const bell = connect(1);
   const connection = gate(CONNECTIONS);
   /** Transactions wait for each other here, so that those waiting for the lock do not hold every connection. */
   const writer = gate(1);
@@ -175,6 +186,21 @@ export function postgres(url: string): Database {
     return rows;
   }
 
+  /** Refuse a connection that takes a LISTEN and then delivers nothing: only a ring that arrives tells. */
+  async function hears(): Promise<void> {
+    const { promise: answer, resolve } = Promise.withResolvers<boolean>();
+    const timer = setTimeout(() => resolve(false), WAIT_MS);
+    const channel = `${CHANNEL}_${crypto.randomUUID()}`;
+    try {
+      const listening = bell.listen(channel, () => resolve(true));
+      const rung = listening.then(() => connected(() => db.notify(channel))).then(() => answer);
+      if (!(await Promise.race([rung, answer]))) throw new Error(UNHEARD);
+      await (await listening).unlisten();
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   return {
     get db() {
       return db;
@@ -189,6 +215,7 @@ export function postgres(url: string): Database {
       const [row] = await connected(() => send(db, "SHOW server_version"), true);
       const version = String(row!.server_version);
       if (parseInt(version) < OLDEST_POSTGRES) throw new Error(`Postgres ${OLDEST_POSTGRES} or later is needed, and this is ${version}`);
+      await hears();
     },
     async version(sql) {
       await send(sql, "CREATE TABLE IF NOT EXISTS migrations (version BIGINT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())");
@@ -203,7 +230,12 @@ export function postgres(url: string): Database {
       await sql.unsafe(`${limits} SELECT pg_advisory_xact_lock(${LOCK})`);
       return work(sql);
     }), opening)),
-    close: () => db.close({ timeout: WAIT_MS / 1000 }),
+    ring: async (sql, message) => void (await send(sql, "SELECT pg_notify(?, ?)", [CHANNEL, message])),
+    listen: async (heard) => void (await bell.listen(CHANNEL, heard, () => heard())),
+    async close() {
+      await bell.close({ timeout: 0 });
+      await db.close({ timeout: WAIT_MS / 1000 });
+    },
   };
 }
 
