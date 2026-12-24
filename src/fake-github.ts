@@ -33,7 +33,9 @@ type IssuedToken = { installation: number; repositories?: string[]; permissions:
  * The repositories of the demo world, across two owners. `FakeGitHub.demo()` fills them in so every state the UI
  * shows exists somewhere: see `seedDemo`.
  */
-export const DEMO_REPOSITORIES = ["example-org/api", "example-org/web", "example-org/mobile", "acme-labs/site", "acme-labs/docs", "acme-labs/cli"];
+export const DEMO_REPOSITORIES = ["example-org/api", "example-org/web", "example-org/mobile", "acme-labs/site", "acme-labs/docs", "acme-labs/cli", "example-org/worker"];
+/** The read a release view takes a repository's version tags from. */
+export const tagList = (repository: string) => `/repos/${repository}/git/matching-refs/tags/v`;
 /** A workflow as the Actions API lists it. `content` is the file in `.github/workflows`; absent for dynamic workflows. */
 export type FakeWorkflow = { name: string; path: string; state?: string; content?: string };
 export type FakeRefs = { defaultBranch: string; branches: string[]; tags: string[] };
@@ -118,6 +120,8 @@ export class FakeGitHub {
   contentsWriteGranted = true;
   /** When set, creating a tag ref is refused with this message, as a tag ruleset would. */
   refuseRefs: string | null = null;
+  /** Paths whose every read is refused, as when a repository's access has been narrowed, until taken out again. */
+  readonly refusedReads = new Set<string>();
   /** How long a tag just created stays out of the tag list, as GitHub's list can trail a new ref. */
   tagListLagMs = 0;
   /** How long a run just dispatched stays out of the run lists, as GitHub's lists can trail a dispatch it accepted. */
@@ -189,9 +193,11 @@ export class FakeGitHub {
    * - `acme-labs/cli`: releases tag last, by dispatching its release workflow; v0.4.0 shipped, and the run for v0.5.0
    *   failed, so v0.5.0 is offered again. A commit has landed since, so two are unreleased and the failed one's is not the head.
    *   v0.4.0 has not been made public on TestFlight yet.
+   * - `example-org/worker`: v2.3.1 shipped an hour ago, but GitHub refuses to list its tags, so its releases can't be
+   *   read again and the page is left with the v2.3.0 `seedDemo` in `src/demo.ts` saved before that. Its runs are read as usual.
    */
   private seedDemo(): void {
-    const [api, web, mobile, site, docs, cli] = DEMO_REPOSITORIES as [string, string, string, string, string, string];
+    const [api, web, mobile, site, docs, cli, worker] = DEMO_REPOSITORIES as [string, string, string, string, string, string, string];
     const ago = (minutes: number) => this.now() - minutes * 60_000;
     const done = (repository: string, workflow: string, event: string, ref: string, conclusion: string, minutes: number) =>
       this.addRun({ repository, workflow, event, ref, status: "completed", conclusion, createdAt: ago(minutes) });
@@ -261,6 +267,12 @@ export class FakeGitHub {
     // The branch has moved since that attempt, so its commit is no longer the head.
     this.commit(cli, "fix: print the version with --version", ago(45));
     done(cli, "ci.yml", "push", "main", "success", 100);
+
+    headAt(worker, 60);
+    this.setRefs(worker, { defaultBranch: "main", branches: ["main"], tags: ["v2.3.0", "v2.3.1"] });
+    done(worker, "release.yml", "push", "v2.3.0", "success", 6 * 24 * 60);
+    done(worker, "release.yml", "push", "v2.3.1", "success", 60);
+    this.refusedReads.add(tagList(worker));
   }
 
   setWorkflows(repository: string, workflows: FakeWorkflow[]): void {
@@ -630,7 +642,7 @@ export class FakeGitHub {
     const reachable = this.reposOf(token.installation).includes(repository) && (!token.repositories || token.repositories.includes(repo));
     if (!reachable) return Response.json({ message: "Resource not accessible by integration" }, { status: 403 });
     const denied = () => Response.json({ message: "Resource not accessible by integration" }, { status: 403 });
-    if (rest.startsWith("actions/") && !token.permissions.actions) return denied();
+    if ((rest.startsWith("actions/") && !token.permissions.actions) || (req.method === "GET" && this.refusedReads.has(path))) return denied();
     const refs = this.refs.get(repository) ?? { defaultBranch: "main", branches: ["main"], tags: [] };
     const workflows = this.workflows.get(repository) ?? [];
     const blobSha = (content: string) => createHash("sha1").update(content).digest("hex");

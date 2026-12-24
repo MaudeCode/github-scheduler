@@ -15,6 +15,8 @@ Every piece of shared UI has one implementation. Find it here and call it; if wh
 | Status badge, tone dot (a turning ring while something runs) | `badge`, `toneDot` | `ui/elements.js` |
 | Link that leaves the site, "Open on GitHub" | `externalLink`, `githubLink` | `ui/elements.js` |
 | Relative time that stays current; the same in a few characters, past ("11m") and to come ("in 12h"); a running time that counts up each second | `relativeEl`, `agoEl`, `untilEl`, `durationEl` | `ui/elements.js` |
+| How old the answer on screen is ("Checking…", "Checked 4 minutes ago"), and the warning on a row that could not be read again | `showChecked`, `staleMark` | `ui/checked.js` |
+| A small icon in a row that says something about it, in the accent or a tone | `markEl` | `ui/elements.js` |
 | Copy a field's value to the clipboard | `copyValue` | `ui/elements.js` |
 | Stable list membership and per-row updates | `keyedList`, `updateRows` | `ui/list.js` |
 | Placeholder bar while loading | `bone` | `ui/elements.js` |
@@ -92,10 +94,12 @@ A plain page is at most 1040 px wide and what a detail pane holds at most 760 px
 - **Filters**: every list has one small filter button (`listFilters`) beside its heading, against the page's primary action when it has one. It opens a panel (`.popover-panel`) of fields, a select per facet and a search box last, and opening it moves nothing. While a filter is on, the button is tinted and a row of `.filter-chips` under the heading names each one; a chip removes its filter. Filters live in the URL, so a link or a reload keeps them. A list is filtered by repository wherever its rows belong to one. The server narrows what it alone can (History by schedule, repository and outcome; Runs by repository); the rest narrows what is already on the page.
 - **Settings** is one entry in the navigation for the pages that set Scheduler up (Tokens, Webhook): a page marked `settings: true` in `PAGES` leaves the sidebar, and Settings opens the first of them and is current on each. Every settings page starts with `.subnav`, a bar of text tabs for all of them over a hairline, the current one on a grey fill; on a split page it spans both panes.
 - **Counts in the navigation**: `.nav-count` on a page's link says how many things there wait for a person (History: dispatches needing review). In the rail and the tab bar it is a mark on the icon's corner. On History the same count is a `.waiting` badge in the bar ("1 to review") that filters to what needs attention.
-- **Notification** `#status`, shown by `notify()`: a popover at the bottom centre of the screen, above the page and any open dialog, so nothing under it moves. A dot in the accent for confirmations, which go after six seconds; a red dot for errors, which stay until replaced or clicked.
+- **Notification** `#status`, shown by `notify()`: a popover at the bottom centre of the screen, above the page and any open dialog, so nothing under it moves. While it shows, a connection message moves under the page's bar, clear of the line that says how old the page is. A dot in the accent for confirmations, which go after six seconds; a red dot for errors, which stay until replaced or clicked.
 - **Loading**: `.bone` bars and `.skeleton` rows stand where content will be, at its size, and pulse gently. A region still loading is `aria-busy`. An empty state shows only once a load has said there is nothing.
 - **Transitions**: pages cross-fade over 140 ms with the sidebar held still (`@view-transition`); choosing from a pick list fades the panes, or slides the detail in and out where one pane shows at a time (`transition()`); a dialog rises into place and falls away; the sidebar eases between its widths. All are off under `prefers-reduced-motion`, and a browser without view transitions swaps at once.
 - **Relative times** are rendered by `relativeEl()` and re-rendered every minute by `tick()`, so "in 10 minutes" never goes stale between server changes. A moment that has happened never reads as still to come, whatever this device's clock says; only a time expected ahead, such as a next run, is drawn with `relativeEl(iso, true)`.
+
+- **How old an answer is** `.checked`, by `showChecked()`: one muted line of a fixed height, in the detail bar on Releases and beside the heading on Runs. It says "Checking…" while an answer from before this visit is on screen and nothing has confirmed it, then "Checked 4 minutes ago", counted from when GitHub was asked; the moment itself is its tooltip. An answer that could not be read again keeps its true age. Nothing around the line moves when it changes, it is cut short before anything else in its bar, and it is not a live region.
 
 ## Schedules page
 
@@ -108,7 +112,7 @@ A split page. The list pane holds the repository `select` (organizations as `opt
 
 ## Releases page
 
-A split page. The list pane holds the repositories the operator added (the primary action "Add" opens the `repositoryPicker` in a dialog) as a `.pick-list`: a dot in the tone of the latest release run, or of a tag-last version being released or failed, the repository name (followed by an accent calendar icon while an automatic patch release is set) with the latest version at the end of its line, and under them its owner with "n unreleased", "Up to date", or that version's state ("Releasing v1.2.3", "v1.2.3 failed") at the end. Its filters are Status, Automatic patch and search.
+A split page. The list pane holds the repositories the operator added (the primary action "Add" opens the `repositoryPicker` in a dialog) as a `.pick-list`: a dot in the tone of the latest release run, or of a tag-last version being released or failed, the repository name (followed by an accent calendar icon while an automatic patch release is set) with the latest version at the end of its line, and under them its owner with "n unreleased", "Up to date", or that version's state ("Releasing v1.2.3", "v1.2.3 failed") at the end. A row whose last refresh failed keeps its version, with a `--warn` triangle before it (`staleMark`) whose tooltip names the cause and how old the row is; the next good read removes it. Its filters are Status, Automatic patch and search.
 
 The detail pane has the order of a schedule's, top to bottom:
 

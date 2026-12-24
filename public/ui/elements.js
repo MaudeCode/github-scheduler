@@ -41,6 +41,22 @@ export function externalLink(href, text) {
 export const badge = (badge) => el("span", badge.label, `badge tone-${badge.tone}`);
 
 /**
+ * A small icon in a row that says something about it, with its label for screen readers and as its tooltip, which
+ * `tick()` keeps current with any time in it. In the accent, or in a tone.
+ * @param {string} icon a symbol in icons.svg @param {string | (Node | string)[]} label @param {string} [tone]
+ */
+export function markEl(icon, label, tone) {
+  const mark = el("span", undefined, tone ? `mark tone-${tone}` : "mark");
+  const svg = svgIcon(icon);
+  svg.classList.add("i");
+  const text = el("span", undefined, "sr-only");
+  text.append(...[label].flat());
+  mark.append(svg, text);
+  mark.title = text.textContent ?? "";
+  return mark;
+}
+
+/**
  * An element showing how far `iso` is from now, kept current by `tick()`. A moment that has happened never reads as
  * still to come; pass `upcoming` for one that is expected ahead, such as a next run.
  * @param {string} iso @param {boolean} [upcoming]
@@ -110,6 +126,7 @@ export function tick() {
     for (const node of document.querySelectorAll("[data-rel]")) node.textContent = relative(/** @type {HTMLElement} */ (node).dataset.rel ?? null, "upcoming" in /** @type {HTMLElement} */ (node).dataset);
     for (const node of document.querySelectorAll("[data-ago]")) node.textContent = ago(/** @type {HTMLElement} */ (node).dataset.ago ?? "");
     for (const node of document.querySelectorAll("[data-until]")) node.textContent = until(/** @type {HTMLElement} */ (node).dataset.until ?? "");
+    for (const node of document.querySelectorAll(".mark")) /** @type {HTMLElement} */ (node).title = node.textContent ?? "";
   }
 
   /** @param {ParentNode} root */

@@ -1,6 +1,7 @@
 // @ts-check
 // Workflow runs of one repository, and the chosen run's jobs, steps and logs, read from GitHub through /api.
 import { installedRepositories, repositoryChoices, repositoryLink } from "./ui/repositories.js";
+import { showChecked } from "./ui/checked.js";
 import { listFilters } from "./ui/filters.js";
 import { readGroup, following, selectedRead, keepAnswer, newer, paintKept, recallAnswer, refresh, start } from "./lib/api.js";
 import { plural, when } from "./lib/format.js";
@@ -23,6 +24,9 @@ let unavailable = [];
 let runs = null;
 // A kept first paint cannot substitute for this visit's list read.
 let listCurrent = false;
+/** When the listed runs were read from GitHub, and whether this visit has yet to hear if that still stands. @type {string | undefined} */
+let checkedAt;
+let checking = true;
 /** The chosen run, or why it could not be read. Its jobs are null until they arrive. @type {{ run: any, jobs: any[] | null } | { error: string } | null} */
 let detail = null;
 let retryReason = "";
@@ -92,6 +96,7 @@ function render() {
   const shown = filtered();
   $("runs-empty").hidden = !runs || runs.length > 0;
   $("runs-none").hidden = !runs?.length || shown.length > 0;
+  showChecked($("runs-checked"), checkedAt, checking);
   $("runs-unavailable").hidden = !unavailable.length;
   $("runs-unavailable").textContent = `GitHub did not answer for ${plural(unavailable.length, "repository", "repositories")}`;
   const list = $("run-list");
@@ -252,12 +257,19 @@ async function read(changes, fresh) {
   if (!selectionOnly) {
     // A failure for a repository the page has since left is not this page's news; that happens when the remembered
     // repository is gone and the fresh list picks another.
-    const list = await listReads.get(`/api/runs?${new URLSearchParams({ ...(listed && { repository: listed }), ...(fresh && { fresh: "1" }) })}`).catch((err) => (current() ? Promise.reject(err) : null));
+    const list = await listReads.get(`/api/runs?${new URLSearchParams({ ...(listed && { repository: listed }), ...(fresh && { fresh: "1" }) })}`).catch((err) => {
+      if (!current()) return null;
+      checking = false;
+      showChecked($("runs-checked"), checkedAt, checking);
+      throw err;
+    });
     if (!list || !current()) return false; // Another repository was chosen while loading; that choice reloads.
     runs = list.runs;
     unavailable = list.unavailable ?? [];
     keepAnswer(KEPT, { ...list, repository });
     listCurrent = true;
+    ({ checkedAt } = list);
+    checking = false;
   }
   // A manual change already queued its own read. An automatic fallback does not.
   const moved = initial !== split.selected;
@@ -280,6 +292,8 @@ function setRepository(value) {
   const listed = (/** @type {any} */ k) => (k && (k.repository ?? "") === value ? k : null);
   const kept = newer(listed(recallAnswer(KEPT)), listed(first.known));
   runs = kept?.runs ?? null;
+  checkedAt = kept?.checkedAt;
+  checking = true;
   unavailable = kept?.unavailable ?? [];
 }
 
@@ -290,6 +304,7 @@ settle();
 known(split.selected);
 paintKept(split.render, () => {
   runs = null;
+  checkedAt = undefined;
   keepAnswer(KEPT, null);
 });
 void refresh();

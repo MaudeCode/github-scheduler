@@ -1,7 +1,10 @@
+import type { App } from "./app";
 import { nextOccurrence, parseCron } from "./cron";
 import { DEMO_REPOSITORIES, type FakeGitHub } from "./fake-github";
 import { randomBytes } from "node:crypto";
-import { NO_PERMISSIONS, type Permissions, type Store, type TokenLimits } from "./store";
+import { runView } from "./projection";
+import { NO_PERMISSIONS, type Permissions, type TokenLimits } from "./store";
+import { nextReleases, suggestRelease } from "./validation";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -13,13 +16,16 @@ const DAY = 24 * HOUR;
  * - Schedules: one daily, one hourly, one weekly, and one paused.
  * - History: dispatches that succeeded, one whose workflow failed, one running now, one GitHub rejected, one whose
  *   outcome is unknown and waits for review, and a skipped occurrence.
- * - Releases: five of the six demo repositories, one of them releasing tag last, one with an automatic patch release and
- *   two that deploy to staging and production.
+ * - Releases: six of the seven demo repositories, one of them releasing tag last, one with an automatic patch release,
+ *   two that deploy to staging and production, and one whose view was saved three hours ago and can't be read again.
  * - Tokens: three, with narrow, release and read-only reach; one of them created a schedule.
  * - Webhook: set up, its last delivery a job starting moments ago.
  */
-export function seedDemo(store: Store, fake: FakeGitHub, now: number): void {
+export function seedDemo({ store, source }: Pick<App, "store" | "source">, fake: FakeGitHub, now: number): void {
+  const [api, web, mobile, site, , cli, worker] = DEMO_REPOSITORIES as [string, string, string, string, string, string, string];
   if (store.listSchedules().length) {
+    // Each start is a new fake GitHub, which what was saved from the last one does not stand for.
+    saveStale();
     // The database outlives the fake GitHub, which starts empty of what it was asked to run before. The runs the
     // history points at are put back, so a link from History still opens its run after a restart.
     for (const a of store.attemptsWithRuns()) {
@@ -28,8 +34,7 @@ export function seedDemo(store: Store, fake: FakeGitHub, now: number): void {
     }
     return;
   }
-  const [api, web, mobile, site, , cli] = DEMO_REPOSITORIES as [string, string, string, string, string, string];
-  for (const r of [api, web, mobile, site, cli]) store.addReleaseRepository(r, now);
+  for (const r of [api, web, mobile, site, cli, worker]) store.addReleaseRepository(r, now);
   store.setPatchAfterDays(mobile, 80); // an app whose TestFlight builds expire after 90 days
 
   // Tokens with different reach. Their secrets are random and kept nowhere, so they show on the Tokens page but sign nothing in.
@@ -74,4 +79,22 @@ export function seedDemo(store: Store, fake: FakeGitHub, now: number): void {
   const paused = schedule("Site link check", site, "nightly.yml", "30 6 * * *");
   dispatch(paused, 10 * DAY, "success");
   store.setEnabled(paused, false, now, null, now);
+  saveStale();
+
+  /** The release view of the repository GitHub no longer answers for, from when it still did. */
+  function saveStale() {
+    const [checkedAt, releasedAt, tag] = [now - 3 * HOUR, now - 6 * DAY, "v2.3.0"];
+    const htmlUrl = `${fake.htmlBase ?? fake.url}/${worker}`;
+    const { sha, message } = fake.head(worker);
+    const id = fake.runs.find((r) => r.repository === worker && r.ref === tag)?.id ?? 0;
+    const run = { id, name: "Release", title: `Release on ${tag}`, event: "push", url: "", htmlUrl: `${htmlUrl}/actions/runs/${id}`, status: "completed", conclusion: "success", createdAt: releasedAt, updatedAt: releasedAt + 3 * MINUTE, headBranch: tag, headSha: sha, attempt: 1 };
+    const view = {
+      repository: worker, checkedAt: new Date(checkedAt).toISOString(), mode: "tag", rebuild: null, attempt: null, htmlUrl, defaultBranch: "main",
+      head: { sha, message, committedAt: new Date(releasedAt).toISOString(), url: `${htmlUrl}/commit/${sha}` },
+      latest: { tag, url: `${htmlUrl}/releases/tag/${tag}`, releasedAt: new Date(releasedAt).toISOString() },
+      unreleased: 0, commits: [], compareUrl: `${htmlUrl}/compare/${tag}...${sha}`, next: nextReleases(tag), suggested: suggestRelease(tag, []),
+      runs: [runView(run, worker)], public: null, deployment: null,
+    };
+    store.remember(source, "release", worker, view, { active: false, outdated: false });
+  }
 }
