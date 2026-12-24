@@ -423,7 +423,7 @@ async function load(repository, asked) {
   if (repository === split.selected) renderDetail();
 }
 
-/** Read the chosen repository, and any row not read lately. True while the chosen one's runs can still change, or a new tag's runs are awaited.
+/** Read every repository; after a named change or for a poll, only the chosen one and the rows that need it. True while the chosen one's runs can still change, or a new tag's runs are awaited.
  * @param {import("./lib/api.js").Change[]} [changes]
  * @param {boolean} [asked] A person asked for this: have the server read GitHub rather than answer with what it saved. */
 async function readAll(changes, asked) {
@@ -443,15 +443,15 @@ async function readAll(changes, asked) {
     split.render();
   }
   const due = repositories.filter((r) => {
-    // With no repository chosen the list is what they are looking at.
-    if (asked && !split.selected) return true;
-    if (r === split.selected && r !== previous) return true;
+    // A full read leaves no row out, so what it saw can stand for any of them. The server answers for those with nothing new from what it saved.
+    if (!changes || (r === split.selected && r !== previous)) return true;
     // A targeted invalidation supersedes the normal row lifetime, including in list-only mode.
-    if (changes?.some((c) => c.repository && sameName(c.repository, r))) return true;
-    if (changes && !changes.some((c) => !c.repository)) return false;
+    if (changes.some((c) => c.repository && sameName(c.repository, r))) return true;
+    if (!changes.some((c) => !c.repository)) return false;
     return r === split.selected || Boolean(read.get(r)?.error) || Date.now() - (read.get(r)?.at ?? 0) >= ROW_FRESH_MS;
   });
-  await Promise.all(due.map((r) => load(r, asked)));
+  // What a person asks to have read again is what they are looking at: the chosen repository, else the list.
+  await Promise.all(due.map((r) => load(r, asked && (!split.selected || r === split.selected))));
   if (settle()) {
     resetSelection();
     split.render();
