@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash, createPrivateKey, sign, type KeyObject } from "node:crypto";
+import { createPrivateKey, sign, type KeyObject } from "node:crypto";
 import type { Logger } from "./log";
 import { signedTag, type TagSigner } from "./signing";
 import type { AttemptOutcome, DispatchRequest, UsageRow } from "./store";
@@ -20,6 +20,10 @@ export const STAGING_WORKFLOW = "deploy-staging.yml";
 export const PROMOTE_WORKFLOW = "promote-production.yml";
 /** Branch and tag lists stop after this many pages of 100. */
 const REF_PAGE_LIMIT = 10;
+/** The answers kept to revalidate: at most this many, of this many bytes together, and none larger than the last. */
+const KEPT_ANSWERS = 512;
+const KEPT_BYTES = 32 * 1024 * 1024;
+const KEPT_ANSWER_BYTES = 256 * 1024;
 
 type Permissions = Record<string, "read" | "write">;
 const DISPATCH: Permissions = { actions: "write" };
@@ -111,7 +115,10 @@ export type Cause = "page" | "api" | "webhook" | "scheduler" | "patch";
 /** How GitHub answered one. `unchanged` is a 304, which costs no rate limit; `failed` is any other refusal or error, or no answer. */
 export type Answer = "ok" | "unchanged" | "limited" | "failed";
 
-type Token = { value: string; expiresAt: number; installation: number };
+/** `scope` is what it may read: its installation, permissions and repositories, which outlive each token. */
+type Token = { value: string; expiresAt: number; installation: number; scope: string };
+/** What GitHub answered a read, with the ETag that asks whether it still holds. Kept only when it has one. */
+type KeptAnswer = { etag: string | null; bytes: number; body: unknown; next: string | null };
 
 function base64url(data: string | Buffer): string {
   return Buffer.from(data).toString("base64url");
@@ -137,7 +144,7 @@ function nextPage(link: string | null, apiUrl: string): string | null {
 export class GitHubClient {
   private key: KeyObject;
   private tokens = new Map<string, Token>();
-  private tokenRequests = new Map<string, Promise<string>>();
+  private tokenRequests = new Map<string, Promise<Token>>();
   private activeRequests = 0;
   private requestWaiters: Array<() => void> = [];
   private dispatchWaiters: Array<() => void> = [];
@@ -186,7 +193,7 @@ export class GitHubClient {
   }
 
   /** `path` is relative to the API URL, or an absolute pagination URL on the same origin. */
-  private async request(method: string, path: string, auth: string, body?: unknown, etag?: string): Promise<Response> {
+  private async request(method: string, path: string, auth: string | Token, body?: unknown, etag?: string): Promise<Response> {
     this.checkBlocked();
     if (this.activeRequests < MAX_CONCURRENT_REQUESTS) this.activeRequests++;
     else {
@@ -204,7 +211,7 @@ export class GitHubClient {
         headers: {
           Accept: "application/vnd.github+json",
           ...(etag && { "If-None-Match": etag }),
-          Authorization: `Bearer ${auth}`,
+          Authorization: `Bearer ${typeof auth === "string" ? auth : auth.value}`,
           "X-GitHub-Api-Version": API_VERSION,
           "User-Agent": "github-scheduler",
           ...(body === undefined ? {} : { "Content-Type": "application/json" }),
@@ -214,7 +221,7 @@ export class GitHubClient {
         redirect: "manual",
       });
       if (res.status < 400) answer = res.status === 304 ? "unchanged" : "ok";
-      const installation = [...this.tokens.values()].find((token) => token.value === auth)?.installation;
+      const installation = [...this.tokens.values()].find((token) => token === auth)?.installation;
       const remaining = Number(res.headers.get("x-ratelimit-remaining") ?? NaN);
       // Through a Date, so a reset that is no time at all is dropped here, not met by whoever formats it.
       const resetAt = new Date(Number(res.headers.get("x-ratelimit-reset") ?? NaN) * 1000).getTime();
@@ -293,23 +300,24 @@ export class GitHubClient {
   }
 
   /** Share both a valid token and its in-flight refresh with callers of the same scope. */
-  private async installationToken(installation: number, permissions: Permissions, repository?: string): Promise<string> {
+  private async installationToken(installation: number, permissions: Permissions, repository?: string): Promise<Token> {
     const scope = { permissions, ...(repository === undefined ? {} : { repositories: [repository] }) };
     const key = `${installation} ${JSON.stringify(scope)}`;
     const cached = this.tokens.get(key);
-    if (cached && cached.expiresAt - TOKEN_REFRESH_MARGIN_MS > this.opts.now()) return cached.value;
+    if (cached && cached.expiresAt - TOKEN_REFRESH_MARGIN_MS > this.opts.now()) return cached;
     const pending = this.tokenRequests.get(key);
     if (pending) return pending;
     const request = this.accessToken(installation, scope).then(({ token, expires_at }) => {
-      this.tokens.set(key, { value: token, expiresAt: Date.parse(expires_at), installation });
-      return token;
+      const minted = { value: token, expiresAt: Date.parse(expires_at), installation, scope: key };
+      this.tokens.set(key, minted);
+      return minted;
     }).finally(() => this.tokenRequests.delete(key));
     this.tokenRequests.set(key, request);
     return request;
   }
 
   /** Actions reads share an installation token. Writes and Contents reads retain their repository scope. */
-  private repositoryToken(target: Installed, permissions = ACTIONS_READ): Promise<string> {
+  private repositoryToken(target: Installed, permissions = ACTIONS_READ): Promise<Token> {
     const repository = permissions === ACTIONS_READ ? undefined : target.fullName.split("/")[1]!;
     return this.installationToken(target.installation, permissions, repository);
   }
@@ -317,49 +325,51 @@ export class GitHubClient {
   /** Only parsed JSON is shared. Each reader walks its own pagination links. */
   private pendingReads = new Map<string, Promise<{ body: unknown; next: string | null }>>();
 
-  // Keep at most 128 small metadata/list pages. Never retain raw credentials in the cache.
-  private validators = new Map<string, { etag: string; body: unknown; next: string | null }>();
+  /** The newest answer to each repository read, least recently used first. Never one by itself: GitHub is asked whether it holds. */
+  private kept = new Map<string, KeptAnswer>();
+  private keptBytes = 0;
 
+  /** Put `answer` in place of what is kept for `key`, dropping the least recently used past the limits. */
+  // ponytail: counts the JSON as received; parsed, it takes a few times that in memory.
+  private keep(key: string, answer: KeptAnswer): void {
+    const drop = (old: string) => {
+      this.keptBytes -= this.kept.get(old)?.bytes ?? 0;
+      this.kept.delete(old);
+    };
+    drop(key);
+    if (!answer.etag || answer.bytes > KEPT_ANSWER_BYTES) return;
+    this.kept.set(key, answer);
+    this.keptBytes += answer.bytes;
+    while (this.kept.size > KEPT_ANSWERS || this.keptBytes > KEPT_BYTES) drop(this.kept.keys().next().value!);
+  }
+
+  /** Detach the reads in flight, whose answers can predate a change, so the next caller asks GitHub again. */
   invalidateReads(repository: string): void {
     const prefix = repository.toLowerCase() + "\n";
     for (const key of this.pendingReads.keys()) if (key.startsWith(prefix)) this.pendingReads.delete(key);
-    for (const key of this.validators.keys()) if (key.startsWith(prefix)) this.validators.delete(key);
     this.opts.onInvalidate(repository);
   }
 
-  private readPage(path: string, auth: string, what: string) {
+  private async received(res: Response, what: string): Promise<KeptAnswer> {
+    if (!res.ok) throw await this.fail(res, what);
+    const bytes = await res.bytes();
+    return { etag: res.headers.get("etag"), bytes: bytes.byteLength, body: JSON.parse(new TextDecoder().decode(bytes)), next: nextPage(res.headers.get("link"), this.opts.apiUrl) };
+  }
+
+  /** One page of JSON. A repository read is shared while in flight, and revalidated when its last answer is kept. */
+  private readPage(path: string, auth: string | Token, what: string): Promise<{ body: unknown; next: string | null }> {
     const url = path.startsWith("http") ? path : this.opts.apiUrl + path;
-    const match = new URL(url).pathname.match(/\/repos\/([^/]+\/[^/]+)(.*)$/);
-    const repository = match?.[1];
-    const key = repository ? repository.toLowerCase() + "\n" + url + "\n" + createHash("sha256").update(auth).digest("hex") : "";
-    const validate = !!key && ["", "/branches", "/tags", "/actions/workflows", "/contents/.github/workflows"].includes(match?.[2] ?? "");
+    const repository = new URL(url).pathname.match(/\/repos\/([^/]+\/[^/]+)/)?.[1];
+    const key = repository && typeof auth !== "string" ? `${repository.toLowerCase()}\n${url}\n${auth.scope}` : null;
     const load = async () => {
-      const cached = validate ? this.validators.get(key) : undefined;
-      let res = await this.request("GET", path, auth, undefined, cached?.etag);
-      if (res.status === 304) {
-        // Invalidation or eviction may have detached the representation during the request.
-        if (cached && this.validators.get(key) === cached) return cached;
-        res = await this.request("GET", path, auth);
-      }
-      if (!res.ok) throw await this.fail(res, what);
-      const next = nextPage(res.headers.get("link"), this.opts.apiUrl);
-      const etag = validate && res.headers.get("etag");
-      if (!etag) {
-        if (cached && this.validators.get(key) === cached) this.validators.delete(key);
-        return { body: await res.json(), next };
-      }
-      const bytes = await res.bytes();
-      const body: unknown = JSON.parse(new TextDecoder().decode(bytes));
-      if (this.pendingReads.get(key) === value) {
-        this.validators.delete(key);
-        if (bytes.byteLength <= 256 * 1024) {
-          if (this.validators.size >= 128) this.validators.delete(this.validators.keys().next().value!);
-          this.validators.set(key, { etag, body, next });
-        }
-      }
-      return { body, next };
+      const kept = key === null ? undefined : this.kept.get(key);
+      const res = await this.request("GET", path, auth, undefined, kept?.etag ?? undefined);
+      const answer = kept && res.status === 304 ? kept : await this.received(res, what);
+      // A detached read can hold an older answer than the one kept since.
+      if (key !== null && this.pendingReads.get(key) === value) this.keep(key, answer);
+      return answer;
     };
-    if (!repository) return load();
+    if (key === null) return load();
     const pending = this.pendingReads.get(key);
     if (pending) return pending;
     const value = load().finally(() => {
@@ -370,7 +380,7 @@ export class GitHubClient {
   }
 
   /** Follows Link pagination, stopping after `maxPages`; `truncated` reports a stop with pages left. */
-  private async paginate<T>(path: string, auth: string, pick: (body: unknown) => T[], what: string, maxPages = Infinity) {
+  private async paginate<T>(path: string, auth: string | Token, pick: (body: unknown) => T[], what: string, maxPages = Infinity) {
     const items: T[] = [];
     let url: string | null = path;
     for (let pages = 0; url && pages < maxPages; pages++) {
@@ -438,7 +448,7 @@ export class GitHubClient {
   }
 
   private async sendDispatch(req: DispatchRequest): Promise<AttemptOutcome> {
-    let token: string;
+    let token: Token;
     let path: string;
     try {
       const target = await this.resolve(req.repository);
@@ -520,7 +530,7 @@ export class GitHubClient {
     }
   }
 
-  // The listing lifetime avoids a network trip. On expiry eligible pages revalidate through readPage.
+  // The listing lifetime avoids a network trip. On expiry the pages revalidate through readPage.
   private listing<T>(kind: string, repository: string, load: () => Promise<T>, ttl = LISTING_TTL_MS, loadedAt = this.opts.now()): Promise<T> {
     const key = `${kind}:${repository.toLowerCase()}`;
     const hit = this.listings.get(key);

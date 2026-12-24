@@ -134,7 +134,7 @@ export class FakeGitHub {
   readonly jobLogs = new Map<number, string>();
   /** Every request received, as "METHOD /path", in order. */
   readonly requests: string[] = [];
-  /** Data transferred by repository metadata and paginated reference reads, including empty 304 responses. */
+  /** Data transferred by each repository JSON read GitHub answered, including empty 304 responses. */
   readonly transfers: { path: string; status: number; bytes: number }[] = [];
   /** Blob SHAs read through /git/blobs, in order. */
   get blobRequests(): string[] {
@@ -315,6 +315,11 @@ export class FakeGitHub {
   suspend(owner: string): void {
     const id = this.installationIds.get(owner.toLowerCase());
     if (id !== undefined) this.suspended.add(id);
+  }
+
+  /** Remove the App from `owner` and install it again: the same repositories under a new installation. */
+  reinstall(owner: string): void {
+    this.installationIds.set(owner.toLowerCase(), Math.max(...this.installationIds.values()) + 1);
   }
 
   uninstall(repository: string): void {
@@ -545,7 +550,7 @@ export class FakeGitHub {
         hold.captured();
         await hold.resume;
       }
-      if (req.method === "GET" && response.ok && /^\/repos\/[^/]+\/[^/]+(?:\/(?:branches|tags))?$/.test(path)) {
+      if (req.method === "GET" && response.ok && path.startsWith("/repos/")) {
         const body = await response.bytes();
         const etag = `"${createHash("sha256").update(body).update(response.headers.get("link") ?? "").digest("hex")}"`;
         const unchanged = req.headers.get("if-none-match") === etag;

@@ -280,7 +280,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   /** How long a start stands for a run GitHub has not listed yet. */
   const RELEASE_START_MS = 30_000;
   /** A repository's newest runs for the all-repositories list, reused briefly so that list costs GitHub about one call per repository a minute. */
-  // ponytail: a fixed TTL per repository; conditional requests (a 304 costs no rate limit) if the App covers many more repositories.
+  // ponytail: a fixed TTL per repository. An unchanged list is a 304, which costs no rate limit but is still a request.
   async function recentRuns(repository: string): Promise<WorkflowRun[]> {
     const key = repository.toLowerCase();
     const kept = recent.get(key);
