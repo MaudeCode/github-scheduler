@@ -1,5 +1,6 @@
 // Run with Bun so the disposable API harness can be imported. Browser binaries belong to Playwright.
 import { checkLiveRetry } from "../test/live-retry.mjs";
+import { checkReturnReads } from "../test/return-reads.mjs";
 import { checkDuo } from "./check-duo.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
@@ -164,6 +165,7 @@ try {
         await idle.close();
       }
       await checkLiveRetry(context, origin, () => h.app.endStreams());
+      await checkReturnReads(context, origin, h, schedule);
       // A second tab uses the real stream. A schedule change is a delivery barrier for the preceding token write.
       const live = await context.newPage();
       try {

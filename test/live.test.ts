@@ -378,6 +378,20 @@ test("operator streams carry scoped changes and a restart-safe revision, token s
   }
 });
 
+test("an API answer carries the revision its request arrived at, even when something changes before GitHub answers", async () => {
+  h = harness();
+  const { revision } = firstView((await h.call("GET", "/")).text);
+  const hold = h.fake.holdNext(`/repos/${REPOS[0]}/actions/runs`);
+  const pending = h.call("GET", `/api/runs?repository=${REPOS[0]}`);
+  await hold.captured;
+  await h.createSchedule();
+  hold.release();
+  const changed = firstView((await h.call("GET", "/")).text).revision;
+  expect(changed).not.toBe(revision);
+  expect((await pending).headers.get("x-scheduler-revision")).toBe(revision);
+  expect((await h.call("GET", "/api/schedules")).headers.get("x-scheduler-revision")).toBe(changed);
+});
+
 test("review totals follow unknown attempts and return to zero without reloading the page", async () => {
   h = harness();
   const a = await h.createSchedule();
