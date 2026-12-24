@@ -30,7 +30,7 @@ export class Clock {
 export type Harness = Awaited<ReturnType<typeof harness>>;
 
 /** A disposable database, a fake GitHub API, and a running app wired to both. */
-export function harness(opts: { start?: string; realTime?: boolean; repositories?: string[]; env?: Record<string, string>; /** Use the demo world (`FakeGitHub.demo`) and its Releases list. */ demo?: boolean; /** Reaches Cowtail. */ fetch?: typeof fetch } = {}) {
+export async function harness(opts: { start?: string; realTime?: boolean; repositories?: string[]; env?: Record<string, string>; /** Use the demo world (`FakeGitHub.demo`) and its Releases list. */ demo?: boolean; /** Reaches Cowtail. */ fetch?: typeof fetch } = {}) {
   const clock = new Clock(opts.start ?? "2026-11-02T12:00:00Z");
   const now = opts.realTime ? Date.now : clock.now;
   const repositories = opts.repositories ?? REPOS;
@@ -48,13 +48,13 @@ export function harness(opts: { start?: string; realTime?: boolean; repositories
     ...opts.env,
   };
   const apps: App[] = [];
-  const start = (overrides: Record<string, string> = {}) => {
-    const app = createApp({ config: loadConfig({ ...env, ...overrides }), now, log: new Logger((l) => logs.push(l), now), fetch: opts.fetch });
+  const start = async (overrides: Record<string, string> = {}) => {
+    const app = await createApp({ config: loadConfig({ ...env, ...overrides }), now, log: new Logger((l) => logs.push(l), now), fetch: opts.fetch });
     apps.push(app);
     return app;
   };
-  let app = start();
-  if (opts.demo) seedDemo(app, fake, now());
+  let app = await start();
+  if (opts.demo) await seedDemo(app, fake, now());
 
   async function call(method: string, path: string, body?: unknown, headers: Record<string, string> = {}) {
     const res = await app.fetch(
@@ -79,11 +79,15 @@ export function harness(opts: { start?: string; realTime?: boolean; repositories
     },
     /** Open a second app on the same database, as a restarted or overlapping process would. */
     start,
-    restart(overrides?: Record<string, string>) {
-      app = start(overrides);
+    async restart(overrides?: Record<string, string>) {
+      app = await start(overrides);
       return app;
     },
     call,
+    /** Run SQL on the app's database as it stands, while the app has nothing of its own running. */
+    sql: async (text: string, ...values: unknown[]): Promise<any[]> => [...(await app.store.db.unsafe(text, values))],
+    /** Rows the app has written since it opened its database. */
+    writes: async (): Promise<number> => (await app.store.db.unsafe("SELECT total_changes() AS n"))[0].n,
     tick: () => app.tick(),
     async createSchedule(fields: Record<string, unknown> = {}) {
       const res = await call("POST", "/api/schedules", {
@@ -102,12 +106,8 @@ export function harness(opts: { start?: string; realTime?: boolean; repositories
     async history(scheduleId?: number) {
       return (await call("GET", `/api/occurrences${scheduleId ? `?scheduleId=${scheduleId}` : ""}`)).body.occurrences as any[];
     },
-    cleanup() {
-      for (const a of apps) {
-        try {
-          a.close();
-        } catch {}
-      }
+    async cleanup() {
+      for (const a of apps) await a.close().catch(() => {});
       fake.stop();
       rmSync(dir, { recursive: true, force: true });
     },

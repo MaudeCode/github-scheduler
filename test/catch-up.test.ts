@@ -6,7 +6,7 @@ let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 afterEach(async () => {
   await reader?.cancel();
   reader = undefined;
-  h?.cleanup();
+  await h?.cleanup();
 });
 
 const HOUR = 60 * MINUTE;
@@ -35,7 +35,7 @@ const nextCatchUp = () => {
 
 /** Both repositories on the Releases page at v1.0.0 and read, the webhook delivering, and the first catch-up done. */
 async function working() {
-  h = harness();
+  h = await harness();
   h.fake.tokenTtlMs = 30 * 24 * HOUR;
   for (const repository of REPOS) {
     h.fake.setRefs(repository, { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0"] });
@@ -52,12 +52,12 @@ async function working() {
 
 test("a release that ships while Pipeline is stopped is in the saved copy after the start, with no page open", async () => {
   await working();
-  h.app.close();
+  await h.app.close();
   h.clock.advance(MINUTE);
   h.fake.setRefs(api, { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0", "v1.1.0"] });
   h.fake.addDelivery("create", api, 502);
   h.clock.advance(MINUTE);
-  h.restart();
+  await h.restart();
   expect(await webhook()).toMatchObject({ badge: "Catching up", working: false });
   await tick();
   const asked = h.fake.requests.length;

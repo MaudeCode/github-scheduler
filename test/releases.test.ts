@@ -23,15 +23,15 @@ const page = async () => JSON.parse((await h.call("GET", "/releases")).text.matc
 const tokenFor = async (name: string, permissions: object, repositories: string[] | null = null) => ({ authorization: `Bearer ${(await h.call("POST", "/api/tokens", { name, permissions, repositories })).body.secret}` });
 
 /** v1.0.0 and v1.1.0-rc.1 at an older commit, and two commits since. */
-function released() {
-  h = harness();
+async function released() {
+  h = await harness();
   h.fake.setRefs(repository, { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0", "v1.1.0-rc.1", "nightly"] });
   h.fake.commit(repository, "Add a feature");
   return h.fake.commit(repository, "Fix a bug\n\nLonger body");
 }
 
 test("a release tags the default branch head with a repository-limited Contents: write token, and its runs follow", async () => {
-  const head = released();
+  const head = await released();
   const before = await state();
   expect(before.status).toBe(200);
   expect(before.body).toMatchObject({
@@ -63,7 +63,7 @@ test("a release tags the default branch head with a repository-limited Contents:
 });
 
 test("a release is refused, and nothing is tagged, for a malformed or older version, a moved head, a taken tag, or GitHub's refusal", async () => {
-  const head = released();
+  const head = await released();
   const refused = async (tag: string, sha: string, status: number, error: string) => {
     const res = await cut(tag, sha);
     expect([tag, res.status, res.body.fields?.tag ?? res.body.fields?.sha ?? res.body.error]).toEqual([tag, status, expect.stringContaining(error)]);
@@ -91,7 +91,7 @@ test("with a signing key, the tag names the signer and carries an SSH signature 
   const keyFile = join(dir, "key");
   expect(Bun.spawnSync(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", keyFile]).exitCode).toBe(0);
   const signer = { TAG_SIGNING_KEY_FILE: keyFile, TAG_SIGNER_NAME: "Release Bot", TAG_SIGNER_EMAIL: "release-bot@example.com" };
-  h = harness({ env: signer });
+  h = await harness({ env: signer });
   const head = (await state()).body.head.sha;
   expect((await cut("v1.0.0", head)).status).toBe(201);
 
@@ -112,7 +112,7 @@ test("with a signing key, the tag names the signer and carries an SSH signature 
 });
 
 test("a tag-last repository releases by dispatching its release workflow, which tags only when it succeeds", async () => {
-  const head = released();
+  const head = await released();
   h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
   const dispatches = () => h.fake.dispatchRequests.length;
   expect((await state()).body).toMatchObject({ mode: "dispatch", attempt: null, latest: { tag: "v1.1.0-rc.1" }, runs: [] });
@@ -150,7 +150,7 @@ test("a tag-last repository releases by dispatching its release workflow, which 
 });
 
 test("a tag-last repository releases a commit its default branch has moved past", async () => {
-  const picked = released();
+  const picked = await released();
   h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
   h.fake.commit(repository, "Land something else");
   const started = await cut("v1.1.0", picked);
@@ -161,7 +161,7 @@ test("a tag-last repository releases a commit its default branch has moved past"
 });
 
 test("one version starts one release: cuts at the same moment, and a cut before GitHub lists the run, start nothing more", async () => {
-  const head = released();
+  const head = await released();
   h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
   const dispatches = () => h.fake.dispatchRequests.length;
   // Both look for a run before either has dispatched; a dispatch has no uniqueness of its own.
@@ -212,7 +212,7 @@ test("one version starts one release: cuts at the same moment, and a cut before 
 });
 
 test("a release still running is found behind many newer runs of the same workflow for other events", async () => {
-  const head = released();
+  const head = await released();
   h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
   const started = await cut("v1.1.0", head);
   // The workflow also builds pushes, and a busy branch has made more of those than a first page holds.
@@ -226,7 +226,7 @@ test("a release still running is found behind many newer runs of the same workfl
 });
 
 test("a version being released from one commit is refused for another, not answered as the same release", async () => {
-  const head = released();
+  const head = await released();
   h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
   expect((await cut("v1.1.0", head)).status).toBe(202);
   const moved = h.fake.commit(repository, "Land something else");
@@ -235,7 +235,7 @@ test("a version being released from one commit is refused for another, not answe
 });
 
 test("a version whose release run succeeded is not started again while its tag has yet to show", async () => {
-  const head = released();
+  const head = await released();
   h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
   // The run finished between the tag check and the run list: it succeeded, and GitHub does not show the tag yet.
   const shipped = h.fake.addRun({ repository, workflow: "release.yml", event: "workflow_dispatch", ref: "main", sha: head, inputs: { tag: "v1.1.0" }, status: "completed", conclusion: "success", createdAt: h.clock.t });
@@ -244,7 +244,7 @@ test("a version whose release run succeeded is not started again while its tag h
 });
 
 test("release and workflow discovery share one directory and each blob across the named fallback", async () => {
-  h = harness();
+  h = await harness();
   const publish = { ...TAG_LAST_RELEASE, path: ".github/workflows/publish.yml" };
   h.fake.setWorkflows(repository, [publish, TESTFLIGHT_PUBLIC, { ...publish, name: "Copy", path: ".github/workflows/copy.yml" }]);
   const result = await state();
@@ -254,7 +254,7 @@ test("release and workflow discovery share one directory and each blob across th
 });
 
 test("a later release lookup does not extend the directory freshness window", async () => {
-  h = harness();
+  h = await harness();
   h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
   expect((await h.call("GET", `/api/workflows?repository=${repository}`)).status).toBe(200);
   h.clock.advance(59_000);
@@ -265,7 +265,7 @@ test("a later release lookup does not extend the directory freshness window", as
 });
 
 test("a repository releases by dispatch when release.yml, or else a workflow named Release, takes tag and sha", async () => {
-  h = harness();
+  h = await harness();
   const mode = async () => (await state()).body.mode;
   const other = { ...TAG_LAST_RELEASE, path: ".github/workflows/publish.yml" };
   const plain = { ...TAG_LAST_RELEASE, content: "name: Release\non: [push, workflow_dispatch]\n" };
@@ -289,7 +289,7 @@ test("a repository releases by dispatch when release.yml, or else a workflow nam
 
 /** Released, on the Releases page, and with the TestFlight Public workflow. */
 async function publishable() {
-  released();
+  await released();
   h.fake.setWorkflows(repository, [TAG_LAST_RELEASE, TESTFLIGHT_PUBLIC]);
   await h.call("POST", "/api/release-repositories", { repository });
 }
@@ -297,7 +297,7 @@ const makePublic = (tag: string, headers?: Record<string, string>) => h.call("PO
 const promotion = async () => (await state()).body.public;
 
 test("a rebuild advances the public candidate only after success and leaves the release tag alone", async () => {
-  h = harness();
+  h = await harness();
   const tag = "v1.0.0";
   h.fake.setRefs(repository, { defaultBranch: "main", branches: ["main"], tags: [tag] });
   const original = h.fake.taggedCommit(repository, tag);
@@ -335,7 +335,7 @@ test("a rebuild requires release permission and an opted-in workflow", async () 
 });
 
 test("a repository offers making a release public only with a testflight-public.yml that takes a tag", async () => {
-  released();
+  await released();
   expect(await promotion()).toBeNull();
   h.fake.setWorkflows(repository, [{ ...TESTFLIGHT_PUBLIC, content: "name: TestFlight Public\non: workflow_dispatch\n" }]);
   h.clock.advance(61_000); // past the cached answer
@@ -368,7 +368,7 @@ test("a shipped version is made public by dispatching TestFlight Public with its
 });
 
 test("making a release public is refused for a tag that is no shipped version, a repository without the workflow or off the page, and a token without release", async () => {
-  released();
+  await released();
   expect([(await makePublic("v1.0.0")).status, (await makePublic("v1.0.0")).body.error]).toEqual([404, `${repository} is not on the Releases page`]);
   await h.call("POST", "/api/release-repositories", { repository });
   const noWorkflow = await makePublic("v1.0.0");
@@ -397,7 +397,7 @@ test("a run is a release or a promotion only by its exact title", () => {
 });
 
 test("API tokens need the release permission and stay inside their repositories", async () => {
-  const head = released();
+  const head = await released();
   const issue = (name: string, permissions: object) => tokenFor(name, permissions, [REPOS[1]]);
   const none = await issue("none", { runs: true });
   const list = (headers: Record<string, string>) => h.call("GET", "/api/release-repositories", undefined, headers);
@@ -420,7 +420,7 @@ test("API tokens need the release permission and stay inside their repositories"
 });
 
 test("the Releases page lists only the repositories added to it, and shows what is unreleased", async () => {
-  const head = released();
+  const head = await released();
   expect(await page()).toEqual([]);
 
   const added = await h.call("POST", "/api/release-repositories", { repository: repository.toUpperCase() });
@@ -447,7 +447,7 @@ test("the Releases page lists only the repositories added to it, and shows what 
 });
 
 test("an API token with release puts a repository on the Releases page and sets its automatic patch release", async () => {
-  released();
+  await released();
   const token = await tokenFor("releaser", { release: true });
   const add = (body: object) => h.call("POST", "/api/release-repositories", body, token);
   const added = await add({ repository });
@@ -470,7 +470,7 @@ test("an API token with release puts a repository on the Releases page and sets 
 });
 
 test("a release a token cuts puts its repository on the Releases page, by tag and by dispatch; a refused one adds nothing", async () => {
-  const head = released();
+  const head = await released();
   const token = await tokenFor("releaser", { release: true });
   expect((await cut("v1.0.0", head, token)).status).toBe(409);
   expect((await cut("1.2.0", head, token)).status).toBe(400);
@@ -489,7 +489,7 @@ const setPatchDays = (patchAfterDays: unknown, headers?: Record<string, string>)
 
 /** v1.0.0 at the head, with nothing since, on the Releases page. */
 async function listedRelease() {
-  h = harness();
+  h = await harness();
   h.fake.setRefs(repository, { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0"] });
   await h.call("POST", "/api/release-repositories", { repository });
   return h.fake.head(repository).sha;
@@ -565,7 +565,7 @@ test("an automatic patch that failed left no release, and is started again at th
 });
 
 test("the release view suggests the bump the unreleased commits call for, and says when the latest release was tagged", async () => {
-  h = harness();
+  h = await harness();
   h.fake.setRefs(repository, { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0"] });
   const suggested = async () => (await state()).body.suggested;
   expect((await state()).body.latest.releasedAt).toBe(new Date(h.clock.now()).toISOString());

@@ -184,24 +184,24 @@ function occurrenceView(o: OccurrenceRow, attempts: AttemptRow[]) {
 
 export type OccurrenceView = ReturnType<typeof occurrenceView>;
 
-export function occurrenceViews(store: Store, rows: OccurrenceRow[]): OccurrenceView[] {
-  const attempts = store.attemptsFor(rows.map((o) => o.id));
+export async function occurrenceViews(store: Store, rows: OccurrenceRow[]): Promise<OccurrenceView[]> {
+  const attempts = await store.attemptsFor(rows.map((o) => o.id));
   const byOccurrence = Map.groupBy(attempts, (a) => a.occurrenceId);
   return rows.map((o) => occurrenceView(o, byOccurrence.get(o.id) ?? []));
 }
 
-export function scheduleViews(store: Store, rows: ScheduleRow[]) {
+export async function scheduleViews(store: Store, rows: ScheduleRow[]) {
   const latest = new Map<number, OccurrenceView>();
   // Bound the parameters in attemptsFor, using the same maximum as a history page.
   for (let i = 0; i < rows.length; i += 500) {
-    const occurrences = store.latestOccurrences(rows.slice(i, i + 500).map((s) => s.id));
-    for (const view of occurrenceViews(store, occurrences)) latest.set(view.scheduleId, view);
+    const occurrences = await store.latestOccurrences(rows.slice(i, i + 500).map((s) => s.id));
+    for (const view of await occurrenceViews(store, occurrences)) latest.set(view.scheduleId, view);
   }
   return rows.map((s) => projectSchedule(s, latest.get(s.id) ?? null));
 }
 
-export function scheduleView(store: Store, s: ScheduleRow) {
-  return scheduleViews(store, [s])[0]!;
+export async function scheduleView(store: Store, s: ScheduleRow) {
+  return (await scheduleViews(store, [s]))[0]!;
 }
 
 function projectSchedule(s: ScheduleRow, last: OccurrenceView | null) {

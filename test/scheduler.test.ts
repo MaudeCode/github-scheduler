@@ -6,7 +6,7 @@ afterEach(() => h?.cleanup());
 
 describe("dispatch", () => {
   test("scheduled and manual triggers share one dispatch path and expose run and workflow status separately", async () => {
-    h = harness({ start: "2026-11-02T02:55:00Z" });
+    h = await harness({ start: "2026-11-02T02:55:00Z" });
     const api = await h.createSchedule({ name: "API nightly", repository: REPOS[0], inputs: { suite: "full", shards: 4 } });
     const web = await h.createSchedule({ name: "Web build", repository: REPOS[1], workflow: "build.yaml", ref: "release/1.2", cron: "0 0 1 1 *" });
 
@@ -39,33 +39,33 @@ describe("dispatch", () => {
 });
 
 test("an idle tick excludes future schedules and claims a run at its exact boundary", async () => {
-  h = harness({ start: "2026-11-02T02:59:59Z" });
+  h = await harness({ start: "2026-11-02T02:59:59Z" });
   const due = await h.createSchedule();
   for (let i = 0; i < 20; i++) await h.createSchedule({ name: `Later ${i}`, cron: "0 4 * * *" });
   const store = h.app.store;
   await h.tick(); // saves the counts of the GitHub requests made so far
-  const before = store.changes();
-  expect(store.enabledScheduleIds(h.clock.t)).toEqual([]);
+  const before = await h.writes();
+  expect(await store.enabledScheduleIds(h.clock.t)).toEqual([]);
   await h.tick();
-  expect(store.changes()).toBe(before);
+  expect(await h.writes()).toBe(before);
 
   h.clock.advance(1_000);
-  expect(store.enabledScheduleIds(h.clock.t)).toEqual([due.id]);
+  expect(await store.enabledScheduleIds(h.clock.t)).toEqual([due.id]);
   await h.tick();
   expect(h.fake.dispatchRequests).toHaveLength(1);
-  expect(store.enabledScheduleIds(h.clock.t)).toEqual([]);
+  expect(await store.enabledScheduleIds(h.clock.t)).toEqual([]);
 
   // Repair a missing due time without replaying the occurrence.
-  store.advanceCursor(due.id, h.clock.t, null);
+  await store.advanceCursor(due.id, h.clock.t, null);
   h.clock.advance(1_000);
-  expect(store.enabledScheduleIds(h.clock.t)).toEqual([due.id]);
+  expect(await store.enabledScheduleIds(h.clock.t)).toEqual([due.id]);
   await h.tick();
-  expect(store.getSchedule(due.id)?.nextRunAt).toBe(Date.parse("2026-11-03T03:00:00Z"));
+  expect((await store.getSchedule(due.id))?.nextRunAt).toBe(Date.parse("2026-11-03T03:00:00Z"));
   expect(h.fake.dispatchRequests).toHaveLength(1);
 });
 
 test("a held workflow poll cannot delay or duplicate the next scheduled dispatch", async () => {
-  h = harness({ start: "2026-11-02T02:59:55Z" });
+  h = await harness({ start: "2026-11-02T02:59:55Z" });
   const schedule = await h.createSchedule();
   const manual = await h.call("POST", `/api/schedules/${schedule.id}/trigger`);
   const runId = manual.body.occurrence.latestAttempt.run.id;
@@ -89,7 +89,7 @@ test("a held workflow poll cannot delay or duplicate the next scheduled dispatch
 
 test("a due dispatch takes the next free GitHub slot ahead of queued list reads", async () => {
   const repositories = Array.from({ length: 10 }, (_, i) => `example-org/repo-${i}`);
-  h = harness({ repositories, start: "2026-11-02T02:59:55Z" });
+  h = await harness({ repositories, start: "2026-11-02T02:59:55Z" });
   const schedule = await h.createSchedule({ repository: repositories[0] });
   await h.call("POST", `/api/schedules/${schedule.id}/trigger`); // warm dispatch credentials
   h.fake.concurrencyLimit = 8;
@@ -113,9 +113,9 @@ test("a due dispatch takes the next free GitHub slot ahead of queued list reads"
 
 describe("occurrence ownership", () => {
   test("duplicate and overlapping ticks across processes dispatch an occurrence once", async () => {
-    h = harness({ start: "2026-11-02T02:55:00Z" });
+    h = await harness({ start: "2026-11-02T02:55:00Z" });
     await h.createSchedule();
-    const other = h.start();
+    const other = await h.start();
     h.clock.set("2026-11-02T03:00:05Z");
     await Promise.all([h.tick(), other.tick(), h.tick()]);
     await h.tick();
@@ -124,7 +124,7 @@ describe("occurrence ownership", () => {
   });
 
   test("a repeated autumn wall-clock slot dispatches once across ticks", async () => {
-    h = harness({ start: "2026-11-01T04:00:00Z" });
+    h = await harness({ start: "2026-11-01T04:00:00Z" });
     await h.createSchedule({ cron: "30 1 * * *", timezone: "America/New_York" });
     for (const t of ["2026-11-01T05:30:05Z", "2026-11-01T06:00:05Z", "2026-11-01T06:30:05Z"]) {
       h.clock.set(t);
@@ -154,11 +154,11 @@ describe("restart recovery", () => {
       dispatches: 0,
     },
   ])("$name", async ({ cron, restartAt, expected, dispatches }) => {
-    h = harness({ start: "2026-11-02T12:00:00Z" });
+    h = await harness({ start: "2026-11-02T12:00:00Z" });
     const s = await h.createSchedule({ cron });
-    h.app.close();
+    await h.app.close();
     h.clock.set(restartAt);
-    h.restart();
+    await h.restart();
     await h.tick();
     expect((await h.history()).map((o) => ({ scheduledAt: o.scheduledAt, status: o.status }))).toEqual([...expected]);
     expect(h.fake.dispatchRequests).toHaveLength(dispatches);
@@ -169,7 +169,7 @@ describe("restart recovery", () => {
 
 describe("schedule changes", () => {
   test("pause stops dispatches and resume starts at the next future occurrence", async () => {
-    h = harness({ start: "2026-11-02T12:00:00Z" });
+    h = await harness({ start: "2026-11-02T12:00:00Z" });
     const s = await h.createSchedule({ cron: "*/10 * * * *" });
     expect((await h.call("POST", `/api/schedules/${s.id}/pause`)).body.schedule).toMatchObject({ enabled: false, nextRunAt: null, state: { label: "Paused" } });
     h.clock.set("2026-11-02T12:15:00Z");
@@ -184,7 +184,7 @@ describe("schedule changes", () => {
   });
 
   test("a paused schedule does not retry a rate-limited occurrence, and resuming drops it", async () => {
-    h = harness({ start: "2026-11-02T12:00:00Z" });
+    h = await harness({ start: "2026-11-02T12:00:00Z" });
     const s = await h.createSchedule({ cron: "*/10 * * * *" });
     h.fake.faults.dispatch.push({ kind: "status", status: 429, headers: { "retry-after": "60" } });
     h.clock.set("2026-11-02T12:10:05Z");
@@ -199,7 +199,7 @@ describe("schedule changes", () => {
   });
 
   test("editing timing restarts from now; other edits apply to the next dispatch", async () => {
-    h = harness({ start: "2026-11-02T12:00:00Z" });
+    h = await harness({ start: "2026-11-02T12:00:00Z" });
     const s = await h.createSchedule({ cron: "0 13 * * *" });
     const fields = { name: s.name, repository: s.repository, workflow: s.workflow, ref: s.ref, cron: s.cron, timezone: s.timezone };
 

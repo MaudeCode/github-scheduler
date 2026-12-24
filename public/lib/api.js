@@ -175,11 +175,11 @@ let pageName = "";
 let full = /** @type {FullRead | null} */ (null);
 let reading = /** @type {FullRead | null} */ (null);
 
-/** Whether everything a full read got is at least as new as `wanted`. A server process counts its own revisions, so those of two cannot be compared.
+/** Whether everything a full read got is at least as new as `wanted`. Revisions count the changes to one database, so those of two cannot be compared.
  * @param {FullRead | null} read @param {string} wanted */
 function asNewAs(read, wanted) {
-  const [server, count] = wanted.split(":");
-  return Boolean(read?.revisions.length) && read?.revisions.every((r) => r.startsWith(`${server}:`) && Number(r.split(":")[1]) >= Number(count));
+  const [database, count] = wanted.split(":");
+  return Boolean(read?.revisions.length) && read?.revisions.every((r) => r.startsWith(`${database}:`) && Number(r.split(":")[1]) >= Number(count));
 }
 
 /** @param {Change} change */
@@ -251,18 +251,19 @@ function stopListening() {
   connection("");
 }
 
-/** A missed event or a new server process requires a full read. */
+/** The stream opens by saying what changed since `revision`, across a restart too, or not saying when that is too long ago: then everything is read. */
 function listen() {
   if (events || document.hidden || leaving) return;
   synced = false;
   if (!document.getElementById("live-status")) pendingNotice = setTimeout(() => connection("Live updates delayed"), 5_000);
-  const stream = (events = new EventSource("/api/events?scoped=1"));
+  const stream = (events = new EventSource(`/api/events?scoped=1&since=${encodeURIComponent(revision)}`));
   stream.addEventListener("sync", (event) => {
     if (events !== stream) return;
     const sync = JSON.parse(/** @type {MessageEvent} */ (event).data);
     updateReview(sync);
     const current = sync.revision;
-    const known = revision === current;
+    const changes = /** @type {Change[] | undefined} */ (sync.changes?.filter(relevant));
+    const known = changes?.length === 0;
     const read = full;
     revision = current;
     hearing(true, sync.webhooks);
@@ -277,7 +278,8 @@ function listen() {
       // A full read that began since then covers this.
       if (events !== stream || full !== read || !(failed || missed())) return;
       connection("Catching up…");
-      void refresh();
+      // What that read failed to get may be none of what changed.
+      void refresh(failed || read?.revisions.includes("") ? undefined : changes);
     });
   });
   stream.addEventListener("change", (event) => {

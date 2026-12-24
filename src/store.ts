@@ -1,4 +1,5 @@
-import { Database } from "bun:sqlite";
+import { SQL } from "bun";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Answer, Cause } from "./github";
@@ -174,8 +175,8 @@ CREATE INDEX attempts_state ON attempts (state);
 `;
 
 /** Lets the unique name index apply: a token's oldest schedule keeps a repeated name, and the others append their ID until the name is free. */
-function renameRepeatedTokenNames(db: Database): void {
-  const rows = db.query("SELECT id, name, created_by_token_id AS tokenId FROM schedules WHERE created_by_token_id IS NOT NULL ORDER BY id").all() as { id: number; name: string; tokenId: number }[];
+async function renameRepeatedTokenNames(sql: SQL): Promise<void> {
+  const rows = (await sql.unsafe("SELECT id, name, created_by_token_id AS tokenId FROM schedules WHERE created_by_token_id IS NOT NULL ORDER BY id")) as { id: number; name: string; tokenId: number }[];
   const key = (tokenId: number, name: string) => JSON.stringify([tokenId, name]);
   const taken = new Set(rows.map((r) => key(r.tokenId, r.name)));
   const kept = new Set<string>();
@@ -188,12 +189,12 @@ function renameRepeatedTokenNames(db: Database): void {
     do free = `${free} (${id})`;
     while (taken.has(key(tokenId, free)));
     taken.add(key(tokenId, free));
-    db.query("UPDATE schedules SET name = ? WHERE id = ?").run(free, id);
+    await sql.unsafe("UPDATE schedules SET name = ? WHERE id = ?", [free, id]);
   }
 }
 
 /** Schema changes in order, as SQL or a function; user_version counts how many have run. */
-const MIGRATIONS: (string | ((db: Database) => void))[] = [
+const MIGRATIONS: (string | ((sql: SQL) => Promise<void>))[] = [
   SCHEMA,
   // UI sessions survive restarts. Only a hash of the cookie value is stored.
   `CREATE TABLE sessions (id_hash TEXT PRIMARY KEY, identity TEXT NOT NULL, expires_at INTEGER NOT NULL);`,
@@ -268,6 +269,14 @@ const MIGRATIONS: (string | ((db: Database) => void))[] = [
    END;`,
   // How the last look through GitHub's list of deliveries went, as JSON (`CatchUp`). A new secret starts without one.
   `ALTER TABLE webhook ADD COLUMN catch_up TEXT;`,
+  // What changed, for open pages: each entry a `Change` as JSON, numbered from the one counter row in the transaction
+  // that made it, so the numbers are in commit order without a gap. `database` names this log apart from any other's. A release from
+  // before the log writes none, so a database that comes back from one starts a new log.
+  `DROP TABLE IF EXISTS changes;
+   DROP TABLE IF EXISTS change_counter;
+   CREATE TABLE changes (revision INTEGER PRIMARY KEY, change TEXT NOT NULL);
+   CREATE TABLE change_counter (id INTEGER PRIMARY KEY CHECK (id = 1), database TEXT NOT NULL, revision INTEGER NOT NULL);
+   INSERT INTO change_counter VALUES (1, lower(hex(randomblob(12))), 0);`,
 ];
 
 /** One look through GitHub's list of deliveries for those that failed. */
@@ -297,6 +306,9 @@ const ATTEMPT_COLUMNS = `a.id, a.occurrence_id AS occurrenceId, a.state, a.reque
   a.workflow_checked_at AS workflowCheckedAt, a.reconcile_count AS reconcileCount, a.reconciled_at AS reconciledAt`;
 
 type Raw = Record<string, unknown>;
+
+/** What a page shows of a token: itself, and its name on the schedules it created. */
+const TOKEN_AND_CREATOR: Change[] = [{ resource: "tokens" }, { resource: "schedules" }];
 
 function schedule({ creatorName, creatorRevokedAt, ...raw }: Raw): ScheduleRow {
   return {
@@ -338,166 +350,243 @@ export const WEBHOOK_ANSWER_MS = 10 * 60_000;
 /** The answer of a row that so far only carries a mark. */
 const UNREAD = "null";
 
-/** SQLite persistence. Every state transition that guards against duplicate dispatch is a single guarded write. */
+/** How many of the log's entries are kept. A page that last heard of an older one reads everything. */
+export const CHANGES_KEPT = 10_000;
+/** How long to wait for another process to let go of the database, and how often to try. */
+const BUSY_MS = 5_000;
+const BUSY_RETRY_MS = 10;
 
+/** A transaction under way. `open` ends with it, so work it left behind does not take it for its own. */
+type Transaction = { sql: SQL; open: boolean; /** What it changed, each once. */ changes: Map<string, Change>; /** What to tell the listener. */ outcomes: Outcome[] };
+
+/**
+ * Persistence through Bun's SQL client, on SQLite. Every state transition that guards against duplicate dispatch is a
+ * single guarded write. A write that open pages show enters the change log in its own transaction.
+ */
 export class Store {
-  readonly db: Database;
   /** Hears each outcome once, after its write commits. A throwing listener never fails the write. */
   onOutcome?: (outcome: Outcome) => void;
-  /** Outcomes told inside a transaction, heard once the outermost one commits. */
-  private heldOutcomes: Outcome[] = [];
-  private tokenUsed = false;
+  private readonly transaction = new AsyncLocalStorage<Transaction>();
+  /** The statement or transaction that has, or waits last for, the connection. */
+  private last: Promise<unknown> = Promise.resolve();
 
-  constructor(path: string) {
+  /** Names this database's change log, so its revisions are not compared with another's. */
+  database = "";
+
+  private constructor(readonly db: SQL) {}
+
+  static async open(path: string): Promise<Store> {
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
-    this.db = new Database(path, { create: true, strict: true });
-    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
-    this.locked(() => {
-      const { user_version } = this.db.query("PRAGMA user_version").get() as { user_version: number };
-      for (const migration of MIGRATIONS.slice(user_version)) typeof migration === "string" ? this.db.exec(migration) : migration(this.db);
-      this.db.exec(`PRAGMA user_version = ${MIGRATIONS.length}`);
+    const store = new Store(new SQL({ adapter: "sqlite", filename: path }));
+    // SQLite's own wait for a busy database would hold up everything else this process does; `inTurn` waits instead.
+    for (const pragma of ["busy_timeout = 0", "journal_mode = WAL", "foreign_keys = ON"]) await store.run(`PRAGMA ${pragma}`);
+    await store.locked(async () => {
+      const { user_version } = (await store.get("PRAGMA user_version")) as { user_version: number };
+      const { sql } = store.transaction.getStore()!;
+      for (const migration of MIGRATIONS.slice(user_version)) await (typeof migration === "string" ? sql.unsafe(migration) : migration(sql));
+      await sql.unsafe(`PRAGMA user_version = ${MIGRATIONS.length}`);
     });
-    // Connection-local invalidations commit and roll back with their writes, including MCP and scheduler writes.
-    this.db.exec("CREATE TEMP TABLE dirty(resource TEXT, repository TEXT, id INTEGER)");
-    const track = (table: string, operations: string[], resource: string, repository = "NULL", id = "NULL", when = "") => {
-      for (const operation of operations) {
-        const name = operation.split(" ")[0];
-        this.db.exec(`CREATE TEMP TRIGGER dirty_${table}_${resource}_${name} AFTER ${operation} ON main.${table}
-          ${when} BEGIN INSERT INTO dirty VALUES ('${resource}', ${repository}, ${id}); END`);
+    store.database = ((await store.get("SELECT database FROM change_counter")) as { database: string }).database;
+    return store;
+  }
+
+  close(): Promise<void> {
+    return this.inTurn(() => this.db.close());
+  }
+
+  /**
+   * Run `work` once everything before it is done. SQLite has one connection here, and a statement sent to it while a
+   * transaction is open would become part of that transaction, and be undone with it.
+   */
+  private inTurn<T>(work: () => Promise<T>): Promise<T> {
+    const turn = this.last.then(async () => {
+      for (const giveUpAt = performance.now() + BUSY_MS; ; await Bun.sleep(BUSY_RETRY_MS)) {
+        try {
+          return await work();
+        } catch (err) {
+          // Another process has the write lock. Nothing of this was kept, so it can be done again.
+          if (!String((err as { code?: unknown }).code).startsWith("SQLITE_BUSY") || performance.now() > giveUpAt) throw err;
+        }
       }
-    };
-    track("schedules", ["INSERT", "UPDATE"], "schedules", "NULL", "NEW.id");
-    track("schedules", ["DELETE"], "schedules", "NULL", "OLD.id");
-    track("occurrences", ["INSERT", "UPDATE"], "attempts", "NULL", "NEW.schedule_id");
-    track("attempts", ["INSERT", "UPDATE OF state, run_id, workflow_status, workflow_conclusion"], "attempts", "NULL",
-      "(SELECT schedule_id FROM occurrences WHERE id = NEW.occurrence_id)");
-    track("attempts", ["UPDATE OF state, run_id"], "runs", "json_extract(NEW.request, '$.repository')", "NULL", "WHEN NEW.state = 'accepted'");
-    track("api_tokens", ["INSERT", "UPDATE OF name, revoked_at, token_hash, permissions, repositories, limits"], "tokens");
-    track("api_tokens", ["UPDATE OF name, revoked_at"], "schedules");
-    track("release_repositories", ["INSERT", "UPDATE OF repository, patch_after_days, patch_cut_at"], "releases", "NEW.repository");
-    track("release_repositories", ["DELETE"], "releases", "OLD.repository");
-    track("webhook", ["INSERT", "UPDATE", "DELETE"], "webhook");
+    });
+    this.last = turn.catch(() => {});
+    return turn;
   }
 
-  takeChanges(): Change[] {
-    const rows = this.db.query("SELECT DISTINCT resource, repository, id FROM dirty").all() as Change[];
-    if (rows.length) this.db.run("DELETE FROM dirty");
-    if (this.tokenUsed && !rows.some((row) => row.resource === "tokens")) rows.push({ resource: "tokens" });
-    this.tokenUsed = false;
-    return rows.map(({ resource, repository, id }) => ({ resource, ...(repository && { repository }), ...(id && { id }) }));
+  /** One statement: part of the caller's transaction, or in turn on its own. */
+  private async query(text: string, values: unknown[]): Promise<Raw[] & { count: number }> {
+    const tx = this.transaction.getStore();
+    return tx?.open ? await tx.sql.unsafe(text, values) : await this.inTurn(async () => await this.db.unsafe(text, values));
   }
 
-  close(): void {
-    this.db.close();
+  private async all(text: string, ...values: unknown[]): Promise<Raw[]> {
+    return [...(await this.query(text, values))];
   }
 
-  /** Run `fn` holding SQLite's write lock, so concurrent ticks and processes serialize. */
-  locked<T>(fn: () => T): T {
-    if (this.db.inTransaction) return this.db.transaction(fn).immediate();
-    let result: T;
-    try {
-      result = this.db.transaction(fn).immediate();
-    } catch (err) {
-      this.heldOutcomes = [];
-      throw err;
-    }
-    const held = this.heldOutcomes;
-    this.heldOutcomes = [];
-    for (const outcome of held) this.tell(outcome);
+  private async get(text: string, ...values: unknown[]): Promise<Raw | null> {
+    return (await this.query(text, values))[0] ?? null;
+  }
+
+  /** The number of rows it wrote. */
+  private async run(text: string, ...values: unknown[]): Promise<number> {
+    return (await this.query(text, values)).count;
+  }
+
+  /**
+   * Run `fn` in a transaction holding the database's write lock, so concurrent ticks and processes serialize. Called
+   * inside another, it is part of that one. Everything else waits meanwhile, so `fn` asks nothing of the network.
+   */
+  async locked<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.transaction.getStore()?.open) return fn();
+    const { result, outcomes } = await this.inTurn(() => this.db.begin("immediate", async (sql) => {
+      const tx: Transaction = { sql, open: true, changes: new Map(), outcomes: [] };
+      try {
+        return await this.transaction.run(tx, async () => {
+          const result = await fn();
+          await this.logChanges([...tx.changes.keys()]);
+          return { result, outcomes: tx.outcomes };
+        });
+      } finally {
+        tx.open = false;
+      }
+    }));
+    for (const outcome of outcomes) this.tell(outcome);
     return result;
   }
 
-  /** Rows written through this connection since it opened; it grows whenever anything changes. */
-  changes(): number {
-    return (this.db.query("SELECT total_changes() AS n").get() as { n: number }).n;
+  // The change log
+
+  /** Enter these in the log when the transaction commits. */
+  private changed(...changes: Change[]): void {
+    const tx = this.transaction.getStore()!;
+    for (const change of changes) tx.changes.set(JSON.stringify(change), change);
   }
 
-  ping(): boolean {
-    return this.db.query("SELECT 1 AS ok").get() !== null;
+  /** One write that open pages show, and what they are to read again if it wrote anything. The number of rows it wrote. */
+  private write(changes: Change[], text: string, ...values: unknown[]): Promise<number> {
+    return this.locked(async () => {
+      const count = await this.run(text, ...values);
+      if (count) this.changed(...changes);
+      return count;
+    });
+  }
+
+  private async logChanges(entries: string[]): Promise<void> {
+    if (!entries.length) return;
+    const { revision } = (await this.get("UPDATE change_counter SET revision = revision + ? RETURNING revision", entries.length)) as { revision: number };
+    for (const [i, entry] of entries.entries()) await this.run("INSERT INTO changes (revision, change) VALUES (?, ?)", revision - entries.length + 1 + i, entry);
+    await this.run("DELETE FROM changes WHERE revision <= ?", revision - CHANGES_KEPT);
+  }
+
+  /** Log something that happened without a write that says so, such as a delivery or a run's progress. */
+  async record(changes: Change[]): Promise<void> {
+    if (changes.length) await this.locked(async () => this.changed(...changes));
+  }
+
+  /** The number of the log's newest entry. */
+  async revision(): Promise<number> {
+    return ((await this.get("SELECT revision FROM change_counter")) as { revision: number }).revision;
+  }
+
+  /** The log's entries after `since` up to `through`, each once; null when it does not have them all, or never had that `since`. */
+  async changesBetween(since: number, through: number): Promise<Change[] | null> {
+    if (since === through) return [];
+    const rows = await this.all("SELECT change FROM changes WHERE revision > ? AND revision <= ?", since, through);
+    return rows.length === through - since ? [...new Set(rows.map((r) => r.change as string))].map((change) => JSON.parse(change)) : null;
+  }
+
+  async ping(): Promise<boolean> {
+    return await this.get("SELECT 1 AS ok") !== null;
   }
 
   // GitHub usage
 
   /** Add counts to their hours' totals, and drop the hours before `keepSince`. */
-  addUsage(rows: Iterable<UsageRow>, keepSince: number): void {
-    this.locked(() => {
-      const add = this.db.query("INSERT INTO github_usage (hour, cause, answer, n) VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET n = n + excluded.n");
-      for (const { hour, cause, answer, n } of rows) add.run(hour, cause, answer, n);
-      this.db.query("DELETE FROM github_usage WHERE hour < ?").run(keepSince);
+  async addUsage(rows: Iterable<UsageRow>, keepSince: number): Promise<void> {
+    await this.locked(async () => {
+      for (const { hour, cause, answer, n } of rows) {
+        await this.run("INSERT INTO github_usage (hour, cause, answer, n) VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET n = n + excluded.n", hour, cause, answer, n);
+      }
+      await this.run("DELETE FROM github_usage WHERE hour < ?", keepSince);
     });
   }
 
   /** The totals of the hours that start after `after`, oldest first. */
-  usageSince(after: number): UsageRow[] {
-    return this.db.query("SELECT hour, cause, answer, n FROM github_usage WHERE hour > ? ORDER BY hour, cause, answer").all(after) as UsageRow[];
+  async usageSince(after: number): Promise<UsageRow[]> {
+    return await this.all("SELECT hour, cause, answer, n FROM github_usage WHERE hour > ? ORDER BY hour, cause, answer", after) as UsageRow[];
   }
 
   // Sessions
 
   /** Stores a session and drops expired ones. */
-  insertSession(idHash: string, identity: string, expiresAt: number, now: number): void {
-    this.db.query("DELETE FROM sessions WHERE expires_at <= ?").run(now);
-    this.db.query("INSERT INTO sessions (id_hash, identity, expires_at) VALUES (?, ?, ?)").run(idHash, identity, expiresAt);
+  async insertSession(idHash: string, identity: string, expiresAt: number, now: number): Promise<void> {
+    await this.run("DELETE FROM sessions WHERE expires_at <= ?", now);
+    await this.run("INSERT INTO sessions (id_hash, identity, expires_at) VALUES (?, ?, ?)", idHash, identity, expiresAt);
   }
 
   /** The session's identity JSON, or null when it is unknown or expired. */
-  getSession(idHash: string, now: number): string | null {
-    const row = this.db.query("SELECT identity FROM sessions WHERE id_hash = ? AND expires_at > ?").get(idHash, now) as { identity: string } | null;
+  async getSession(idHash: string, now: number): Promise<string | null> {
+    const row = await this.get("SELECT identity FROM sessions WHERE id_hash = ? AND expires_at > ?", idHash, now) as { identity: string } | null;
     return row?.identity ?? null;
   }
 
-  updateSessionIdentity(idHash: string, identity: string, now: number): boolean {
-    return this.db.query("UPDATE sessions SET identity = ? WHERE id_hash = ? AND expires_at > ?").run(identity, idHash, now).changes === 1;
+  async updateSessionIdentity(idHash: string, identity: string, now: number): Promise<boolean> {
+    return (await this.run("UPDATE sessions SET identity = ? WHERE id_hash = ? AND expires_at > ?", identity, idHash, now)) === 1;
   }
 
   /** Move a live session's expiry out to `expiresAt`, unless it already runs past `unless`. True when it moved. */
-  renewSession(idHash: string, now: number, expiresAt: number, unless: number): boolean {
-    return this.db.query("UPDATE sessions SET expires_at = ? WHERE id_hash = ? AND expires_at > ? AND expires_at <= ?").run(expiresAt, idHash, now, unless).changes === 1;
+  async renewSession(idHash: string, now: number, expiresAt: number, unless: number): Promise<boolean> {
+    return (await this.run("UPDATE sessions SET expires_at = ? WHERE id_hash = ? AND expires_at > ? AND expires_at <= ?", expiresAt, idHash, now, unless)) === 1;
   }
 
-  deleteSession(idHash: string): void {
-    this.db.query("DELETE FROM sessions WHERE id_hash = ?").run(idHash);
+  async deleteSession(idHash: string): Promise<void> {
+    await this.run("DELETE FROM sessions WHERE id_hash = ?", idHash);
   }
 
   // API tokens: every read and write below sees only unrevoked tokens.
 
-  listTokens(): TokenRow[] {
-    return this.db.query(`SELECT ${TOKEN_COLUMNS} FROM api_tokens WHERE revoked_at IS NULL ORDER BY name, id`).all().map((r) => token(r as Raw));
+  async listTokens(): Promise<TokenRow[]> {
+    return (await this.all(`SELECT ${TOKEN_COLUMNS} FROM api_tokens WHERE revoked_at IS NULL ORDER BY name, id`)).map((r) => token(r));
   }
 
-  getToken(id: number): TokenRow | null {
-    const raw = this.db.query(`SELECT ${TOKEN_COLUMNS} FROM api_tokens WHERE id = ? AND revoked_at IS NULL`).get(id);
-    return raw ? token(raw as Raw) : null;
+  async getToken(id: number): Promise<TokenRow | null> {
+    const raw = await this.get(`SELECT ${TOKEN_COLUMNS} FROM api_tokens WHERE id = ? AND revoked_at IS NULL`, id);
+    return raw ? token(raw) : null;
   }
 
-  tokenByHash(hash: string): TokenRow | null {
-    const raw = this.db.query(`SELECT ${TOKEN_COLUMNS} FROM api_tokens WHERE token_hash = ? AND revoked_at IS NULL`).get(hash);
-    return raw ? token(raw as Raw) : null;
+  async tokenByHash(hash: string): Promise<TokenRow | null> {
+    const raw = await this.get(`SELECT ${TOKEN_COLUMNS} FROM api_tokens WHERE token_hash = ? AND revoked_at IS NULL`, hash);
+    return raw ? token(raw) : null;
   }
 
-  insertToken(f: TokenFields, hash: string, now: number): TokenRow {
-    const raw = this.db
-      .query(`INSERT INTO api_tokens (name, token_hash, permissions, repositories, limits, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING ${TOKEN_COLUMNS}`)
-      .get(f.name, hash, JSON.stringify(f.permissions), f.repositories && JSON.stringify(f.repositories), JSON.stringify(f.limits), now);
-    return token(raw as Raw);
+  async insertToken(f: TokenFields, hash: string, now: number): Promise<TokenRow> {
+    return this.locked(async () => {
+      const raw = await this.get(
+        `INSERT INTO api_tokens (name, token_hash, permissions, repositories, limits, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING ${TOKEN_COLUMNS}`,
+        f.name, hash, JSON.stringify(f.permissions), f.repositories && JSON.stringify(f.repositories), JSON.stringify(f.limits), now,
+      );
+      this.changed({ resource: "tokens" });
+      return token(raw!);
+    });
   }
 
-  updateToken(id: number, f: TokenFields): void {
-    this.db
-      .query("UPDATE api_tokens SET name = ?, permissions = ?, repositories = ?, limits = ? WHERE id = ? AND revoked_at IS NULL")
-      .run(f.name, JSON.stringify(f.permissions), f.repositories && JSON.stringify(f.repositories), JSON.stringify(f.limits), id);
+  async updateToken(id: number, f: TokenFields): Promise<void> {
+    await this.write(TOKEN_AND_CREATOR,
+      "UPDATE api_tokens SET name = ?, permissions = ?, repositories = ?, limits = ? WHERE id = ? AND revoked_at IS NULL",
+      f.name, JSON.stringify(f.permissions), f.repositories && JSON.stringify(f.repositories), JSON.stringify(f.limits), id,
+    );
   }
 
-  setTokenHash(id: number, hash: string): void {
-    this.db.query("UPDATE api_tokens SET token_hash = ? WHERE id = ? AND revoked_at IS NULL").run(hash, id);
+  async setTokenHash(id: number, hash: string): Promise<void> {
+    await this.write([{ resource: "tokens" }], "UPDATE api_tokens SET token_hash = ? WHERE id = ? AND revoked_at IS NULL", hash, id);
   }
 
   /**
    * The time to give a GitHub read that starts now: after whatever is saved, so that its answer replaces that, and
    * after the mark it answers. Usually it is just `now`.
    */
-  readStart(kind: SavedKind, repository: string, now: number): number {
-    const row = this.db.query("SELECT MAX(checked_at, marked_at + 1) AS after FROM page_snapshots WHERE kind = ? AND repository = ?").get(kind, repository) as { after: number } | null;
+  async readStart(kind: SavedKind, repository: string, now: number): Promise<number> {
+    const row = await this.get("SELECT MAX(checked_at, marked_at + 1) AS after FROM page_snapshots WHERE kind = ? AND repository = ?", kind, repository) as { after: number } | null;
     return Math.max(now, row?.after ?? 0);
   }
 
@@ -506,77 +595,74 @@ export class Store {
    * `active` says something in it is still running. `outdated` saves it marked, for a read overtaken by a change.
    * A release view is saved only for a repository on the Releases page.
    */
-  remember(source: string, kind: SavedKind, repository: string, answer: { checkedAt: string }, { active, outdated }: { active: boolean; outdated: boolean }): void {
+  async remember(source: string, kind: SavedKind, repository: string, answer: { checkedAt: string }, { active, outdated }: { active: boolean; outdated: boolean }): Promise<void> {
     const checkedAt = Date.parse(answer.checkedAt);
-    this.db.query(`INSERT INTO page_snapshots (kind, repository, source, answer, checked_at, active, marked_at)
+    await this.run(`INSERT INTO page_snapshots (kind, repository, source, answer, checked_at, active, marked_at)
       SELECT ?, ?, ?, ?, ?, ?, ? WHERE ? = 'runs' OR EXISTS (SELECT 1 FROM release_repositories WHERE repository = ?)
       ON CONFLICT (kind, repository) DO UPDATE SET source = excluded.source, answer = excluded.answer, checked_at = excluded.checked_at,
         active = excluded.active, marked_at = MAX(marked_at, excluded.marked_at)
-      WHERE checked_at <= excluded.checked_at`)
-      .run(kind, repository, source, JSON.stringify(answer), checkedAt, active ? 1 : 0, outdated ? checkedAt : 0, kind, repository);
+      WHERE checked_at <= excluded.checked_at`, kind, repository, source, JSON.stringify(answer), checkedAt, active ? 1 : 0, outdated ? checkedAt : 0, kind, repository);
   }
 
   /**
    * Something happened in a repository: these of its saved answers need reading again, and so does its release view if
    * it is on the Releases page and has none yet. The mark is later than any read that has started, so only one after it clears it.
    */
-  markSaved(source: string, kinds: SavedKind[], repository: string, now: number): void {
-    this.locked(() => {
-      if (kinds.includes("release")) this.db.query(`INSERT INTO page_snapshots (kind, repository, source, answer)
-        SELECT 'release', repository, ?, ? FROM release_repositories WHERE repository = ? ON CONFLICT DO NOTHING`).run(source, UNREAD, repository);
-      this.db.query("UPDATE page_snapshots SET marked_at = MAX(?, checked_at, marked_at + 1) WHERE repository = ? AND kind IN (SELECT value FROM json_each(?))").run(now, repository, JSON.stringify(kinds));
+  async markSaved(source: string, kinds: SavedKind[], repository: string, now: number): Promise<void> {
+    await this.locked(async () => {
+      if (kinds.includes("release")) await this.run(`INSERT INTO page_snapshots (kind, repository, source, answer)
+        SELECT 'release', repository, ?, ? FROM release_repositories WHERE repository = ? ON CONFLICT DO NOTHING`, source, UNREAD, repository);
+      await this.run("UPDATE page_snapshots SET marked_at = MAX(?, checked_at, marked_at + 1) WHERE repository = ? AND kind IN (SELECT value FROM json_each(?))", now, repository, JSON.stringify(kinds));
     });
   }
 
   /** The saved answers marked since their read started. */
-  markedAnswers(source: string): { kind: SavedKind; repository: string }[] {
-    return this.db.query("SELECT kind, repository FROM page_snapshots WHERE source = ? AND marked_at > 0 AND marked_at >= checked_at").all(source) as { kind: SavedKind; repository: string }[];
+  async markedAnswers(source: string): Promise<{ kind: SavedKind; repository: string }[]> {
+    return await this.all("SELECT kind, repository FROM page_snapshots WHERE source = ? AND marked_at > 0 AND marked_at >= checked_at", source) as { kind: SavedKind; repository: string }[];
   }
 
   /** The repositories something is saved of, and those on the Releases page. */
-  knownRepositories(source: string): string[] {
-    return (this.db.query("SELECT repository FROM release_repositories UNION SELECT repository FROM page_snapshots WHERE source = ? AND repository <> ''").all(source) as { repository: string }[]).map((r) => r.repository);
+  async knownRepositories(source: string): Promise<string[]> {
+    return (await this.all("SELECT repository FROM release_repositories UNION SELECT repository FROM page_snapshots WHERE source = ? AND repository <> ''", source) as { repository: string }[]).map((r) => r.repository);
   }
 
   /** Nothing of this repository is to be read again. */
-  unmark(repository: string): void {
-    this.db.query("UPDATE page_snapshots SET marked_at = 0 WHERE repository = ?").run(repository);
+  async unmark(repository: string): Promise<void> {
+    await this.run("UPDATE page_snapshots SET marked_at = 0 WHERE repository = ?", repository);
   }
 
   /** A saved answer that may stand for reading GitHub: nothing marked it since, and it is young enough, `idleMs` with nothing in it running. */
-  currentAnswer(source: string, kind: SavedKind, repository: string, now: number, idleMs: number): unknown {
-    const row = this.db.query("SELECT answer, checked_at AS checkedAt, active FROM page_snapshots WHERE kind = ? AND repository = ? AND source = ? AND checked_at > marked_at")
-      .get(kind, repository, source) as { answer: string; checkedAt: number; active: number } | null;
+  async currentAnswer(source: string, kind: SavedKind, repository: string, now: number, idleMs: number): Promise<unknown> {
+    const row = await this.get("SELECT answer, checked_at AS checkedAt, active FROM page_snapshots WHERE kind = ? AND repository = ? AND source = ? AND checked_at > marked_at", kind, repository, source) as { answer: string; checkedAt: number; active: number } | null;
     // Dated further ahead than its lifetime, it was read before the clock was set back, and its age is unknown.
     return row && Math.abs(now - row.checkedAt) < (row.active ? ACTIVE_ANSWER_MS : idleMs) ? JSON.parse(row.answer) : null;
   }
 
   /** The saved run lists, however old: one repository's, or those of every repository `rememberAllRuns` named. */
-  savedRuns(source: string, repository: string): unknown[] {
-    const rows = this.db.query(`SELECT answer FROM page_snapshots WHERE kind = 'runs' AND source = ?1 AND repository <> '' AND (repository = ?2 OR (?2 = '' AND repository IN (
-        SELECT value FROM page_snapshots a, json_each(a.answer) WHERE a.kind = 'runs' AND a.repository = '' AND a.source = ?1)))`)
-      .all(source, repository) as { answer: string }[];
+  async savedRuns(source: string, repository: string): Promise<unknown[]> {
+    const rows = await this.all(`SELECT answer FROM page_snapshots WHERE kind = 'runs' AND source = ?1 AND repository <> '' AND (repository = ?2 OR (?2 = '' AND repository IN (
+        SELECT value FROM page_snapshots a, json_each(a.answer) WHERE a.kind = 'runs' AND a.repository = '' AND a.source = ?1)))`, source, repository) as { answer: string }[];
     return rows.map((row) => JSON.parse(row.answer));
   }
 
   /** Every one of these repositories has a saved run list, and together they are the list of all runs. */
-  rememberAllRuns(source: string, repositories: string[]): void {
-    this.db.query(`INSERT INTO page_snapshots (kind, repository, source, answer) VALUES ('runs', '', ?, ?)
+  async rememberAllRuns(source: string, repositories: string[]): Promise<void> {
+    await this.run(`INSERT INTO page_snapshots (kind, repository, source, answer) VALUES ('runs', '', ?, ?)
       ON CONFLICT (kind, repository) DO UPDATE SET source = excluded.source, answer = excluded.answer
-      WHERE source <> excluded.source OR answer <> excluded.answer`).run(source, JSON.stringify(repositories));
+      WHERE source <> excluded.source OR answer <> excluded.answer`, source, JSON.stringify(repositories));
   }
 
   /** A repository's saved release view, however old; null without one. */
-  savedRelease(source: string, repository: string): unknown {
-    const row = this.db.query("SELECT answer FROM page_snapshots WHERE kind = 'release' AND repository = ? AND source = ?").get(repository, source) as { answer: string } | null;
+  async savedRelease(source: string, repository: string): Promise<unknown> {
+    const row = await this.get("SELECT answer FROM page_snapshots WHERE kind = 'release' AND repository = ? AND source = ?", repository, source) as { answer: string } | null;
     return row && JSON.parse(row.answer);
   }
 
   /** The Releases page's repositories and the saved view of each that has one, however old. */
-  releasePage(source: string): { repositories: string[]; known: Record<string, unknown> } {
-    const rows = this.db.query(`SELECT r.repository, s.answer FROM release_repositories r
+  async releasePage(source: string): Promise<{ repositories: string[]; known: Record<string, unknown> }> {
+    const rows = await this.all(`SELECT r.repository, s.answer FROM release_repositories r
       LEFT JOIN page_snapshots s ON s.kind = 'release' AND s.repository = r.repository AND s.source = ? AND s.answer <> ?
-      ORDER BY r.repository`).all(source, UNREAD) as { repository: string; answer: string | null }[];
+      ORDER BY r.repository`, source, UNREAD) as { repository: string; answer: string | null }[];
     return {
       repositories: rows.map((r) => r.repository),
       known: Object.fromEntries(rows.flatMap((r) => r.answer ? [[r.repository, JSON.parse(r.answer)]] : [])),
@@ -584,263 +670,256 @@ export class Store {
   }
 
   /** A saved answer that cannot change, or undefined. */
-  fixedAnswer(source: string, kind: FixedKind, repository: string, key: string): unknown {
-    const row = this.db.query("SELECT answer FROM fixed_answers WHERE repository = ? AND kind = ? AND key = ? AND source = ?").get(repository, kind, key, source) as { answer: string } | null;
+  async fixedAnswer(source: string, kind: FixedKind, repository: string, key: string): Promise<unknown> {
+    const row = await this.get("SELECT answer FROM fixed_answers WHERE repository = ? AND kind = ? AND key = ? AND source = ?", repository, kind, key, source) as { answer: string } | null;
     return row ? JSON.parse(row.answer) : undefined;
   }
 
   /** Save an answer that cannot change, for a repository on the Releases page, in place of the oldest past the limit. */
-  keepFixed(source: string, kind: FixedKind, repository: string, key: string, answer: unknown): void {
-    this.locked(() => {
-      this.db.query(`INSERT OR REPLACE INTO fixed_answers (repository, kind, key, source, answer)
-        SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM release_repositories WHERE repository = ?1)`).run(repository, kind, key, source, JSON.stringify(answer));
-      this.db.query(`DELETE FROM fixed_answers WHERE repository = ?1 AND kind = ?2 AND id NOT IN (
-        SELECT id FROM fixed_answers WHERE repository = ?1 AND kind = ?2 ORDER BY id DESC LIMIT ?3)`).run(repository, kind, FIXED_KEPT);
+  async keepFixed(source: string, kind: FixedKind, repository: string, key: string, answer: unknown): Promise<void> {
+    await this.locked(async () => {
+      await this.run(`INSERT OR REPLACE INTO fixed_answers (repository, kind, key, source, answer)
+        SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS (SELECT 1 FROM release_repositories WHERE repository = ?1)`, repository, kind, key, source, JSON.stringify(answer));
+      await this.run(`DELETE FROM fixed_answers WHERE repository = ?1 AND kind = ?2 AND id NOT IN (
+        SELECT id FROM fixed_answers WHERE repository = ?1 AND kind = ?2 ORDER BY id DESC LIMIT ?3)`, repository, kind, FIXED_KEPT);
+    });
+  }
+
+  /** Write one repository's row on the Releases page, logged as that row spells its name. False when there is none. */
+  private releaseWrite(text: string, ...values: unknown[]): Promise<boolean> {
+    return this.locked(async () => {
+      const row = (await this.get(`${text} RETURNING repository`, ...values)) as { repository: string } | null;
+      if (row) this.changed({ resource: "releases", repository: row.repository });
+      return row !== null;
     });
   }
 
   /** The repositories on the Releases page, by name. */
-  listReleaseRepositories(): string[] {
-    return (this.db.query("SELECT repository FROM release_repositories ORDER BY repository COLLATE NOCASE").all() as { repository: string }[]).map((r) => r.repository);
+  async listReleaseRepositories(): Promise<string[]> {
+    return (await this.all("SELECT repository FROM release_repositories ORDER BY repository COLLATE NOCASE") as { repository: string }[]).map((r) => r.repository);
   }
 
   /** Adding one already there keeps it, with the spelling given now. */
-  addReleaseRepository(repository: string, now: number): void {
-    this.db.query("INSERT INTO release_repositories (repository, added_at) VALUES (?, ?) ON CONFLICT (repository) DO UPDATE SET repository = excluded.repository").run(repository, now);
+  async addReleaseRepository(repository: string, now: number): Promise<void> {
+    await this.releaseWrite("INSERT INTO release_repositories (repository, added_at) VALUES (?, ?) ON CONFLICT (repository) DO UPDATE SET repository = excluded.repository", repository, now);
   }
 
-  removeReleaseRepository(repository: string): boolean {
-    return this.db.query("DELETE FROM release_repositories WHERE repository = ?").run(repository).changes === 1;
+  async removeReleaseRepository(repository: string): Promise<boolean> {
+    return this.releaseWrite("DELETE FROM release_repositories WHERE repository = ?", repository);
   }
 
   /** The days a repository on the Releases page may go without a release before a patch is cut; null when off. */
-  patchAfterDays(repository: string): number | null {
-    return (this.db.query("SELECT patch_after_days AS days FROM release_repositories WHERE repository = ?").get(repository) as { days: number | null } | null)?.days ?? null;
+  async patchAfterDays(repository: string): Promise<number | null> {
+    return (await this.get("SELECT patch_after_days AS days FROM release_repositories WHERE repository = ?", repository) as { days: number | null } | null)?.days ?? null;
   }
 
   /** Changing the days has the next tick check again. False when the repository is not on the page. */
-  setPatchAfterDays(repository: string, days: number | null): boolean {
-    return this.db.query("UPDATE release_repositories SET patch_after_days = ?, patch_checked_at = NULL WHERE repository = ?").run(days, repository).changes === 1;
+  async setPatchAfterDays(repository: string, days: number | null): Promise<boolean> {
+    return this.releaseWrite("UPDATE release_repositories SET patch_after_days = ?, patch_checked_at = NULL WHERE repository = ?", days, repository);
   }
 
   /** The automatic patch last cut for a repository and when, or null. */
-  patchCut(repository: string): { tag: string; at: number } | null {
-    const row = this.db.query("SELECT patch_cut_tag AS tag, patch_cut_at AS at FROM release_repositories WHERE repository = ?").get(repository) as { tag: string | null; at: number | null } | null;
+  async patchCut(repository: string): Promise<{ tag: string; at: number } | null> {
+    const row = await this.get("SELECT patch_cut_tag AS tag, patch_cut_at AS at FROM release_repositories WHERE repository = ?", repository) as { tag: string | null; at: number | null } | null;
     return row?.tag && row.at !== null ? { tag: row.tag, at: row.at } : null;
   }
 
-  recordPatchCut(repository: string, tag: string, at: number): void {
-    this.db.query("UPDATE release_repositories SET patch_cut_tag = ?, patch_cut_at = ? WHERE repository = ?").run(tag, at, repository);
+  async recordPatchCut(repository: string, tag: string, at: number): Promise<void> {
+    await this.releaseWrite("UPDATE release_repositories SET patch_cut_tag = ?, patch_cut_at = ? WHERE repository = ?", tag, at, repository);
   }
 
   /** Repositories with an automatic patch release last checked at or before `before`, now marked checked at `now`. */
-  claimPatchChecks(before: number, now: number): { repository: string; days: number }[] {
-    return this.locked(() => {
-      const due = this.db
-        .query("SELECT repository, patch_after_days AS days FROM release_repositories WHERE patch_after_days IS NOT NULL AND (patch_checked_at IS NULL OR patch_checked_at <= ?)")
-        .all(before) as { repository: string; days: number }[];
-      for (const r of due) this.db.query("UPDATE release_repositories SET patch_checked_at = ? WHERE repository = ?").run(now, r.repository);
+  async claimPatchChecks(before: number, now: number): Promise<{ repository: string; days: number }[]> {
+    return this.locked(async () => {
+      const due = await this.all("SELECT repository, patch_after_days AS days FROM release_repositories WHERE patch_after_days IS NOT NULL AND (patch_checked_at IS NULL OR patch_checked_at <= ?)", before) as { repository: string; days: number }[];
+      for (const r of due) await this.run("UPDATE release_repositories SET patch_checked_at = ? WHERE repository = ?", now, r.repository);
       return due;
     });
   }
 
   /** The webhook's secret, its last delivery and the last catch-up; null while it is off. */
-  getWebhook(): WebhookRow | null {
-    const row = this.db.query("SELECT secret, created_at AS createdAt, delivered_at AS deliveredAt, event, repository, catch_up AS catchUp FROM webhook").get() as Raw | null;
+  async getWebhook(): Promise<WebhookRow | null> {
+    const row = await this.get("SELECT secret, created_at AS createdAt, delivered_at AS deliveredAt, event, repository, catch_up AS catchUp FROM webhook") as Raw | null;
     return row && ({ ...row, catchUp: JSON.parse((row.catchUp as string | null) ?? "null") } as WebhookRow);
   }
 
-  deleteWebhook(): void {
-    this.db.query("DELETE FROM webhook").run();
+  async deleteWebhook(): Promise<void> {
+    await this.write([{ resource: "webhook" }], "DELETE FROM webhook");
   }
 
-  recordCatchUp(catchUp: CatchUp): void {
-    this.db.query("UPDATE webhook SET catch_up = ?").run(JSON.stringify(catchUp));
+  /** What a look for the webhook with this secret found. One turned off or given a new secret meanwhile is another, which it says nothing of. */
+  async recordCatchUp(secret: string, catchUp: CatchUp): Promise<void> {
+    await this.write([{ resource: "webhook" }], "UPDATE webhook SET catch_up = ? WHERE secret = ?", JSON.stringify(catchUp), secret);
   }
 
   /** A new secret replaces the old one, and with it the record of deliveries signed by the old one. */
-  setWebhookSecret(secret: string, now: number): void {
-    this.db.query("INSERT OR REPLACE INTO webhook (id, secret, created_at) VALUES (1, ?, ?)").run(secret, now);
+  async setWebhookSecret(secret: string, now: number): Promise<void> {
+    await this.write([{ resource: "webhook" }], "INSERT OR REPLACE INTO webhook (id, secret, created_at) VALUES (1, ?, ?)", secret, now);
   }
 
-  recordDelivery(event: string, repository: string | null, now: number): void {
-    this.db.query("UPDATE webhook SET delivered_at = ?, event = ?, repository = ?").run(now, event, repository);
+  async recordDelivery(event: string, repository: string | null, now: number): Promise<void> {
+    await this.write([{ resource: "webhook" }], "UPDATE webhook SET delivered_at = ?, event = ?, repository = ?", now, event, repository);
   }
 
-  revokeToken(id: number, now: number): boolean {
-    return this.db.query("UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL").run(now, id).changes === 1;
+  async revokeToken(id: number, now: number): Promise<boolean> {
+    return (await this.write(TOKEN_AND_CREATOR, "UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL", now, id)) === 1;
   }
 
-  /** Record a use, unless one was recorded within the interval. */
-  touchToken(id: number, now: number, minIntervalMs: number): void {
-    // Ordinary reads keep the single throttled write. Coalesce that signal in memory until the next tick.
-    const result = this.db.query("UPDATE api_tokens SET last_used_at = ? WHERE id = ? AND (last_used_at IS NULL OR last_used_at <= ?)").run(now, id, now - minIntervalMs);
-    if (result.changes) this.tokenUsed = true;
+  /** Record a use, unless one was recorded within the interval. Most uses were, and then nothing waits for the write lock. */
+  async touchToken({ id, lastUsedAt }: Pick<TokenRow, "id" | "lastUsedAt">, now: number, minIntervalMs: number): Promise<void> {
+    if (lastUsedAt !== null && lastUsedAt > now - minIntervalMs) return;
+    await this.write([{ resource: "tokens" }], "UPDATE api_tokens SET last_used_at = ? WHERE id = ? AND (last_used_at IS NULL OR last_used_at <= ?)", now, id, now - minIntervalMs);
   }
 
   // Schedules
 
-  listSchedules(): ScheduleRow[] {
-    return this.db.query(`${SCHEDULE_SELECT} ORDER BY s.name, s.id`).all().map((r) => schedule(r as Raw));
+  async listSchedules(): Promise<ScheduleRow[]> {
+    return (await this.all(`${SCHEDULE_SELECT} ORDER BY s.name, s.id`)).map((r) => schedule(r));
   }
 
   /** Include missing next times so advance can recompute them under the schedule lock. */
-  enabledScheduleIds(through: number): number[] {
-    return (this.db.query("SELECT id FROM schedules WHERE enabled = 1 AND (next_run_at IS NULL OR next_run_at <= ?)").all(through) as { id: number }[]).map((r) => r.id);
+  async enabledScheduleIds(through: number): Promise<number[]> {
+    return (await this.all("SELECT id FROM schedules WHERE enabled = 1 AND (next_run_at IS NULL OR next_run_at <= ?)", through) as { id: number }[]).map((r) => r.id);
   }
 
-  getSchedule(id: number): ScheduleRow | null {
-    const raw = this.db.query(`${SCHEDULE_SELECT} WHERE s.id = ?`).get(id);
-    return raw ? schedule(raw as Raw) : null;
+  async getSchedule(id: number): Promise<ScheduleRow | null> {
+    const raw = await this.get(`${SCHEDULE_SELECT} WHERE s.id = ?`, id);
+    return raw ? schedule(raw) : null;
   }
 
   /** The schedule this token created under this name; the index allows at most one. */
-  tokenScheduleNamed(tokenId: number, name: string): ScheduleRow | null {
-    const raw = this.db.query(`${SCHEDULE_SELECT} WHERE s.created_by_token_id = ? AND s.name = ?`).get(tokenId, name);
-    return raw ? schedule(raw as Raw) : null;
+  async tokenScheduleNamed(tokenId: number, name: string): Promise<ScheduleRow | null> {
+    const raw = await this.get(`${SCHEDULE_SELECT} WHERE s.created_by_token_id = ? AND s.name = ?`, tokenId, name);
+    return raw ? schedule(raw) : null;
   }
 
-  countTokenSchedules(tokenId: number): number {
-    return (this.db.query("SELECT COUNT(*) AS n FROM schedules WHERE created_by_token_id = ?").get(tokenId) as { n: number }).n;
+  async countTokenSchedules(tokenId: number): Promise<number> {
+    return (await this.get("SELECT COUNT(*) AS n FROM schedules WHERE created_by_token_id = ?", tokenId) as { n: number }).n;
   }
 
-  insertSchedule(f: ScheduleFields, cursorAt: number, nextRunAt: number | null, now: number, createdByTokenId: number | null): number {
-    const row = this.db
-      .query(
+  insertSchedule(f: ScheduleFields, cursorAt: number, nextRunAt: number | null, now: number, createdByTokenId: number | null): Promise<number> {
+    return this.locked(async () => {
+      const { id } = (await this.get(
         `INSERT INTO schedules (name, repository, workflow, ref, inputs, cron, timezone, enabled, cursor_at, next_run_at, created_at, updated_at, created_by_token_id)
          VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?) RETURNING id`,
-      )
-      .get(f.name, f.repository, f.workflow, f.ref, JSON.stringify(f.inputs), f.cron, f.timezone, cursorAt, nextRunAt, now, now, createdByTokenId) as {
-      id: number;
-    };
-    return row.id;
+        f.name, f.repository, f.workflow, f.ref, JSON.stringify(f.inputs), f.cron, f.timezone, cursorAt, nextRunAt, now, now, createdByTokenId,
+      )) as { id: number };
+      this.changed({ resource: "schedules", id });
+      return id;
+    });
   }
 
-  updateSchedule(id: number, f: ScheduleFields, cursorAt: number, nextRunAt: number | null, now: number): void {
-    this.db
-      .query(
-        `UPDATE schedules SET name = ?, repository = ?, workflow = ?, ref = ?, inputs = ?, cron = ?, timezone = ?,
-           cursor_at = ?, next_run_at = ?, updated_at = ? WHERE id = ?`,
-      )
-      .run(f.name, f.repository, f.workflow, f.ref, JSON.stringify(f.inputs), f.cron, f.timezone, cursorAt, nextRunAt, now, id);
+  async updateSchedule(id: number, f: ScheduleFields, cursorAt: number, nextRunAt: number | null, now: number): Promise<void> {
+    await this.write([{ resource: "schedules", id }],
+      `UPDATE schedules SET name = ?, repository = ?, workflow = ?, ref = ?, inputs = ?, cron = ?, timezone = ?,
+         cursor_at = ?, next_run_at = ?, updated_at = ? WHERE id = ?`,
+      f.name, f.repository, f.workflow, f.ref, JSON.stringify(f.inputs), f.cron, f.timezone, cursorAt, nextRunAt, now, id,
+    );
   }
 
-  setEnabled(id: number, enabled: boolean, cursorAt: number, nextRunAt: number | null, now: number): void {
-    this.db
-      .query("UPDATE schedules SET enabled = ?, cursor_at = ?, next_run_at = ?, updated_at = ? WHERE id = ?")
-      .run(enabled ? 1 : 0, cursorAt, nextRunAt, now, id);
+  async setEnabled(id: number, enabled: boolean, cursorAt: number, nextRunAt: number | null, now: number): Promise<void> {
+    await this.write([{ resource: "schedules", id }], "UPDATE schedules SET enabled = ?, cursor_at = ?, next_run_at = ?, updated_at = ? WHERE id = ?", enabled ? 1 : 0, cursorAt, nextRunAt, now, id);
   }
 
-  advanceCursor(id: number, cursorAt: number, nextRunAt: number | null): void {
-    this.db.query("UPDATE schedules SET cursor_at = ?, next_run_at = ? WHERE id = ?").run(cursorAt, nextRunAt, id);
+  async advanceCursor(id: number, cursorAt: number, nextRunAt: number | null): Promise<void> {
+    await this.write([{ resource: "schedules", id }], "UPDATE schedules SET cursor_at = ?, next_run_at = ? WHERE id = ?", cursorAt, nextRunAt, id);
   }
 
-  deleteSchedule(id: number): boolean {
-    return this.db.query("DELETE FROM schedules WHERE id = ?").run(id).changes === 1;
+  async deleteSchedule(id: number): Promise<boolean> {
+    return (await this.write([{ resource: "schedules", id }], "DELETE FROM schedules WHERE id = ?", id)) === 1;
   }
 
   // Occurrences
 
   /** Insert an occurrence identified by (schedule, kind, instant). Returns null if it already exists. */
-  insertOccurrence(scheduleId: number, kind: OccurrenceKind, at: number, status: OccurrenceStatus, now: number): number | null {
-    const row = this.db
-      .query(
+  insertOccurrence(scheduleId: number, kind: OccurrenceKind, at: number, status: OccurrenceStatus, now: number): Promise<number | null> {
+    return this.locked(async () => {
+      const row = (await this.get(
         `INSERT INTO occurrences (schedule_id, kind, scheduled_at, status, created_at) VALUES (?, ?, ?, ?, ?)
          ON CONFLICT (schedule_id, kind, scheduled_at) DO NOTHING RETURNING id`,
-      )
-      .get(scheduleId, kind, at, status, now) as { id: number } | null;
-    return row?.id ?? null;
+        scheduleId, kind, at, status, now,
+      )) as { id: number } | null;
+      if (row) this.changed({ resource: "attempts", id: scheduleId });
+      return row?.id ?? null;
+    });
   }
 
-  latestManualAt(scheduleId: number): number | null {
-    return (this.db.query("SELECT MAX(scheduled_at) AS at FROM occurrences WHERE schedule_id = ? AND kind = 'manual'").get(scheduleId) as { at: number | null }).at;
+  async latestManualAt(scheduleId: number): Promise<number | null> {
+    return (await this.get("SELECT MAX(scheduled_at) AS at FROM occurrences WHERE schedule_id = ? AND kind = 'manual'", scheduleId) as { at: number | null }).at;
   }
 
   /**
    * Atomically move a claimed occurrence to attempted and persist the outbound attempt intent,
    * snapshotting the schedule's current request. Returns null when the occurrence is not claimable.
    */
-  beginAttempt(occurrenceId: number, now: number): ClaimedAttempt | null {
-    return this.locked(() => {
-      const moved = this.db
-        .query(
-          `UPDATE occurrences SET status = 'attempted', retry_at = NULL
-           WHERE id = ? AND status = 'claimed' AND (retry_at IS NULL OR retry_at <= ?)`,
-        )
-        .run(occurrenceId, now);
-      if (moved.changes !== 1) return null;
-      const s = this.db
-        .query("SELECT s.repository, s.workflow, s.ref, s.inputs FROM occurrences o JOIN schedules s ON s.id = o.schedule_id WHERE o.id = ?")
-        .get(occurrenceId) as Raw;
+  async beginAttempt(occurrenceId: number, now: number): Promise<ClaimedAttempt | null> {
+    return this.locked(async () => {
+      const moved = await this.run(
+        `UPDATE occurrences SET status = 'attempted', retry_at = NULL
+         WHERE id = ? AND status = 'claimed' AND (retry_at IS NULL OR retry_at <= ?)`,
+        occurrenceId, now,
+      );
+      if (moved !== 1) return null;
+      const s = (await this.get("SELECT s.repository, s.workflow, s.ref, s.inputs FROM occurrences o JOIN schedules s ON s.id = o.schedule_id WHERE o.id = ?", occurrenceId))!;
       const request: DispatchRequest = {
         repository: s.repository as string,
         workflow: s.workflow as string,
         ref: s.ref as string,
         inputs: JSON.parse(s.inputs as string),
       };
-      const { id } = this.db
-        .query("INSERT INTO attempts (occurrence_id, state, request, created_at) VALUES (?, 'pending', ?, ?) RETURNING id")
-        .get(occurrenceId, JSON.stringify(request), now) as { id: number };
+      const { id } = (await this.get("INSERT INTO attempts (occurrence_id, state, request, created_at) VALUES (?, 'pending', ?, ?) RETURNING id", occurrenceId, JSON.stringify(request), now)) as { id: number };
+      await this.attemptChanged(id);
       return { attemptId: id, occurrenceId, request };
     });
   }
 
   /** Record the dispatch outcome. A retryable outcome hands the occurrence back for a later attempt. */
-  finishAttempt(attemptId: number, outcome: AttemptOutcome, now: number): void {
-    const changed = this.locked(() => {
-      const finished = this.db
-        .query(
-          `UPDATE attempts SET state = ?, http_status = ?, error = ?, run_id = ?, run_url = ?, html_url = ?, finished_at = ?
-           WHERE id = ? AND state = 'pending'`,
-        )
-        .run(
-          outcome.state,
-          outcome.httpStatus ?? null,
-          outcome.error ?? null,
-          outcome.runId ?? null,
-          outcome.runUrl ?? null,
-          outcome.htmlUrl ?? null,
-          now,
-          attemptId,
-        ).changes === 1;
+  async finishAttempt(attemptId: number, outcome: AttemptOutcome, now: number): Promise<void> {
+    await this.locked(async () => {
+      const finished = await this.run(
+        `UPDATE attempts SET state = ?, http_status = ?, error = ?, run_id = ?, run_url = ?, html_url = ?, finished_at = ?
+         WHERE id = ? AND state = 'pending'`,
+        outcome.state, outcome.httpStatus ?? null, outcome.error ?? null, outcome.runId ?? null, outcome.runUrl ?? null, outcome.htmlUrl ?? null, now, attemptId,
+      );
       if (outcome.retryAt !== undefined) {
-        this.db
-          .query(
-            "UPDATE occurrences SET status = 'claimed', retry_at = ? WHERE id = (SELECT occurrence_id FROM attempts WHERE id = ?)",
-          )
-          .run(outcome.retryAt, attemptId);
+        await this.run("UPDATE occurrences SET status = 'claimed', retry_at = ? WHERE id = (SELECT occurrence_id FROM attempts WHERE id = ?)", outcome.retryAt, attemptId);
       }
-      return finished;
+      if (finished || outcome.retryAt !== undefined) await this.attemptChanged(attemptId, finished === 1);
+      if (!finished) return;
+      const { state } = outcome;
+      if (state === "rejected" || state === "not_sent") {
+        await this.emit(attemptId, (subject, occurrenceId) => ({ ...subject, type: "dispatch_failed", attemptId, occurrenceId, state, error: outcome.error ?? null }));
+      } else if (state === "unknown") {
+        await this.emit(attemptId, (subject) => ({ ...subject, type: "needs_review", attemptId }));
+      }
     });
-    if (!changed) return;
-    const { state } = outcome;
-    if (state === "rejected" || state === "not_sent") {
-      this.emit(attemptId, (subject, occurrenceId) => ({ ...subject, type: "dispatch_failed", attemptId, occurrenceId, state, error: outcome.error ?? null }));
-    } else if (state === "unknown") {
-      this.emit(attemptId, (subject) => ({ ...subject, type: "needs_review", attemptId }));
-    }
+  }
+
+  /** Enter an attempt in the log. With `linked` it may have gained its run, which its repository's run list then shows. */
+  private async attemptChanged(attemptId: number, linked = false): Promise<void> {
+    const row = await this.get("SELECT o.schedule_id AS scheduleId, a.state, a.request FROM attempts a JOIN occurrences o ON o.id = a.occurrence_id WHERE a.id = ?", attemptId);
+    if (!row) return;
+    this.changed({ resource: "attempts", id: row.scheduleId as number });
+    if (linked && row.state === "accepted") this.changed({ resource: "runs", repository: JSON.parse(row.request as string).repository });
   }
 
   /** Tell the listener about an attempt's outcome, built from the attempt's subject. */
-  private emit(attemptId: number, build: (subject: OutcomeSubject, occurrenceId: number) => StoreOutcome): void {
+  private async emit(attemptId: number, build: (subject: OutcomeSubject, occurrenceId: number) => StoreOutcome): Promise<void> {
     if (!this.onOutcome) return;
-    const row = this.db
-      .query(
-        `SELECT o.schedule_id AS scheduleId, s.name AS schedule, json_extract(a.request, '$.repository') AS repository,
-           json_extract(a.request, '$.workflow') AS workflow, a.occurrence_id AS occurrenceId
-         FROM attempts a JOIN occurrences o ON o.id = a.occurrence_id JOIN schedules s ON s.id = o.schedule_id WHERE a.id = ?`,
-      )
-      .get(attemptId) as (OutcomeSubject & { occurrenceId: number }) | null;
+    const row = (await this.get(
+      `SELECT o.schedule_id AS scheduleId, s.name AS schedule, json_extract(a.request, '$.repository') AS repository,
+         json_extract(a.request, '$.workflow') AS workflow, a.occurrence_id AS occurrenceId
+       FROM attempts a JOIN occurrences o ON o.id = a.occurrence_id JOIN schedules s ON s.id = o.schedule_id WHERE a.id = ?`,
+      attemptId,
+    )) as (OutcomeSubject & { occurrenceId: number }) | null;
     if (!row) return;
     const { occurrenceId, ...subject } = row;
     this.tell(build(subject, occurrenceId));
   }
 
   private tell(outcome: Outcome): void {
-    if (this.db.inTransaction) {
-      this.heldOutcomes.push(outcome);
-      return;
-    }
+    const tx = this.transaction.getStore();
+    if (tx?.open) return void tx.outcomes.push(outcome);
     try {
       this.onOutcome?.(outcome);
     } catch {
@@ -849,229 +928,207 @@ export class Store {
   }
 
   /** After a restart nothing is in flight: a pending attempt may or may not have reached GitHub. */
-  markPendingUnknown(now: number): number {
-    const ids = this.db
-      .query(
+  markPendingUnknown(now: number): Promise<number> {
+    return this.locked(async () => {
+      const ids = (await this.all(
         `UPDATE attempts SET state = 'unknown', finished_at = ?,
            error = 'Service stopped before the dispatch outcome was recorded' WHERE state = 'pending' RETURNING id`,
-      )
-      .all(now) as { id: number }[];
-    for (const { id } of ids) this.emit(id, (subject) => ({ ...subject, type: "needs_review", attemptId: id }));
-    return ids.length;
+        now,
+      )) as { id: number }[];
+      for (const { id } of ids) {
+        await this.attemptChanged(id);
+        await this.emit(id, (subject) => ({ ...subject, type: "needs_review", attemptId: id }));
+      }
+      return ids.length;
+    });
   }
 
-  retryableOccurrences(now: number): OccurrenceRow[] {
-    return this.db
-      .query(
-        `SELECT ${OCCURRENCE_COLUMNS} FROM occurrences o JOIN schedules s ON s.id = o.schedule_id
-         WHERE o.status = 'claimed' AND (o.retry_at IS NULL OR o.retry_at <= ?) AND (o.kind = 'manual' OR s.enabled = 1)`,
-      )
-      .all(now) as OccurrenceRow[];
+  async retryableOccurrences(now: number): Promise<OccurrenceRow[]> {
+    return await this.all(`SELECT ${OCCURRENCE_COLUMNS} FROM occurrences o JOIN schedules s ON s.id = o.schedule_id
+         WHERE o.status = 'claimed' AND (o.retry_at IS NULL OR o.retry_at <= ?) AND (o.kind = 'manual' OR s.enabled = 1)`, now) as OccurrenceRow[];
   }
 
   /** Scheduled occurrences still awaiting a retry are dropped when a paused schedule resumes. */
-  skipClaimedScheduled(scheduleId: number): void {
-    this.db
-      .query("UPDATE occurrences SET status = 'skipped', retry_at = NULL WHERE schedule_id = ? AND kind = 'scheduled' AND status = 'claimed'")
-      .run(scheduleId);
+  async skipClaimedScheduled(scheduleId: number): Promise<void> {
+    await this.write([{ resource: "attempts", id: scheduleId }], "UPDATE occurrences SET status = 'skipped', retry_at = NULL WHERE schedule_id = ? AND kind = 'scheduled' AND status = 'claimed'", scheduleId);
   }
 
-  markMissed(occurrenceId: number): void {
-    if (this.db.query("UPDATE occurrences SET status = 'missed', retry_at = NULL WHERE id = ? AND status = 'claimed'").run(occurrenceId).changes !== 1) return;
-    if (!this.onOutcome) return;
-    const subject = this.db
-      .query("SELECT s.id AS scheduleId, s.name AS schedule, s.repository, s.workflow FROM occurrences o JOIN schedules s ON s.id = o.schedule_id WHERE o.id = ?")
-      .get(occurrenceId) as OutcomeSubject | null;
-    if (subject) this.tell({ ...subject, type: "missed", occurrenceId, count: 1 });
+  async markMissed(occurrenceId: number): Promise<void> {
+    await this.locked(async () => {
+      if ((await this.run("UPDATE occurrences SET status = 'missed', retry_at = NULL WHERE id = ? AND status = 'claimed'", occurrenceId)) !== 1) return;
+      const subject = (await this.get(
+        "SELECT s.id AS scheduleId, s.name AS schedule, s.repository, s.workflow FROM occurrences o JOIN schedules s ON s.id = o.schedule_id WHERE o.id = ?",
+        occurrenceId,
+      )) as OutcomeSubject;
+      this.changed({ resource: "attempts", id: subject.scheduleId });
+      this.tell({ ...subject, type: "missed", occurrenceId, count: 1 });
+    });
   }
 
   /**
    * Record due occurrences that were never dispatched (the service was down past their catch-up window). `total`
    * counts every one, including those older than the ones recorded.
    */
-  skipOccurrences(scheduleId: number, times: number[], total: number, now: number): void {
-    let newest: number | null = null;
-    for (const t of times) newest = this.insertOccurrence(scheduleId, "scheduled", t, "skipped", now) ?? newest;
-    if (newest === null || !this.onOutcome) return;
-    const s = this.getSchedule(scheduleId);
-    if (s) this.tell({ scheduleId, schedule: s.name, repository: s.repository, workflow: s.workflow, type: "missed", occurrenceId: newest, count: total });
+  async skipOccurrences(scheduleId: number, times: number[], total: number, now: number): Promise<void> {
+    await this.locked(async () => {
+      let newest: number | null = null;
+      for (const t of times) newest = (await this.insertOccurrence(scheduleId, "scheduled", t, "skipped", now)) ?? newest;
+      if (newest === null || !this.onOutcome) return;
+      const s = await this.getSchedule(scheduleId);
+      if (s) this.tell({ scheduleId, schedule: s.name, repository: s.repository, workflow: s.workflow, type: "missed", occurrenceId: newest, count: total });
+    });
   }
 
   /** Use the per-schedule time index to seek one row per visible schedule, even for long histories. */
-  latestOccurrences(scheduleIds: number[]): OccurrenceRow[] {
-    return this.db
-      .query(
-        `SELECT ${OCCURRENCE_COLUMNS} FROM schedules s JOIN occurrences o ON o.id = (
+  async latestOccurrences(scheduleIds: number[]): Promise<OccurrenceRow[]> {
+    return await this.all(`SELECT ${OCCURRENCE_COLUMNS} FROM schedules s JOIN occurrences o ON o.id = (
            SELECT id FROM occurrences WHERE schedule_id = s.id ORDER BY scheduled_at DESC, id DESC LIMIT 1
-         ) WHERE s.id IN (SELECT value FROM json_each(?))`,
-      )
-      .all(JSON.stringify(scheduleIds)) as OccurrenceRow[];
+         ) WHERE s.id IN (SELECT value FROM json_each(?))`, JSON.stringify(scheduleIds)) as OccurrenceRow[];
   }
 
-  listOccurrences(opts: { scheduleIds?: number[]; limit: number }): OccurrenceRow[] {
+  async listOccurrences(opts: { scheduleIds?: number[]; limit: number }): Promise<OccurrenceRow[]> {
     const where = opts.scheduleIds ? `WHERE o.schedule_id IN (${opts.scheduleIds.map(() => "?").join(",")})` : "";
-    return this.db
-      .query(
-        `SELECT ${OCCURRENCE_COLUMNS} FROM occurrences o JOIN schedules s ON s.id = o.schedule_id ${where}
-         ORDER BY o.scheduled_at DESC, o.id DESC LIMIT ?`,
-      )
-      .all(...(opts.scheduleIds ?? []), opts.limit) as OccurrenceRow[];
+    return await this.all(`SELECT ${OCCURRENCE_COLUMNS} FROM occurrences o JOIN schedules s ON s.id = o.schedule_id ${where}
+         ORDER BY o.scheduled_at DESC, o.id DESC LIMIT ?`, ...(opts.scheduleIds ?? []), opts.limit) as OccurrenceRow[];
   }
 
-  getOccurrence(id: number): OccurrenceRow | null {
-    return (this.db
-      .query(`SELECT ${OCCURRENCE_COLUMNS} FROM occurrences o JOIN schedules s ON s.id = o.schedule_id WHERE o.id = ?`)
-      .get(id) ?? null) as OccurrenceRow | null;
+  async getOccurrence(id: number): Promise<OccurrenceRow | null> {
+    return (await this.get(`SELECT ${OCCURRENCE_COLUMNS} FROM occurrences o JOIN schedules s ON s.id = o.schedule_id WHERE o.id = ?`, id) ?? null) as OccurrenceRow | null;
   }
 
   // Attempts
 
-  attemptsFor(occurrenceIds: number[]): AttemptRow[] {
+  async attemptsFor(occurrenceIds: number[]): Promise<AttemptRow[]> {
     if (occurrenceIds.length === 0) return [];
-    return this.db
-      .query(`SELECT ${ATTEMPT_COLUMNS} FROM attempts a WHERE a.occurrence_id IN (${occurrenceIds.map(() => "?").join(",")}) ORDER BY a.id`)
-      .all(...occurrenceIds)
-      .map((r) => attempt(r as Raw));
+    return (await this.all(`SELECT ${ATTEMPT_COLUMNS} FROM attempts a WHERE a.occurrence_id IN (${occurrenceIds.map(() => "?").join(",")}) ORDER BY a.id`, ...occurrenceIds))
+      .map((r) => attempt(r));
   }
 
-  getAttempt(id: number): AttemptRow | null {
-    const raw = this.db.query(`SELECT ${ATTEMPT_COLUMNS} FROM attempts a WHERE a.id = ?`).get(id);
-    return raw ? attempt(raw as Raw) : null;
+  async getAttempt(id: number): Promise<AttemptRow | null> {
+    const raw = await this.get(`SELECT ${ATTEMPT_COLUMNS} FROM attempts a WHERE a.id = ?`, id);
+    return raw ? attempt(raw) : null;
   }
 
   /** Attempts whose GitHub run is not yet linked: unknown outcomes, and accepted dispatches without run details. */
-  unlinkedAttempts(now: number, minIntervalMs: number, maxChecks: number, limit: number): AttemptRow[] {
-    return this.db
-      .query(
-        `SELECT ${ATTEMPT_COLUMNS} FROM attempts a
+  async unlinkedAttempts(now: number, minIntervalMs: number, maxChecks: number, limit: number): Promise<AttemptRow[]> {
+    return (await this.all(`SELECT ${ATTEMPT_COLUMNS} FROM attempts a
          WHERE a.run_id IS NULL AND a.state IN ('unknown', 'accepted')
            AND a.reconcile_count < ? AND (a.reconciled_at IS NULL OR a.reconciled_at <= ?)
-         ORDER BY a.id LIMIT ?`,
-      )
-      .all(maxChecks, now - minIntervalMs, limit)
-      .map((r) => attempt(r as Raw));
+         ORDER BY a.id LIMIT ?`, maxChecks, now - minIntervalMs, limit))
+      .map((r) => attempt(r));
   }
 
   /** How many attempts wait for someone to say whether GitHub created a run. */
-  countAttemptsNeedingReview(): number {
-    return (this.db.query("SELECT COUNT(*) AS n FROM attempts WHERE state = 'unknown'").get() as { n: number }).n;
+  async countAttemptsNeedingReview(): Promise<number> {
+    return (await this.get("SELECT COUNT(*) AS n FROM attempts WHERE state = 'unknown'") as { n: number }).n;
   }
 
   /** Every attempt linked to a GitHub run. */
-  attemptsWithRuns(): AttemptRow[] {
-    return this.db.query(`SELECT ${ATTEMPT_COLUMNS} FROM attempts a WHERE a.run_id IS NOT NULL ORDER BY a.id`).all().map((r) => attempt(r as Raw));
+  async attemptsWithRuns(): Promise<AttemptRow[]> {
+    return (await this.all(`SELECT ${ATTEMPT_COLUMNS} FROM attempts a WHERE a.run_id IS NOT NULL ORDER BY a.id`)).map((r) => attempt(r));
   }
 
-  linkedRunIds(): Set<number> {
-    return new Set((this.db.query("SELECT run_id FROM attempts WHERE run_id IS NOT NULL").all() as { run_id: number }[]).map((r) => r.run_id));
+  async linkedRunIds(): Promise<Set<number>> {
+    return new Set((await this.all("SELECT run_id FROM attempts WHERE run_id IS NOT NULL") as { run_id: number }[]).map((r) => r.run_id));
   }
 
   /** Record a reconciliation pass; with a run, the attempt becomes accepted and linked. */
-  recordReconcile(attemptId: number, now: number, run?: { id: number; url: string; htmlUrl: string }): boolean {
+  async recordReconcile(attemptId: number, now: number, run?: { id: number; url: string; htmlUrl: string }): Promise<boolean> {
     if (!run) {
-      this.db.query("UPDATE attempts SET reconcile_count = reconcile_count + 1, reconciled_at = ? WHERE id = ?").run(now, attemptId);
+      await this.run("UPDATE attempts SET reconcile_count = reconcile_count + 1, reconciled_at = ? WHERE id = ?", now, attemptId);
       return false;
     }
-    return (
-      this.db
-        .query(
-          `UPDATE attempts SET state = 'accepted', run_id = ?, run_url = ?, html_url = ?,
-             reconcile_count = reconcile_count + 1, reconciled_at = ?
-           WHERE id = ? AND run_id IS NULL AND state IN ('unknown', 'accepted')`,
-        )
-        .run(run.id, run.url, run.htmlUrl, now, attemptId).changes === 1
+    return this.settleAttempt(attemptId,
+      `UPDATE attempts SET state = 'accepted', run_id = ?, run_url = ?, html_url = ?,
+         reconcile_count = reconcile_count + 1, reconciled_at = ?
+       WHERE id = ? AND run_id IS NULL AND state IN ('unknown', 'accepted')`,
+      run.id, run.url, run.htmlUrl, now, attemptId,
     );
   }
 
+  /** Write what became of an attempt, and log it. False when it no longer was one to write. */
+  private settleAttempt(attemptId: number, text: string, ...values: unknown[]): Promise<boolean> {
+    return this.locked(async () => {
+      const settled = (await this.run(text, ...values)) === 1;
+      if (settled) await this.attemptChanged(attemptId, true);
+      return settled;
+    });
+  }
+
   /** Operator resolution of an unknown attempt. */
-  resolveAttempt(attemptId: number, now: number, resolution: { runId: number; runUrl: string; htmlUrl: string } | null): boolean {
+  resolveAttempt(attemptId: number, now: number, resolution: { runId: number; runUrl: string; htmlUrl: string } | null): Promise<boolean> {
     if (resolution === null) {
-      return (
-        this.db
-          .query(
-            `UPDATE attempts SET state = 'abandoned', finished_at = ?,
-               error = 'Operator confirmed the dispatch did not create a run' WHERE id = ? AND state = 'unknown'`,
-          )
-          .run(now, attemptId).changes === 1
+      return this.settleAttempt(attemptId,
+        `UPDATE attempts SET state = 'abandoned', finished_at = ?,
+           error = 'Operator confirmed the dispatch did not create a run' WHERE id = ? AND state = 'unknown'`,
+        now, attemptId,
       );
     }
-    return (
-      this.db
-        .query(
-          `UPDATE attempts SET state = 'accepted', run_id = ?, run_url = ?, html_url = ?, reconciled_at = ?
-           WHERE id = ? AND state = 'unknown'`,
-        )
-        .run(resolution.runId, resolution.runUrl, resolution.htmlUrl, now, attemptId).changes === 1
+    return this.settleAttempt(attemptId,
+      `UPDATE attempts SET state = 'accepted', run_id = ?, run_url = ?, html_url = ?, reconciled_at = ?
+       WHERE id = ? AND state = 'unknown'`,
+      resolution.runId, resolution.runUrl, resolution.htmlUrl, now, attemptId,
     );
   }
 
   /** Follow a deployment just started until its run finishes. */
-  followDeployment(d: Omit<DeploymentRow, "id" | "createdAt">, now: number): void {
-    this.db.query("INSERT INTO deployments (repository, workflow, title, run_id, after_run, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(d.repository, d.workflow, d.title, d.runId, d.afterRun, now);
+  async followDeployment(d: Omit<DeploymentRow, "id" | "createdAt">, now: number): Promise<void> {
+    await this.run("INSERT INTO deployments (repository, workflow, title, run_id, after_run, created_at) VALUES (?, ?, ?, ?, ?, ?)", d.repository, d.workflow, d.title, d.runId, d.afterRun, now);
   }
 
-  openDeployment(repository: string, runId: number): DeploymentRow | null {
-    return this.db.query(`SELECT ${DEPLOYMENT_COLUMNS} FROM deployments WHERE run_id = ? AND repository = ?`).get(runId, repository) as DeploymentRow | null;
+  async openDeployment(repository: string, runId: number): Promise<DeploymentRow | null> {
+    return await this.get(`SELECT ${DEPLOYMENT_COLUMNS} FROM deployments WHERE run_id = ? AND repository = ?`, runId, repository) as DeploymentRow | null;
   }
 
   /** Deployments recent enough to poll, as `runsToPoll` picks a schedule's runs. One whose run is not found is looked up `maxLookups` times. */
-  deploymentsToPoll(now: number, minIntervalMs: number, maxAgeMs: number, maxLookups: number, limit: number): DeploymentRow[] {
-    return this.db
-      .query(
-        `SELECT ${DEPLOYMENT_COLUMNS} FROM deployments
+  async deploymentsToPoll(now: number, minIntervalMs: number, maxAgeMs: number, maxLookups: number, limit: number): Promise<DeploymentRow[]> {
+    return await this.all(`SELECT ${DEPLOYMENT_COLUMNS} FROM deployments
          WHERE created_at >= ? AND (checked_at IS NULL OR checked_at <= ?) AND (run_id IS NOT NULL OR checks < ?)
-         ORDER BY checked_at IS NOT NULL, checked_at, id LIMIT ?`,
-      )
-      .all(now - maxAgeMs, now - minIntervalMs, maxLookups, limit) as DeploymentRow[];
+         ORDER BY checked_at IS NOT NULL, checked_at, id LIMIT ?`, now - maxAgeMs, now - minIntervalMs, maxLookups, limit) as DeploymentRow[];
   }
 
   /** What a check of a followed deployment found; null when it found no run. A finished run is followed no longer, and told once if it did not succeed. */
-  recordDeploymentStatus(d: DeploymentRow, run: { id: number; status: string; conclusion: string | null; htmlUrl: string } | null, now: number): void {
-    if (run?.status !== "completed") return void this.db.query("UPDATE deployments SET run_id = COALESCE(run_id, ?), checks = checks + 1, checked_at = ? WHERE id = ?").run(run?.id ?? null, now, d.id);
-    if (!this.db.query("DELETE FROM deployments WHERE id = ?").run(d.id).changes || QUIET_CONCLUSIONS.has(run.conclusion ?? "")) return;
+  async recordDeploymentStatus(d: DeploymentRow, run: { id: number; status: string; conclusion: string | null; htmlUrl: string } | null, now: number): Promise<void> {
+    if (run?.status !== "completed") return void await this.run("UPDATE deployments SET run_id = COALESCE(run_id, ?), checks = checks + 1, checked_at = ? WHERE id = ?", run?.id ?? null, now, d.id);
+    if (!(await this.run("DELETE FROM deployments WHERE id = ?", d.id)) || QUIET_CONCLUSIONS.has(run.conclusion ?? "")) return;
     this.tell({ type: "deployment_failed", repository: d.repository, workflow: d.workflow, title: d.title, runId: run.id, conclusion: run.conclusion, htmlUrl: run.htmlUrl });
   }
 
   /** Match the immutable dispatch request, even if its schedule has since changed repositories. */
-  openRun(repository: string, runId: number): AttemptRow | null {
-    const row = this.db.query(`SELECT ${ATTEMPT_COLUMNS} FROM attempts a WHERE a.run_id = ? AND a.workflow_status IS NOT 'completed'`).get(runId);
+  async openRun(repository: string, runId: number): Promise<AttemptRow | null> {
+    const row = await this.get(`SELECT ${ATTEMPT_COLUMNS} FROM attempts a WHERE a.run_id = ? AND a.workflow_status IS NOT 'completed'`, runId);
     if (!row) return null;
-    const linked = attempt(row as Raw);
+    const linked = attempt(row);
     return linked.request.repository.toLowerCase() === repository.toLowerCase() ? linked : null;
   }
 
   /** Runs whose workflow status is still open and recent enough to poll. */
-  runsToPoll(now: number, minIntervalMs: number, maxAgeMs: number, limit: number): AttemptRow[] {
-    return this.db
-      .query(
-        `SELECT ${ATTEMPT_COLUMNS} FROM attempts a
+  async runsToPoll(now: number, minIntervalMs: number, maxAgeMs: number, limit: number): Promise<AttemptRow[]> {
+    return (await this.all(`SELECT ${ATTEMPT_COLUMNS} FROM attempts a
          WHERE a.run_id IS NOT NULL AND (a.workflow_status IS NULL OR a.workflow_status != 'completed')
            AND a.created_at >= ? AND (a.workflow_checked_at IS NULL OR a.workflow_checked_at <= ?)
-         ORDER BY a.workflow_checked_at IS NOT NULL, a.workflow_checked_at, a.id LIMIT ?`,
-      )
-      .all(now - maxAgeMs, now - minIntervalMs, limit)
-      .map((r) => attempt(r as Raw));
+         ORDER BY a.workflow_checked_at IS NOT NULL, a.workflow_checked_at, a.id LIMIT ?`, now - maxAgeMs, now - minIntervalMs, limit))
+      .map((r) => attempt(r));
   }
 
   /** A null status records a failed check: the last known status stays, the check time advances. */
-  recordWorkflowStatus(attemptId: number, status: string | null, conclusion: string | null, now: number): void {
-    const completed = this.locked(() => {
-      const before = this.db.query("SELECT workflow_status AS status, html_url AS htmlUrl FROM attempts WHERE id = ?").get(attemptId) as
+  async recordWorkflowStatus(attemptId: number, status: string | null, conclusion: string | null, now: number): Promise<void> {
+    await this.locked(async () => {
+      const before = (await this.get("SELECT workflow_status AS status, html_url AS htmlUrl FROM attempts WHERE id = ?", attemptId)) as
         | { status: string | null; htmlUrl: string | null }
         | null;
       // A slower periodic read may arrive after a webhook already recorded completion.
-      if (!before || before.status === "completed") return null;
-      this.db
-        .query(
-          `UPDATE attempts SET workflow_status = COALESCE(?1, workflow_status),
-             workflow_conclusion = CASE WHEN ?1 IS NULL THEN workflow_conclusion ELSE ?2 END, workflow_checked_at = ?3
-           WHERE id = ?4`,
-        )
-        .run(status, conclusion, now, attemptId);
-      return status === "completed" ? before : null;
+      if (!before || before.status === "completed") return;
+      await this.run(
+        `UPDATE attempts SET workflow_status = COALESCE(?1, workflow_status),
+           workflow_conclusion = CASE WHEN ?1 IS NULL THEN workflow_conclusion ELSE ?2 END, workflow_checked_at = ?3
+         WHERE id = ?4`,
+        status, conclusion, now, attemptId,
+      );
+      await this.attemptChanged(attemptId);
+      if (status === "completed" && !QUIET_CONCLUSIONS.has(conclusion ?? "")) {
+        await this.emit(attemptId, (subject) => ({ ...subject, type: "run_failed", attemptId, conclusion, htmlUrl: before.htmlUrl }));
+      }
     });
-    if (completed && !QUIET_CONCLUSIONS.has(conclusion ?? "")) {
-      this.emit(attemptId, (subject) => ({ ...subject, type: "run_failed", attemptId, conclusion, htmlUrl: completed.htmlUrl }));
-    }
   }
 }

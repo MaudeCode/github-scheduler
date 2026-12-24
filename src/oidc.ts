@@ -178,7 +178,7 @@ export class Oidc {
     return { ok: true, identity: { method: "oidc", subject: claims.sub, name: label ?? claims.sub, email, picture: this.picture(claims.picture) }, nativeChallenge: pending.nativeChallenge, returnTo: pending.returnTo, provider };
   }
 
-  async recheck(provider: ProviderSession, subject: string, save: (session: ProviderSession) => boolean): Promise<boolean> {
+  async recheck(provider: ProviderSession, subject: string, save: (session: ProviderSession) => Promise<boolean>): Promise<boolean> {
     if (provider.issuer !== this.settings.issuer.href || provider.clientId !== this.settings.clientId) return false;
     try {
       const config = await this.config();
@@ -192,12 +192,12 @@ export class Oidc {
           tokenExpires: this.now() + (tokens.expires_in ?? 300) * 1000,
         };
         // Record rotation before UserInfo, which can fail independently.
-        if (!save(provider)) return false;
+        if (!(await save(provider))) return false;
       }
       const info = await client.fetchUserInfo(config, provider.accessToken, subject);
       return Array.isArray(info.groups) && info.groups.some((group) =>
         typeof group === "string" && this.settings.allowedGroups.includes(group),
-      ) && save({ ...provider, checked: this.now() });
+      ) && await save({ ...provider, checked: this.now() });
     } catch (err) {
       if (err instanceof client.WWWAuthenticateChallengeError && err.status === 401) return false;
       if (err instanceof client.ResponseBodyError && ["invalid_grant", "invalid_token", "access_denied"].includes(err.error)) return false;

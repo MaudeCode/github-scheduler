@@ -9,8 +9,8 @@ import { MINUTE, OPERATOR_TOKEN, harness, type Harness } from "./harness";
 
 let h: Harness;
 let idp: FakeOidc;
-afterEach(() => {
-  h?.cleanup();
+afterEach(async () => {
+  await h?.cleanup();
   idp?.stop();
 });
 
@@ -18,7 +18,7 @@ const ADA: FakeUser = { sub: "user-ada", name: "Ada Lovelace", email: "ada@examp
 
 async function setup() {
   idp = await FakeOidc.start();
-  h = harness({
+  h = await harness({
     env: {
       OIDC_ISSUER_URL: idp.issuer,
       OIDC_CLIENT_ID: idp.clientId,
@@ -162,7 +162,7 @@ describe("OIDC sign-in", () => {
     const cookie = `gs_session=${cookieValue(setCookie(callback, "gs_session"))}; gs_sso=1`;
     for (let visit = 0; visit < 2; visit++) {
       h.clock.advance(13 * 60 * MINUTE);
-      h.restart();
+      await h.restart();
       const page = await browser("/", { cookie });
       expect(page.status).toBe(200);
       expect(await page.text()).toContain("/schedules.js");
@@ -203,7 +203,7 @@ describe("OIDC sign-in", () => {
     const upgraded = local === "legacy" ? await browser("/", { cookie: oldSession }) : callback;
     const hint = `gs_sso=${cookieValue(setCookie(upgraded, "gs_sso"))}`;
     h.clock.advance(30 * 24 * 60 * MINUTE);
-    h.restart();
+    await h.restart();
     const cookie = local === "missing" ? hint : `${hint}; ${oldSession}`;
     const returning = await browser("/history?schedule=7&limit=25", { cookie });
     expect(returning.status).toBe(302);
@@ -296,8 +296,8 @@ describe("OIDC sign-in", () => {
     const phone = await browser("/", { userAgent: "Mozilla/5.0 SchedulerDuo/1.9" });
     expect([phone.status, phone.headers.get("location")]).toEqual([200, null]);
     idp.stop();
-    h.cleanup();
-    h = harness();
+    await h.cleanup();
+    h = await harness();
     for (const path of ["/", "/login"]) {
       const tokenOnly = await browser(path);
       expect([tokenOnly.status, tokenOnly.headers.get("location")]).toEqual([200, null]);

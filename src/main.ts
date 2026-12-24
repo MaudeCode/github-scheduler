@@ -22,8 +22,8 @@ if (config.fakeGitHub) {
   log.warn("FAKE_GITHUB=1: dispatching to an in-process fake GitHub API", { apiUrl: fake.url });
 }
 
-const app = createApp({ config, log });
-if (fake) seedDemo(app, fake, Date.now());
+const app = await createApp({ config, log });
+if (fake) await seedDemo(app, fake, Date.now());
 const server = Bun.serve({ hostname: config.host, port: config.port, fetch: app.fetch, maxRequestBodySize: 1 << 20 });
 log.info("Listening", { version: config.version, url: `http://${config.host}:${server.port}`, database: config.dbPath });
 
@@ -33,10 +33,10 @@ const timer = setInterval(() => void app.tick(), config.tickSeconds * 1000);
 async function shutdown(signal: string) {
   log.info("Shutting down", { signal });
   clearInterval(timer);
-  app.endStreams();
+  app.endStreams(true);
   await server.stop();
   await app.drain();
-  app.close();
+  await app.close();
   fake?.stop();
   process.exit(0);
 }

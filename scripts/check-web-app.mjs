@@ -18,7 +18,7 @@ let h;
 const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: req => h.app.fetch(req) });
 const origin = `http://localhost:${server.port}`;
 const idp = await FakeOidc.start();
-h = harness({ realTime: true, demo: true, env: {
+h = await harness({ realTime: true, demo: true, env: {
   DISPATCH_TIMEOUT_SECONDS: "10",
   OIDC_ISSUER_URL: idp.issuer, OIDC_CLIENT_ID: idp.clientId, OIDC_CLIENT_SECRET: idp.clientSecret,
   PUBLIC_URL: origin, OIDC_ALLOWED_GROUPS: "admins",
@@ -95,7 +95,7 @@ try {
           const path = new URL(req.url()).pathname;
           if (path.startsWith("/api/runs")) reads.push(path);
         });
-        const hint = (run, event = "workflow_run") => deliver(h, h.app.store.getWebhook().secret, event, h.fake.webhookPayload(event, run));
+        const hint = async (run, event = "workflow_run") => deliver(h, (await h.app.store.getWebhook()).secret, event, h.fake.webhookPayload(event, run));
         const listed = runsTab.waitForResponse(r => new URL(r.url()).pathname === "/api/runs");
         await hint(other);
         await listed;
@@ -151,7 +151,7 @@ try {
         // A push is on the open page from its delivery alone.
         const message = `chore: pushed for ${engine}`;
         h.fake.commit(repository, message);
-        await deliver(h, h.app.store.getWebhook().secret, "push", h.fake.refPayload("push", repository, "branch", "main"));
+        await deliver(h, (await h.app.store.getWebhook()).secret, "push", h.fake.refPayload("push", repository, "branch", "main"));
         await runsTab.locator("#d-commits li", { hasText: message }).waitFor();
         assert.equal(asked.length, 2, "a push reads the release once");
       } finally {
@@ -224,11 +224,19 @@ try {
         await h.call("PUT", `/api/schedules/${schedule.id}`, { ...schedule, name });
         await live.getByRole("link").filter({ hasText: name }).waitFor();
         assert.equal(reads.length, 1, "only the schedule write refreshes Schedules");
-        await h.call("DELETE", `/api/tokens/${token.body.token.id}`);
+
+        // The page reconnects to a restarted server having missed nothing. The later edit is the barrier for a read it should not make.
+        reads.length = 0;
+        const stopped = h.app;
+        await h.restart();
+        const again = live.waitForResponse(r => new URL(r.url()).pathname === "/api/events");
+        stopped.endStreams();
+        await again;
         await h.call("PUT", `/api/schedules/${schedule.id}`, schedule);
+        await live.getByRole("link").filter({ hasText: schedule.name }).waitFor();
+        assert.equal(reads.length, 1, "a restart that no change was missed over needs no read");
 
         // A failed read did not apply the revision. Reconnecting at that same revision must retry it.
-        await live.getByRole("link").filter({ hasText: schedule.name }).waitFor();
         await live.route("**/api/schedules", route => route.fulfill({ status: 503, json: { error: "Read interrupted" } }), { times: 1 });
         const missed = `Missed ${engine}`;
         await h.call("PUT", `/api/schedules/${schedule.id}`, { ...schedule, name: missed });
@@ -241,6 +249,7 @@ try {
         await live.getByRole("link").filter({ hasText: missed }).waitFor();
         assert.equal(await live.locator("#status").textContent(), "");
         await live.locator("#live-status").waitFor({ state: "hidden" });
+        await h.call("DELETE", `/api/tokens/${token.body.token.id}`);
         await h.call("PUT", `/api/schedules/${schedule.id}`, schedule);
 
         // Abort a pending refresh, then deliver both return signals for the same restored page.
@@ -797,13 +806,13 @@ try {
         await page.evaluate(() => localStorage.clear());
         h.fake.latencyMs = 150;
         // A deployment now keeps snapshots. Exercise both cold starts and browser-only recovery explicitly.
-        const startWithoutSnapshots = () => {
-          h.restart();
-          h.app.store.db.exec("DELETE FROM page_snapshots");
+        const startWithoutSnapshots = async () => {
+          await h.restart();
+          await h.sql("DELETE FROM page_snapshots");
         };
         // The demo Nightly would otherwise finish mid-poll and legitimately replace the list.
         h.fake.completeRun(nightly.body.occurrence.latestAttempt.run.id);
-        startWithoutSnapshots();
+        await startWithoutSnapshots();
         const emptyStates = () => page.evaluate(() => [...document.querySelectorAll("#runs-empty, #releases-empty")].filter((e) => !e.hidden).length);
         await page.goto(origin + "/releases?repository=example-org/api", { waitUntil: "commit" });
         await page.locator("#release-list a").first().waitFor();
@@ -868,7 +877,7 @@ try {
           localStorage.setItem("releases.views", JSON.stringify({ build, answer: { "example-org/api": { latest: { tag: "v9.9.9" } } } }));
           localStorage.setItem("repositories", JSON.stringify({ build, answer: ["gone-org/gone"] }));
         });
-        startWithoutSnapshots();
+        await startWithoutSnapshots();
         await page.goto(origin + "/releases?repository=example-org/api");
         await page.locator("#d-runs a").first().waitFor();
         assert.match(await page.locator("#d-hero .big").textContent(), /^v1\.[45]\.\d$/, `${engine}: a kept answer that no longer fits is replaced, not shown`);
@@ -886,7 +895,7 @@ try {
         await page.locator("#cut-button:not([disabled])", { hasText: "Cut v0.8.1" }).waitFor();
         await page.locator(".versions label", { hasText: "Major" }).click();
         h.fake.commit("example-org/mobile", "feat: a new screen");
-        await deliver(h, h.app.store.getWebhook().secret, "push", h.fake.refPayload("push", "example-org/mobile", "branch", "main"));
+        await deliver(h, (await h.app.store.getWebhook()).secret, "push", h.fake.refPayload("push", "example-org/mobile", "branch", "main"));
         await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
         await page.locator("#h-suggested", { hasText: "Minor suggested · 1 feature since v0.8.0" }).waitFor();
         assert.equal(await page.locator("#cut-button").textContent(), "Cut v1.0.0", `${engine}: a refresh with a new suggestion keeps the version the person chose`);
@@ -1070,6 +1079,6 @@ try {
   }
 } finally {
   server.stop(true);
-  h.cleanup();
+  await h.cleanup();
   idp.stop();
 }

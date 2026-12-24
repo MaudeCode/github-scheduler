@@ -40,65 +40,65 @@ export class Scheduler {
   }
 
   /** Startup recovery: attempts left pending by a previous process have an unknown outcome. */
-  recover(): void {
-    const count = this.store.markPendingUnknown(this.now());
+  async recover(): Promise<void> {
+    const count = await this.store.markPendingUnknown(this.now());
     if (count) this.log.warn("Marked interrupted dispatch attempts unknown", { count });
   }
 
-  create(fields: ScheduleFields, createdByTokenId: number | null): number {
+  create(fields: ScheduleFields, createdByTokenId: number | null): Promise<number> {
     const now = this.now();
     return this.store.insertSchedule(fields, now, this.next(fields, now), now, createdByTokenId);
   }
 
   /** Edits keep pending timing unless the cron or time zone changes; then timing restarts from now. */
-  update(id: number, fields: ScheduleFields): boolean {
+  update(id: number, fields: ScheduleFields): Promise<boolean> {
     const now = this.now();
-    return this.store.locked(() => {
-      const current = this.store.getSchedule(id);
+    return this.store.locked(async () => {
+      const current = await this.store.getSchedule(id);
       if (!current) return false;
       const retimed = current.cron !== fields.cron || current.timezone !== fields.timezone;
       const cursor = retimed ? now : current.cursorAt;
-      this.store.updateSchedule(id, fields, cursor, current.enabled ? this.next(fields, cursor) : null, now);
+      await this.store.updateSchedule(id, fields, cursor, current.enabled ? this.next(fields, cursor) : null, now);
       return true;
     });
   }
 
-  pause(id: number): boolean {
+  pause(id: number): Promise<boolean> {
     const now = this.now();
-    return this.store.locked(() => {
-      const s = this.store.getSchedule(id);
+    return this.store.locked(async () => {
+      const s = await this.store.getSchedule(id);
       if (!s) return false;
-      this.store.setEnabled(id, false, s.cursorAt, null, now);
+      await this.store.setEnabled(id, false, s.cursorAt, null, now);
       return true;
     });
   }
 
   /** Resuming never catches up on occurrences from the paused period. */
-  resume(id: number): boolean {
+  resume(id: number): Promise<boolean> {
     const now = this.now();
-    return this.store.locked(() => {
-      const s = this.store.getSchedule(id);
+    return this.store.locked(async () => {
+      const s = await this.store.getSchedule(id);
       if (!s) return false;
       if (!s.enabled) {
-        this.store.skipClaimedScheduled(id);
-        this.store.setEnabled(id, true, now, this.next(s, now), now);
+        await this.store.skipClaimedScheduled(id);
+        await this.store.setEnabled(id, true, now, this.next(s, now), now);
       }
       return true;
     });
   }
 
-  delete(id: number): boolean {
+  delete(id: number): Promise<boolean> {
     return this.store.deleteSchedule(id);
   }
 
   /** `cooldownMs` is the shortest time since the schedule's latest manual occurrence that this trigger accepts. */
   async trigger(id: number, cooldownMs = 0): Promise<TriggerResult> {
     const now = this.now();
-    const claim = this.store.locked(() => {
-      if (!this.store.getSchedule(id)) return "not_found" as const;
-      const retryAfterMs = (this.store.latestManualAt(id) ?? -Infinity) + cooldownMs - now;
+    const claim = await this.store.locked(async () => {
+      if (!(await this.store.getSchedule(id))) return "not_found" as const;
+      const retryAfterMs = ((await this.store.latestManualAt(id)) ?? -Infinity) + cooldownMs - now;
       if (cooldownMs > 0 && retryAfterMs > 0) return { retryAfterMs };
-      const occurrence = this.store.insertOccurrence(id, "manual", now, "claimed", now);
+      const occurrence = await this.store.insertOccurrence(id, "manual", now, "claimed", now);
       return occurrence === null ? ("conflict" as const) : this.store.beginAttempt(occurrence, now);
     });
     if (claim === "not_found" || claim === "conflict" || claim === null) return claim ?? "conflict";
@@ -110,21 +110,21 @@ export class Scheduler {
   async dispatchDue(): Promise<void> {
     const now = this.now();
     const claimed: ClaimedAttempt[] = [];
-    for (const id of this.store.enabledScheduleIds(now)) {
+    for (const id of await this.store.enabledScheduleIds(now)) {
       try {
-        const claim = this.advance(id, now);
+        const claim = await this.advance(id, now);
         if (claim) claimed.push(claim);
       } catch (err) {
         this.log.error("Schedule tick failed", { scheduleId: id, error: err });
       }
     }
-    for (const occurrence of this.store.retryableOccurrences(now)) {
+    for (const occurrence of await this.store.retryableOccurrences(now)) {
       if (now - occurrence.scheduledAt > CATCH_UP_MS) {
-        this.store.markMissed(occurrence.id);
+        await this.store.markMissed(occurrence.id);
         this.log.warn("Occurrence missed: no dispatch possible within the catch-up window", { occurrenceId: occurrence.id });
         continue;
       }
-      const claim = this.store.beginAttempt(occurrence.id, now);
+      const claim = await this.store.beginAttempt(occurrence.id, now);
       if (claim) claimed.push(claim);
     }
     await Promise.all(claimed.map((c) => this.send(c)));
@@ -139,9 +139,9 @@ export class Scheduler {
    * Move one schedule's cursor to `now`. The most recent due occurrence is claimed when it is
    * within the catch-up window; every other due occurrence is recorded as skipped.
    */
-  private advance(id: number, now: number): ClaimedAttempt | null {
-    return this.store.locked(() => {
-      const s = this.store.getSchedule(id);
+  private advance(id: number, now: number): Promise<ClaimedAttempt | null> {
+    return this.store.locked(async () => {
+      const s = await this.store.getSchedule(id);
       if (!s?.enabled || s.cursorAt >= now || (s.nextRunAt !== null && s.nextRunAt > now)) return null;
       const cron = parseCron(s.cron);
       const due: number[] = [];
@@ -156,10 +156,10 @@ export class Scheduler {
       if (latest !== undefined && now - latest <= CATCH_UP_MS) {
         due.pop();
         total--;
-        const occurrence = this.store.insertOccurrence(id, "scheduled", latest, "claimed", now);
-        if (occurrence !== null) claim = this.store.beginAttempt(occurrence, now);
+        const occurrence = await this.store.insertOccurrence(id, "scheduled", latest, "claimed", now);
+        if (occurrence !== null) claim = await this.store.beginAttempt(occurrence, now);
       }
-      this.store.skipOccurrences(id, due, total, now);
+      await this.store.skipOccurrences(id, due, total, now);
       if (total > 0) {
         this.log.warn("Skipped missed occurrences", {
           scheduleId: id,
@@ -170,7 +170,7 @@ export class Scheduler {
       }
       // With nothing due, the cursor and next run stand as they are: evaluating from the older cursor finds the same
       // occurrences, and a tick that changed nothing writes nothing, so open pages are not told to reload.
-      if (latest !== undefined || s.nextRunAt === null) this.store.advanceCursor(id, now, nextOccurrence(cron, s.timezone, now));
+      if (latest !== undefined || s.nextRunAt === null) await this.store.advanceCursor(id, now, nextOccurrence(cron, s.timezone, now));
       return claim;
     });
   }
@@ -182,7 +182,7 @@ export class Scheduler {
     } catch (err) {
       outcome = { state: "unknown", error: `Dispatch failed unexpectedly: ${(err as Error).message}` };
     }
-    this.store.finishAttempt(claim.attemptId, outcome, this.now());
+    await this.store.finishAttempt(claim.attemptId, outcome, this.now());
     this.log.info("Dispatch attempt finished", {
       attemptId: claim.attemptId,
       occurrenceId: claim.occurrenceId,
@@ -197,7 +197,7 @@ export class Scheduler {
 
   private async reconcileUnlinked(): Promise<void> {
     const now = this.now();
-    for (const attempt of this.store.unlinkedAttempts(now, RECONCILE_INTERVAL_MS, RECONCILE_MAX_CHECKS, BATCH)) {
+    for (const attempt of await this.store.unlinkedAttempts(now, RECONCILE_INTERVAL_MS, RECONCILE_MAX_CHECKS, BATCH)) {
       // A rate limit says nothing about this attempt or the next: stop, and spend none of their checks.
       if ((await this.reconcile(attempt)) === "rate_limited") return;
     }
@@ -217,10 +217,10 @@ export class Scheduler {
       this.log.warn("Reconciliation lookup failed", { attemptId: attempt.id, error: err });
       // Only a lookup GitHub answered counts against the attempt's limited checks.
       if (err instanceof GitHubError && err.retryAt !== undefined) return "rate_limited";
-      this.store.recordReconcile(attempt.id, now);
+      await this.store.recordReconcile(attempt.id, now);
       return false;
     }
-    const linked = this.store.linkedRunIds();
+    const linked = await this.store.linkedRunIds();
     const ref = attempt.request.ref.replace(/^refs\/(heads|tags)\//, "");
     const candidates = runs.filter(
       (r) =>
@@ -230,17 +230,17 @@ export class Scheduler {
         r.createdAt <= attempt.createdAt + RECONCILE_WINDOW_MS,
     );
     const run = candidates.length === 1 ? candidates[0]! : undefined;
-    const linkedRun = this.store.recordReconcile(attempt.id, now, run && { id: run.id, url: run.url, htmlUrl: run.htmlUrl });
+    const linkedRun = await this.store.recordReconcile(attempt.id, now, run && { id: run.id, url: run.url, htmlUrl: run.htmlUrl });
     this.log.info("Reconciled dispatch attempt", { attemptId: attempt.id, candidates: candidates.length, runId: linkedRun ? run!.id : null });
     return linkedRun;
   }
 
   private async pollRuns(): Promise<void> {
     const now = this.now();
-    for (const attempt of this.store.runsToPoll(now, POLL_INTERVAL_MS, POLL_MAX_AGE_MS, BATCH)) {
+    for (const attempt of await this.store.runsToPoll(now, POLL_INTERVAL_MS, POLL_MAX_AGE_MS, BATCH)) {
       if (!(await this.checkRun(attempt))) return;
     }
-    for (const deployment of this.store.deploymentsToPoll(now, POLL_INTERVAL_MS, POLL_MAX_AGE_MS, RECONCILE_MAX_CHECKS, BATCH)) {
+    for (const deployment of await this.store.deploymentsToPoll(now, POLL_INTERVAL_MS, POLL_MAX_AGE_MS, RECONCILE_MAX_CHECKS, BATCH)) {
       if (!(await this.checkDeployment(deployment))) return;
     }
   }
@@ -258,20 +258,23 @@ export class Scheduler {
   /** The run of a deployment whose start GitHub did not name one for: the first dispatched since with its title, unless another start has it. */
   private async findDeployment(d: DeploymentRow): Promise<WorkflowRun | null> {
     const runs = await this.github.listDispatchRuns(d.repository, d.workflow, d.createdAt - RECONCILE_SKEW_MS);
-    return runs.filter((r) => r.title === d.title && r.id > d.afterRun && !this.store.openDeployment(d.repository, r.id)).sort((a, b) => a.id - b.id)[0] ?? null;
+    for (const run of runs.filter((r) => r.title === d.title && r.id > d.afterRun).sort((a, b) => a.id - b.id)) {
+      if (!(await this.store.openDeployment(d.repository, run.id))) return run;
+    }
+    return null;
   }
 
   /** Only GitHub's current run status can complete a workflow. Null records a check that found none. False stops a batch on throttling. */
-  private async check(repository: string, target: number | (() => Promise<WorkflowRun | null>), subject: Record<string, number>, record: (run: WorkflowRun | null) => void): Promise<boolean> {
+  private async check(repository: string, target: number | (() => Promise<WorkflowRun | null>), subject: Record<string, number>, record: (run: WorkflowRun | null) => Promise<void>): Promise<boolean> {
     let run;
     try {
       run = typeof target === "number" ? await this.github.getRun(repository, target) : await target();
     } catch (err) {
-      record(null);
+      await record(null);
       this.log.warn("Workflow status check failed", { ...subject, error: err });
       return !(err instanceof GitHubError && err.retryAt !== undefined);
     }
-    record(run);
+    await record(run);
     return true;
   }
 }

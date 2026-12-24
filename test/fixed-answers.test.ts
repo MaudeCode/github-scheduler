@@ -8,7 +8,7 @@ afterEach(() => h?.cleanup());
 const repository = REPOS[0];
 const release = async () => (await h.call("GET", `/api/releases?repository=${repository}&fresh=1`)).body;
 const list = () => h.call("POST", "/api/release-repositories", { repository });
-const rows = () => (h.app.store.db.query("SELECT kind, COUNT(*) AS n FROM fixed_answers GROUP BY kind ORDER BY kind").all() as { kind: string; n: number }[]).map((r) => `${r.kind} ${r.n}`);
+const rows = async () => (await h.sql("SELECT kind, COUNT(*) AS n FROM fixed_answers GROUP BY kind ORDER BY kind")).map((r) => `${r.kind} ${r.n}`);
 /** The requests `work` made about commits, tags and jobs, whose answers cannot change. */
 async function fixedReads(work: () => Promise<unknown>) {
   const before = h.fake.requests.length;
@@ -21,7 +21,7 @@ const deployed = (workflow: "deploy-staging.yml" | "promote-production.yml", sha
 
 /** v1.0.0 with a commit since, on the Releases page, with that commit on staging and production. */
 async function listed() {
-  h = harness();
+  h = await harness();
   h.fake.setWorkflows(repository, [DEPLOY_STAGING, PROMOTE_PRODUCTION]);
   tagHead();
   h.clock.advance(MINUTE);
@@ -41,8 +41,8 @@ test.each(["a commit", "a tag object"])("a release tagged as %s and read again, 
   const first = await release();
   expect(first).toMatchObject({ unreleased: 1, latest: { releasedAt: expect.any(String) }, deployment: { staging: { deployedSha: sha }, production: { deployedSha: sha } } });
   const again = await fixedReads(async () => expect(await release()).toEqual(first));
-  h.app.close();
-  h.restart();
+  await h.app.close();
+  await h.restart();
   const restarted = await fixedReads(async () => expect(await release()).toEqual(first));
   expect({ again, restarted }).toEqual({ again: [], restarted: [] });
 });
@@ -86,7 +86,7 @@ test("twenty answers of a kind are kept per repository, and none once it leaves 
     h.fake.commit(repository, `fix: number ${i}`);
     await release();
   }
-  expect(rows()).toEqual(["comparison 20", "deployment 2", "tag 1"]);
+  expect(await rows()).toEqual(["comparison 20", "deployment 2", "tag 1"]);
   expect(await fixedReads(release)).toEqual([]);
 
   // Taken off the page while a read is still out, which must not put anything back.
@@ -97,14 +97,14 @@ test("twenty answers of a kind are kept per repository, and none once it leaves 
   await h.call("DELETE", `/api/release-repositories?repository=${repository}`);
   hold.release();
   await reading;
-  expect(rows()).toEqual([]);
+  expect(await rows()).toEqual([]);
 });
 
 const added = "example-org/added";
 const installed = async () => (await h.call("GET", "/api/meta")).body.repositories as string[];
 
 test.each(["installation", "installation_repositories"])("an %s delivery makes a new repository appear on the next read, whatever an older read still brings", async (event) => {
-  h = harness();
+  h = await harness();
   const { secret } = (await h.call("POST", "/api/webhook")).body;
   const hold = h.fake.holdNext("/installation/repositories");
   const older = installed();
@@ -118,7 +118,7 @@ test.each(["installation", "installation_repositories"])("an %s delivery makes a
 });
 
 test("without a delivery a new repository appears after an hour, or at once when added by name", async () => {
-  h = harness();
+  h = await harness();
   await installed();
   h.fake.install(added);
   h.clock.advance(60 * MINUTE - 1);

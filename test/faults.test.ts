@@ -21,7 +21,7 @@ describe("ambiguous dispatch outcomes", () => {
     { name: "response lost after GitHub created the run", fault: { kind: "create-then-hang" } as Fault, linked: true },
     { name: "timeout with no run created", fault: { kind: "hang" } as Fault, linked: false },
   ])("$name: becomes unknown, reconciles only a unique run, never replays", async ({ fault, linked }) => {
-    h = harness();
+    h = await harness();
     const s = await dispatchOnce(fault);
     for (let i = 0; i < 3; i++) {
       h.clock.advance(2 * MINUTE);
@@ -37,7 +37,7 @@ describe("ambiguous dispatch outcomes", () => {
   });
 
   test("a rate limit spends none of an attempt's limited reconciliation checks", async () => {
-    h = harness();
+    h = await harness();
     const dispatchedAt = h.clock.t;
     await dispatchOnce({ kind: "hang" });
     h.clock.advance(61 * MINUTE); // the cached installation token has expired, so each lookup asks for one
@@ -53,7 +53,7 @@ describe("ambiguous dispatch outcomes", () => {
   });
 
   test("a sole run on another ref is not linked", async () => {
-    h = harness();
+    h = await harness();
     await dispatchOnce({ kind: "hang" });
     h.fake.runs.push({ id: 5150, repository: "example-org/api", workflow: "nightly.yml", ref: "feature/x", inputs: {}, status: "queued", conclusion: null, createdAt: h.clock.t });
     h.clock.advance(2 * MINUTE);
@@ -63,7 +63,7 @@ describe("ambiguous dispatch outcomes", () => {
   });
 
   test("two candidate runs keep the attempt unknown until the operator resolves it", async () => {
-    h = harness();
+    h = await harness();
     const s = await h.createSchedule();
     h.fake.faults.dispatch.push({ kind: "create-then-status", status: 500 });
     await h.call("POST", `/api/schedules/${s.id}/trigger`);
@@ -89,7 +89,7 @@ describe("definite outcomes", () => {
       fault: { kind: "status", status: 403, headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(Date.parse("2026-11-02T12:02:00Z") / 1000) }, body: { message: "API rate limit exceeded" } },
     },
   ] as { name: string; fault: Fault }[])("rate limit ($name) is surfaced and retried after the reset", async ({ fault }) => {
-    h = harness({ start: "2026-11-02T12:00:00Z" });
+    h = await harness({ start: "2026-11-02T12:00:00Z" });
     const s = await dispatchOnce(fault);
     let [o] = await h.history(s.id);
     expect(o).toMatchObject({ status: "claimed", retryAt: "2026-11-02T12:02:00.000Z", summary: { label: "Rate limited" } });
@@ -106,7 +106,7 @@ describe("definite outcomes", () => {
   });
 
   test("a definite rejection is surfaced with GitHub's message and not retried", async () => {
-    h = harness();
+    h = await harness();
     const message = "Workflow does not have 'workflow_dispatch' trigger";
     const s = await dispatchOnce({ kind: "status", status: 422, body: { message } });
     h.clock.advance(5 * MINUTE);
@@ -156,12 +156,12 @@ describe("process crashes", () => {
   }
 
   test("a crash after sending recovers the created run without replaying", async () => {
-    h = harness({ realTime: true });
-    h.app.close();
+    h = await harness({ realTime: true });
+    await h.app.close();
     h.fake.faults.dispatch.push({ kind: "create-then-hang" });
     const scheduleId = await crashDuringDispatch(() => h.fake.runs.length === 1);
 
-    h.restart();
+    await h.restart();
     await h.tick();
     const [o] = await h.history(scheduleId);
     expect(o.latestAttempt).toMatchObject({ dispatch: { state: "accepted" }, run: { id: h.fake.runs[0]!.id } });
@@ -169,15 +169,15 @@ describe("process crashes", () => {
   });
 
   test("a crash before sending leaves the attempt unknown for the operator without replaying", async () => {
-    h = harness({ realTime: true });
-    h.app.close();
+    h = await harness({ realTime: true });
+    await h.app.close();
     const dispatchTokens = () => h.fake.tokenRequests.filter((t) => t.permissions.actions === "write").length;
     const scheduleId = await crashDuringDispatch(
       () => dispatchTokens() === 1,
       () => h.fake.faults.token.push({ kind: "hang" }),
     );
 
-    h.restart();
+    await h.restart();
     await h.tick();
     await h.tick();
     const [o] = await h.history(scheduleId);

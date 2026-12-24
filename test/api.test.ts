@@ -9,7 +9,7 @@ const VALID = { name: "Nightly", repository: REPOS[0], workflow: "nightly.yml", 
 
 describe("authentication", () => {
   test("API and UI require the operator credential; health endpoints do not", async () => {
-    h = harness();
+    h = await harness();
     expect((await h.call("GET", "/healthz", undefined, { authorization: "" })).status).toBe(200);
     expect((await h.call("GET", "/api/meta")).body.version).toBe("0.0.0-dev");
     expect((await h.call("GET", "/readyz", undefined, { authorization: "" })).status).toBe(200);
@@ -39,7 +39,7 @@ describe("authentication", () => {
     expect((await h.call("GET", "/", undefined, session)).text).toContain("/schedules.js");
     expect((await h.call("POST", "/api/schedules", VALID, { ...session, "content-type": "text/plain" })).status).toBe(415);
     expect((await h.call("POST", "/api/schedules", VALID, session)).status).toBe(201);
-    h.restart(); // an image update keeps the session
+    await h.restart(); // an image update keeps the session
     expect((await h.call("GET", "/api/schedules", undefined, session)).status).toBe(200);
 
     await h.app.fetch(new Request("http://scheduler.test/logout", { method: "POST", headers: { cookie } }));
@@ -65,7 +65,7 @@ describe("schedule validation", () => {
     { field: "inputs", patch: { inputs: Object.fromEntries(Array.from({ length: 26 }, (_, i) => [`k${i}`, "v"])) } },
     { field: "name", patch: { name: "" } },
   ])("rejects invalid $field: $patch", async ({ field, patch }) => {
-    h = harness();
+    h = await harness();
     const res = await h.call("POST", "/api/schedules", { ...VALID, ...patch });
     expect(res.status).toBe(400);
     expect(Object.keys(res.body.fields)).toEqual([field]);
@@ -74,7 +74,7 @@ describe("schedule validation", () => {
 
 describe("schedule management", () => {
   test("create, edit, pause, resume and delete schedules across two repositories", async () => {
-    h = harness({ start: "2026-11-02T12:00:00Z" });
+    h = await harness({ start: "2026-11-02T12:00:00Z" });
     const a = await h.createSchedule({ name: "API", repository: REPOS[0] });
     const b = await h.createSchedule({ name: "Web", repository: "EXAMPLE-ORG/WEB", timezone: "Asia/Tokyo" });
     expect(b).toMatchObject({ repository: REPOS[1], nextRunAt: "2026-11-02T18:00:00.000Z", nextRunLocal: "2026-11-03 03:00 Asia/Tokyo" });
@@ -95,7 +95,7 @@ describe("schedule management", () => {
 
 describe("secret handling", () => {
   test("configured and minted secrets never appear in API responses, logs or client assets", async () => {
-    h = harness();
+    h = await harness();
     const bodies: string[] = [];
     const s = await h.createSchedule();
     for (const [method, path] of [
@@ -133,7 +133,7 @@ describe("secret handling", () => {
 });
 
 test("a session lasts while it is used: each visit starts its 30 days again, and one left unused ends", async () => {
-  h = harness();
+  h = await harness();
   const DAY = 24 * 60 * 60_000;
   const signedIn = await h.app.fetch(new Request("http://scheduler.test/login", { method: "POST", body: new URLSearchParams({ token: OPERATOR_TOKEN }) }));
   const session = { authorization: "", cookie: signedIn.headers.get("set-cookie")!.split(";")[0]! };
@@ -161,7 +161,7 @@ test("a session lasts while it is used: each visit starts its 30 days again, and
 });
 
 test("SESSION_DAYS sets how long an unused session lasts, and a session of a day or less still renews with use", async () => {
-  h = harness({ env: { SESSION_DAYS: "1" } });
+  h = await harness({ env: { SESSION_DAYS: "1" } });
   const HOUR = 60 * 60_000;
   const signedIn = await h.app.fetch(new Request("http://scheduler.test/login", { method: "POST", body: new URLSearchParams({ token: OPERATOR_TOKEN }) }));
   expect(signedIn.headers.get("set-cookie")).toContain("Max-Age=86400");

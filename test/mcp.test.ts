@@ -7,7 +7,7 @@ let h: Harness;
 const clients: Client[] = [];
 afterEach(async () => {
   await Promise.all(clients.splice(0).map((c) => c.close()));
-  h?.cleanup();
+  await h?.cleanup();
 });
 
 const MCP = "http://scheduler.test/mcp";
@@ -91,7 +91,7 @@ async function sawChange(reader: ReadableStreamDefaultReader<Uint8Array>) {
 
 describe("the current protocol", () => {
   test("a token with create lists the tools, finds what it needs, and creates a schedule it then owns", async () => {
-    h = harness();
+    h = await harness();
     h.fake.setWorkflows(REPOS[0], [{ name: "Nightly", path: ".github/workflows/nightly.yml", content: "name: Nightly\non: workflow_dispatch\njobs: {}\n" }]);
     const { secret } = await issue({ create: true });
     const client = await connect(secret);
@@ -117,7 +117,7 @@ describe("the current protocol", () => {
   });
 
   test("the tools reach their routes: a token with everything edits, pauses, resumes, triggers, reads and deletes a schedule", async () => {
-    h = harness();
+    h = await harness();
     const { secret } = await issue({ read: "all", create: true, edit: "all", pause: "all", trigger: "all", delete: "all" });
     const client = await connect(secret);
     const { id } = (await tool(client, "create_schedule", FIELDS)).json().schedule;
@@ -135,7 +135,7 @@ describe("the current protocol", () => {
   });
 
   test("the run tools follow a run from the list to its job's log", async () => {
-    h = harness();
+    h = await harness();
     const run = h.fake.addRun({ repository: REPOS[0], workflow: "release.yml", event: "push", ref: "v1.0.0", status: "completed", conclusion: "success", createdAt: h.clock.t });
     h.fake.jobLogs.set(run.id * 10 + 1, "released\n");
     const client = await connect((await issue({ runs: true })).secret);
@@ -145,7 +145,7 @@ describe("the current protocol", () => {
   });
 
   test("the release tools cut a release from the head get_release returns, then follow its runs", async () => {
-    h = harness();
+    h = await harness();
     h.fake.setRefs(REPOS[0], { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0"] });
     h.fake.commit(REPOS[0], "Change");
     const client = await connect((await issue({ release: true })).secret);
@@ -155,7 +155,7 @@ describe("the current protocol", () => {
   });
 
   test("rebuild_release uses the advertised stable version even after a newer candidate", async () => {
-    h = harness();
+    h = await harness();
     const repository = REPOS[0];
     h.fake.setRefs(repository, { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0", "v1.1.0-rc.1"] });
     h.fake.setWorkflows(repository, [REBUILD_RELEASE]);
@@ -168,7 +168,7 @@ describe("the current protocol", () => {
   });
 
   test("make_release_public starts the TestFlight Public workflow for a version get_release shows, and get_release follows it", async () => {
-    h = harness();
+    h = await harness();
     h.fake.setRefs(REPOS[0], { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0"] });
     h.fake.setWorkflows(REPOS[0], [TESTFLIGHT_PUBLIC]);
     const client = await connect((await issue({ release: true })).secret);
@@ -180,7 +180,7 @@ describe("the current protocol", () => {
   });
 
   test("deploy_staging and promote_release take the head to staging and what staging runs to production, as get_release shows", async () => {
-    h = harness();
+    h = await harness();
     h.fake.setWorkflows(REPOS[0], [DEPLOY_STAGING, PROMOTE_PRODUCTION]);
     const client = await connect((await issue({ release: true })).secret);
     const deployment = async () => (await tool(client, "get_release", { repository: REPOS[0] })).json().deployment;
@@ -194,7 +194,7 @@ describe("the current protocol", () => {
   });
 
   test("the release list tools put a repository on the Releases page with its automatic patch days", async () => {
-    h = harness();
+    h = await harness();
     h.fake.setRefs(REPOS[0], { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0"] });
     const client = await connect((await issue({ release: true })).secret);
     expect((await tool(client, "add_release_repository", { repository: REPOS[0], patchAfterDays: 80 })).json().repositories).toEqual([REPOS[0]]);
@@ -203,7 +203,7 @@ describe("the current protocol", () => {
   });
 
   test("the operator token works through the same path", async () => {
-    h = harness();
+    h = await harness();
     const client = await connect(OPERATOR_TOKEN);
     expect((await tool(client, "create_schedule", FIELDS)).isError).toBe(false);
     expect((await h.call("GET", "/api/schedules")).body.schedules[0].createdByToken).toBeNull();
@@ -212,7 +212,7 @@ describe("the current protocol", () => {
 
 describe("the legacy protocol", () => {
   test("initialize, initialized, tools/list and tools/call work with no session", async () => {
-    h = harness();
+    h = await harness();
     const { secret } = await issue({ read: "all" });
     const schedule = await h.createSchedule();
 
@@ -235,7 +235,7 @@ describe("the legacy protocol", () => {
 
 describe("the endpoint", () => {
   test("no credential, a wrong or revoked token, or only a session cookie gets 401 with a Bearer challenge", async () => {
-    h = harness();
+    h = await harness();
     const revoked = await issue();
     expect((await h.call("DELETE", `/api/tokens/${revoked.id}`)).status).toBe(204);
     const signedIn = await h.app.fetch(new Request("http://scheduler.test/login", { method: "POST", body: new URLSearchParams({ token: OPERATOR_TOKEN }) }));
@@ -250,7 +250,7 @@ describe("the endpoint", () => {
   });
 
   test("a request with an Origin header gets 403, and GET and DELETE get 405", async () => {
-    h = harness();
+    h = await harness();
     const { secret } = await issue();
     expect((await post({ ...bearer(secret), origin: "https://example.com" })).status).toBe(403);
     for (const method of ["GET", "DELETE"]) {
@@ -259,7 +259,7 @@ describe("the endpoint", () => {
   });
 
   test("one log line per POST /mcp, whatever the tool calls, and no token in the logs", async () => {
-    h = harness();
+    h = await harness();
     const { secret } = await issue({ create: true, read: "all" });
     const client = await connect(secret);
     h.logs.length = 0;
@@ -276,7 +276,7 @@ describe("the endpoint", () => {
 
 describe("permissions", () => {
   test("a refusal reaches the agent as a tool error carrying the API's message", async () => {
-    h = harness();
+    h = await harness();
     const { secret } = await issue({ read: "own", create: true }, [REPOS[1]]);
     const client = await connect(secret);
     const schedule = await h.createSchedule();
@@ -300,7 +300,7 @@ describe("permissions", () => {
   });
 
   test("changing a token's permissions changes its next call, with no reconnect", async () => {
-    h = harness();
+    h = await harness();
     const { id, secret } = await issue();
     const client = await connect(secret);
     expect((await tool(client, "list_schedules")).isError).toBe(true);
@@ -311,7 +311,7 @@ describe("permissions", () => {
   });
 
   test("a token with attempts reconciles and resolves an unknown attempt as the API does", async () => {
-    h = harness();
+    h = await harness();
     const { secret } = await issue({ read: "all", attempts: "all" });
     const client = await connect(secret);
     const schedule = await h.createSchedule();
@@ -345,7 +345,7 @@ describe("live updates", () => {
 
   for (const [era, create] of eras) {
     test(`an open event stream hears about a schedule created by a ${era} client`, async () => {
-      h = harness();
+      h = await harness();
       const { secret } = await issue({ read: "all", create: true });
       // A token's first use writes lastUsedAt, which is a change of its own. Get that out of the way.
       await h.call("GET", "/api/meta", undefined, bearer(secret));
