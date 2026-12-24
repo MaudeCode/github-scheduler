@@ -211,6 +211,42 @@ test("one version starts one release: cuts at the same moment, and a cut before 
   expect((await cut("v1.1.0", head)).status).toBe(202);
 });
 
+test.each(["after GitHub answered it", "while GitHub is answering it"])("a restart %s forgets no start", async (when) => {
+  const head = await released();
+  h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
+  h.fake.runListLagMs = 10_000;
+  const hold = h.fake.holdNext(`/repos/${repository}/actions/workflows/release.yml/dispatches`);
+  const before = cut("v1.1.0", head);
+  await hold.captured;
+  const answered = when.startsWith("after");
+  if (answered) {
+    hold.release();
+    await before;
+  }
+  await h.restart();
+  const run = h.fake.runs.at(-1)!.id;
+  // The answer to the first named the run. Without it, the run is known once it is listed.
+  expect(await cut("v1.1.0", head)).toMatchObject({ status: 200, body: { release: { run: answered ? { id: run } : null } } });
+  h.clock.advance(11_000);
+  expect(await cut("v1.1.0", head)).toMatchObject({ status: 200, body: { release: { run: { id: run } } } });
+  expect(h.fake.dispatchRequests).toHaveLength(1);
+  hold.release();
+  await before;
+});
+
+test("a retry GitHub refuses leaves the version's earlier run known by the commit it was started for", async () => {
+  const picked = await released();
+  h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);
+  h.fake.commit(repository, "Land something else");
+  const run = (await cut("v1.1.0", picked)).body.release.run.id;
+  h.fake.completeRun(run, "failure");
+  h.fake.faults.dispatch.push({ kind: "status", status: 422, body: { message: "Workflow is disabled" } });
+  expect((await cut("v1.1.0", picked)).status).toBe(409);
+  // Someone runs the failed one again on GitHub.
+  Object.assign(h.fake.runs.find((r) => r.id === run)!, { status: "in_progress", conclusion: null });
+  expect(await cut("v1.1.0", picked)).toMatchObject({ status: 200, body: { release: { run: { id: run } } } });
+});
+
 test("a release still running is found behind many newer runs of the same workflow for other events", async () => {
   const head = await released();
   h.fake.setWorkflows(repository, [TAG_LAST_RELEASE]);

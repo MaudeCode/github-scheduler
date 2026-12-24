@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConfigError, loadConfig } from "../src/config";
+import { TAG_LAST_RELEASE } from "../src/fake-github";
 import { MINUTE, OPERATOR_TOKEN, POSTGRES, REPOS, emptyDatabase, harness, type Harness } from "./harness";
 
 let h: Harness | undefined;
@@ -84,7 +85,7 @@ describe.if(Boolean(POSTGRES))("on Postgres", () => {
     after.push(drop);
     const copies = await Promise.all([h.start({ DATABASE_URL: url }), h.start({ DATABASE_URL: url })]);
     after.push(() => Promise.all(copies.map((copy) => copy.close())));
-    expect([...(await copies[0]!.store.query("SELECT version FROM migrations", []))]).toEqual([{ version: 18 }, { version: 19 }, { version: 20 }]);
+    expect([...(await copies[0]!.store.query("SELECT version FROM migrations", []))]).toEqual([{ version: 18 }, { version: 19 }, { version: 20 }, { version: 21 }]);
     await copies[0]!.store.addReleaseRepository(REPOS[0], 1);
     expect(await copies[1]!.store.listReleaseRepositories()).toEqual([REPOS[0]]);
     expect(copies[0]!.store.database).toBe(copies[1]!.store.database);
@@ -115,6 +116,25 @@ describe.if(Boolean(POSTGRES))("on Postgres", () => {
     expect((await h.history(schedule.id)).map((o) => o.latestAttempt.dispatch.state)).toEqual(["accepted"]);
     expect(h.fake.dispatchRequests).toHaveLength(1);
     expect(h.logs.join("\n")).not.toContain(new URL(POSTGRES!).password);
+  });
+
+  test("a release dispatched as the server goes away is found once it is back, and holds nothing up", async () => {
+    h = await harness();
+    const server = await between(h.env.DATABASE_URL!);
+    await h.restart({ DATABASE_URL: server.url });
+    h.fake.setWorkflows(REPOS[0], [TAG_LAST_RELEASE]);
+    const sha = h.fake.commit(REPOS[0], "Fix a bug");
+    const cut = async () => h!.call("POST", "/api/releases", { repository: REPOS[0], tag: "v1.1.0", sha });
+    const hold = h.fake.holdNext(`/repos/${REPOS[0]}/actions/workflows/release.yml/dispatches`);
+    const cutting = cut();
+    await hold.captured;
+    server.stop();
+    hold.release();
+    expect((await cutting).status).toBe(503);
+    server.start();
+    await h.tick();
+    expect(await cut()).toMatchObject({ status: 200, body: { release: { run: { id: h.fake.runs.at(-1)!.id } } } });
+    expect(h.fake.dispatchRequests).toHaveLength(1);
   });
 
   test("a query that finds every connection taken gets 503, and there are never more than four", async () => {

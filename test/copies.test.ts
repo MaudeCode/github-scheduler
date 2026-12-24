@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { SQL } from "bun";
 import type { App } from "../src/app";
+import { DEPLOY_STAGING, PROMOTE_PRODUCTION, REBUILD_RELEASE, TAG_LAST_RELEASE, TESTFLIGHT_PUBLIC, type FakeWorkflow } from "../src/fake-github";
 import { MINUTE, OPERATOR_TOKEN, POSTGRES, REPOS, deliver, harness, onServer, type Harness } from "./harness";
 
 let h: Harness | undefined;
@@ -15,7 +16,11 @@ const TICK = 15_000;
 const [api, web] = REPOS;
 const dispatches = (repository: string) => `/repos/${repository}/actions/workflows/nightly.yml/dispatches`;
 const headers = { authorization: `Bearer ${OPERATOR_TOKEN}`, "content-type": "application/json" };
-const call = async (copy: App, method: string, path: string) => (await copy.fetch(new Request(`http://scheduler.test${path}`, { method, headers }))).json() as Promise<any>;
+const ask = async (copy: App, method: string, path: string, body?: unknown) => {
+  const res = await copy.fetch(new Request(`http://scheduler.test${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) }));
+  return { status: res.status, body: (await res.json()) as any };
+};
+const call = async (copy: App, method: string, path: string) => (await ask(copy, method, path)).body;
 const get = (copy: App, path: string) => call(copy, "GET", path);
 /** One turn of each copy's loop, and what it finds to do. */
 async function tick(...copies: App[]) {
@@ -253,5 +258,145 @@ describe.if(Boolean(POSTGRES))("copies on one Postgres database", () => {
     await a.drain();
     expect(await b.store.getWebhook()).toEqual(found);
     expect(await b.store.markedAnswers(b.source)).toEqual([]);
+  });
+
+  /** Two copies, and repositories released at v1.0.0 with one commit since that CI passed. The commit of the first. */
+  async function releasable(...workflows: FakeWorkflow[]) {
+    const a = await first();
+    const b = await h!.start();
+    const [sha] = REPOS.map((repository) => {
+      h!.fake.setRefs(repository, { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0"] });
+      h!.fake.setWorkflows(repository, workflows);
+      const commit = h!.fake.commit(repository, "Fix a bug");
+      h!.fake.ranCi(repository, commit);
+      return commit;
+    });
+    return { a, b, sha: sha! };
+  }
+  const cut = (copy: App, tag: string, repository = api) => ask(copy, "POST", "/api/releases", { repository, tag, sha: h!.fake.head(repository).sha });
+  const started = (repository = api) => h!.fake.dispatchRequests.filter((d) => d.repository === repository).map((d) => d.inputs.tag);
+  const workflowDispatches = (workflow: string, repository = api) => `/repos/${repository}/actions/workflows/${workflow}/dispatches`;
+
+  test.each([
+    ["a release", "release.yml", "", { tag: "v1.1.0" }, 200],
+    ["a rebuild", "release.yml", "/rebuild", { tag: "v1.0.0" }, 200],
+    ["a make-public run", "testflight-public.yml", "/public", { tag: "v1.0.0" }, 200],
+    ["a staging deployment", "deploy-staging.yml", "/staging", {}, 200],
+    ["a promotion", "promote-production.yml", "/promote", {}, 409],
+  ])("%s asked of both copies at the same moment is dispatched once, and both name its run", async (_, workflow, path, fields, second) => {
+    const { a, b, sha } = await releasable(REBUILD_RELEASE, TESTFLIGHT_PUBLIC, DEPLOY_STAGING, PROMOTE_PRODUCTION);
+    await ask(a, "POST", "/api/release-repositories", { repository: api });
+    h!.fake.addRun({ repository: api, workflow: "deploy-staging.yml", event: "workflow_run", ref: "main", inputs: { sha }, status: "completed", conclusion: "success", createdAt: h!.clock.t });
+    // The run is not listed until later, so only the copies' own record tells of it.
+    h!.fake.runListLagMs = 10_000;
+    const hold = h!.fake.holdNext(workflowDispatches(workflow));
+    const both = [a, b].map((copy) => ask(copy, "POST", `/api/releases${path}`, { repository: api, sha, ...fields }));
+    await hold.captured;
+    // Time for the other to look, find nothing and dispatch as well, if it did not wait.
+    await Bun.sleep(300);
+    hold.release();
+    const answers = (await Promise.all(both)).sort((x, y) => Number(y.status === 202) - Number(x.status === 202));
+    expect(h!.fake.dispatchRequests).toHaveLength(1);
+    expect(answers.map((x) => x.status)).toEqual([202, second]);
+    const run = h!.fake.runs.at(-1)!.id;
+    expect(answers.map(({ body }) => (body.release ?? body.promotion ?? body.deployment ?? body).run.id)).toEqual([run, run]);
+  });
+
+  test("versions of one repository are started one after the other, and another repository's does not wait", async () => {
+    const { a, b } = await releasable(TAG_LAST_RELEASE);
+    const hold = h!.fake.holdNext(workflowDispatches("release.yml"));
+    const one = cut(a, "v1.1.0");
+    await hold.captured;
+    const two = cut(b, "v1.2.0");
+    expect((await cut(b, "v1.1.0", web)).status).toBe(202);
+    expect(started()).toEqual(["v1.1.0"]);
+    hold.release();
+    expect([(await one).status, (await two).status, started()]).toEqual([202, 202, ["v1.1.0", "v1.2.0"]]);
+  });
+
+  test("a start that waited 30 seconds for its turn answers that retrying is safe", async () => {
+    const { a, b } = await releasable(TAG_LAST_RELEASE);
+    const hold = h!.fake.holdNext(workflowDispatches("release.yml"));
+    const one = cut(a, "v1.1.0");
+    await hold.captured;
+    const two = cut(b, "v1.1.0");
+    // However late it began to wait, it gives up.
+    while ((await Promise.race([two, Bun.sleep(20)])) === undefined) await advance(5_000);
+    expect(await two).toEqual({ status: 503, body: { error: expect.stringContaining("Retrying is safe") } });
+    hold.release();
+    expect([(await one).status, (await cut(b, "v1.1.0")).status, started()]).toEqual([202, 200, ["v1.1.0"]]);
+  });
+
+  test("a release whose copy died after GitHub took the dispatch is not started again while its run is unlisted, and is then found", async () => {
+    const { a, b } = await releasable(TAG_LAST_RELEASE);
+    h!.fake.runListLagMs = 80_000;
+    const hold = h!.fake.holdNext(workflowDispatches("release.yml"));
+    const lost = cut(a, "v1.1.0");
+    await hold.captured;
+    const run = h!.fake.runs.at(-1)!;
+    // Dead 45 seconds after it last said that it was alive, which another notices at a tick.
+    for (let i = 0; i < 4; i++) {
+      await advance(TICK);
+      await tick(b);
+    }
+    expect(await cut(b, "v1.1.0")).toMatchObject({ status: 200, body: { release: { run: null } } });
+    await advance(20_000);
+    expect(await cut(b, "v1.1.0")).toMatchObject({ status: 200, body: { release: { run: { id: run.id } } } });
+    expect(started()).toEqual(["v1.1.0"]);
+    hold.release();
+    await lost;
+  });
+
+  test("a release whose copy died before GitHub had the dispatch can be started again within 90 seconds", async () => {
+    const { a, b } = await releasable(TAG_LAST_RELEASE);
+    h!.fake.faults.dispatch.push({ kind: "hang" });
+    void cut(a, "v1.1.0");
+    while (!started().length) await Bun.sleep(5);
+    for (let i = 0; i < 6; i++) {
+      await advance(TICK);
+      await tick(b);
+    }
+    expect([(await cut(b, "v1.1.0")).status, h!.fake.runs.filter((r) => r.workflow === "release.yml").length]).toEqual([202, 1]);
+  });
+
+  test("a copy that wakes from a pause before it dispatched starts nothing once another has had its turn", async () => {
+    const { a, b } = await releasable(TAG_LAST_RELEASE);
+    const hold = h!.fake.holdNext(`/repos/${api}/actions/workflows/release.yml/runs`);
+    const paused = cut(a, "v1.1.0");
+    await hold.captured;
+    for (let i = 0; i < 4; i++) {
+      await advance(TICK);
+      await tick(b);
+    }
+    expect((await cut(b, "v1.1.0")).status).toBe(202);
+    // What it read of GitHub is from before that, which by now nothing but its lost turn tells it.
+    await advance(31_000);
+    hold.release();
+    expect([await paused, started()]).toEqual([{ status: 503, body: { error: expect.stringContaining("Retrying is safe") } }, ["v1.1.0"]]);
+  });
+
+  test("a release whose run failed is retried once when both copies are asked", async () => {
+    const { a, b } = await releasable(TAG_LAST_RELEASE);
+    h!.fake.completeRun((await cut(a, "v1.1.0")).body.release.run.id, "failure");
+    h!.fake.runListLagMs = 10_000;
+    const retried = await Promise.all([cut(a, "v1.1.0"), cut(b, "v1.1.0")]);
+    expect([retried.map((r) => r.status).sort(), started()]).toEqual([[200, 202], ["v1.1.0", "v1.1.0"]]);
+    expect(retried[0]!.body.release.run.id).toBe(retried[1]!.body.release.run.id);
+  });
+
+  test("an automatic patch and a cut of the same version on another copy start it once", async () => {
+    const { a, b } = await releasable(TAG_LAST_RELEASE);
+    await ask(a, "POST", "/api/release-repositories", { repository: api, patchAfterDays: 1 });
+    await tick(a, b);
+    await advance(2 * 24 * 60 * MINUTE);
+    h!.fake.runListLagMs = 10_000;
+    const hold = h!.fake.holdNext(workflowDispatches("release.yml"));
+    const patching = tick(a);
+    await hold.captured;
+    const cutting = cut(b, "v1.0.1");
+    await Bun.sleep(300);
+    hold.release();
+    await patching;
+    expect([(await cutting).status, started()]).toEqual([200, ["v1.0.1"]]);
   });
 });

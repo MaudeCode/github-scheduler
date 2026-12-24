@@ -34,8 +34,9 @@ try {
   process.exit(1);
 }
 if (fake) await seedDemo(app, fake, Date.now());
-// Bun drops a connection that hears nothing for 10 seconds, which is sooner than a database that went away is given up on.
-const server = Bun.serve({ hostname: config.host, port: config.port, fetch: app.fetch, maxRequestBodySize: 1 << 20, idleTimeout: 30 });
+// Bun drops a connection that hears nothing for 10 seconds, which is sooner than a database that went away is given up
+// on, or than a release start that waits its turn and then asks GitHub is answered.
+const server = Bun.serve({ hostname: config.host, port: config.port, fetch: app.fetch, maxRequestBodySize: 1 << 20, idleTimeout: 120 });
 log.info("Listening", { version: config.version, url: `http://${config.host}:${server.port}`, database: config.databaseUrl ? "Postgres" : config.dbPath });
 
 void app.tick();
