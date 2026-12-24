@@ -44,6 +44,8 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
       - run: bun test
+      - name: The same tests on Postgres
+        run: scripts/with-postgres.sh bun test
 
   web:
     name: Browser checks
@@ -103,6 +105,8 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       - name: Smoke-test the image with a mounted data directory
         run: scripts/container-smoke.sh pipeline:local "${{ steps.build.outputs.version }}"
+      - name: Smoke-test the image on Postgres
+        run: scripts/with-postgres.sh scripts/container-smoke.sh pipeline:local "${{ steps.build.outputs.version }}"
       - name: Save the tested release image
         if: inputs.version
         run: docker save pipeline:local | gzip -1 > "$RUNNER_TEMP/image.tar.gz"

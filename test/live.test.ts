@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { CHANGES_KEPT } from "../src/store";
-import { MINUTE, OPERATOR_TOKEN, REPOS, deliver, harness, type Harness } from "./harness";
+import { MINUTE, OPERATOR_TOKEN, POSTGRES, REPOS, deliver, harness, type Harness } from "./harness";
 
 let h: Harness;
 let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
@@ -31,7 +31,7 @@ function firstView(html: string) {
 const names = (list: { name: string }[]) => list.map((x) => x.name);
 
 test("first paint after an upgrade retains releases through a failed refresh and replaces them on success", async () => {
-  h = await harness({ demo: true });
+  h = await harness({ demo: true, sqlite: true });
   const repository = REPOS[0];
   const path = `/api/releases?repository=${repository}`;
   const latest = async () => firstView((await h.call("GET", "/releases")).text).known[repository]?.latest.tag;
@@ -167,8 +167,12 @@ test("global and single-schedule history read newest first without sorting the f
     query.mockRestore();
     expect(rows).toHaveLength(500);
     expect(rows.slice(0, schedule ? 1 : 2).map((row) => row.id)).toEqual(schedule ? [first] : [second, first]);
-    const plan = await h.sql("EXPLAIN QUERY PLAN " + sql, ...(schedule ? [schedule, 500] : [500]));
-    expect(JSON.stringify(plan)).not.toContain("TEMP B-TREE");
+    const plan = await h.app.store.locked(async () => {
+      // Postgres would rather sort a history this short, so it is asked not to where an index will do.
+      if (POSTGRES) await h.sql("SET LOCAL enable_sort = off");
+      return h.sql((POSTGRES ? "EXPLAIN " : "EXPLAIN QUERY PLAN ") + sql, ...(schedule ? [schedule, 500] : [500]));
+    });
+    expect(JSON.stringify(plan)).not.toMatch(/TEMP B-TREE|Sort/);
   }
 });
 

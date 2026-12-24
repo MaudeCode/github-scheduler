@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { GitHubClient } from "../src/github";
 import { MINUTE, REPOS, harness, type Harness } from "./harness";
 
 let h: Harness;
@@ -99,7 +100,10 @@ test("a due dispatch takes the next free GitHub slot ahead of queued list reads"
     await Promise.all(holds.map((hold) => hold.captured));
     h.clock.advance(5_000);
     const offset = h.fake.requests.length;
+    const dispatch = spyOn(GitHubClient.prototype, "dispatch");
     const due = h.tick();
+    while (!dispatch.mock.calls.length) await Bun.sleep(1);
+    dispatch.mockRestore();
     // Let the credential cache hits settle before handing the slot back.
     await new Promise<void>((resolve) => setImmediate(resolve));
     holds[0]!.release();

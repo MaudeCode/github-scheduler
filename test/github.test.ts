@@ -71,6 +71,10 @@ test.each([true, false])("an uninstalled repository's dispatch is rejected and n
   h = await harness();
   const { secret } = (await h.call("POST", "/api/webhook")).body;
   const s = await h.createSchedule({ repository: REPOS[1], cron: "*/10 * * * *" });
+  // The first look for missed deliveries has the list of installed repositories read again; Pipeline knows the one from before.
+  await h.tick();
+  await h.app.drain();
+  await h.call("GET", "/api/meta");
   h.fake.uninstall(REPOS[1]);
   if (told) await deliver(h, secret, "installation_repositories", { action: "removed" });
   h.clock.advance(10 * MINUTE + 5000);

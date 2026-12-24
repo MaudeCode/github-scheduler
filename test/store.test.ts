@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { CHANGES_KEPT } from "../src/store";
-import { MINUTE, REPOS, harness, type Harness } from "./harness";
+import { MINUTE, POSTGRES, REPOS, harness, type Harness } from "./harness";
 
 let h: Harness;
 afterEach(() => h?.cleanup());
@@ -39,7 +39,7 @@ test("the change log keeps its newest entries and no more", async () => {
 });
 
 test("a database from the release before the change log opens with every row", async () => {
-  h = await harness({ demo: true });
+  h = await harness({ demo: true, sqlite: true });
   const tables = (await h.sql("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT IN ('changes', 'change_counter') ORDER BY name")).map((t) => t.name as string);
   const rows = async () => Object.fromEntries(await Promise.all(tables.map(async (table) => [table, await h.sql(`SELECT * FROM "${table}"`)])));
   const before = await rows();
@@ -48,4 +48,13 @@ test("a database from the release before the change log opens with every row", a
   await h.restart();
   expect(await rows()).toEqual(before);
   expect(await h.app.store.revision()).toBe(0);
+});
+
+test("a database a later release has been at opens, works and keeps its number", async () => {
+  h = await harness();
+  await h.sql(POSTGRES ? "INSERT INTO migrations (version) VALUES (999)" : "PRAGMA user_version = 999");
+  await h.restart();
+  const s = await h.createSchedule();
+  expect((await h.call("GET", `/api/schedules/${s.id}`)).status).toBe(200);
+  expect(await h.sql(POSTGRES ? "SELECT MAX(version) AS user_version FROM migrations" : "PRAGMA user_version")).toEqual([{ user_version: 999 }]);
 });

@@ -8,7 +8,10 @@ export type Config = {
   host: string;
   port: number;
   dataDir: string;
+  /** The SQLite database, used when `databaseUrl` is null. */
   dbPath: string;
+  /** The Postgres database. Its password is in it, so it goes in no log or error. */
+  databaseUrl: string | null;
   operatorToken: string;
   cookieSecure: boolean;
   tickSeconds: number;
@@ -99,6 +102,14 @@ function loadOidc(env: Env, errors: string[]): OidcConfig | null {
 
 type Env = Record<string, string | undefined>;
 
+/** DATABASE_URL, or null for SQLite. One that is set and empty is a mistake, not a choice of SQLite. */
+function loadDatabaseUrl(env: Env, errors: string[]): string | null {
+  const url = secret(env, "DATABASE_URL");
+  if (url === undefined) return null;
+  if (!["postgres:", "postgresql:"].includes(parseUrl(url)?.protocol ?? "")) errors.push("DATABASE_URL (or DATABASE_URL_FILE) must be a postgres:// URL");
+  return url;
+}
+
 /** Cowtail notifications: COWTAIL_URL and COWTAIL_TOKEN, both or neither. */
 function loadCowtail(env: Env, errors: string[]): CowtailConfig | null {
   const raw = env.COWTAIL_URL?.trim() || undefined;
@@ -183,6 +194,7 @@ export function loadConfig(env: Env = process.env): Config {
     port: env.PORT === "0" ? 0 : positive(env, "PORT", 8080, errors),
     dataDir,
     dbPath: join(dataDir, "scheduler.sqlite"),
+    databaseUrl: loadDatabaseUrl(env, errors),
     operatorToken,
     cookieSecure: env.COOKIE_SECURE !== "false",
     tickSeconds: positive(env, "TICK_SECONDS", 15, errors),

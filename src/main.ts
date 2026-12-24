@@ -1,5 +1,6 @@
-import { createApp } from "./app";
+import { createApp, type App } from "./app";
 import { ConfigError, loadConfig } from "./config";
+import { DatabaseUnavailable } from "./database";
 import { seedDemo } from "./demo";
 import { FakeGitHub } from "./fake-github";
 import { Logger } from "./log";
@@ -22,10 +23,20 @@ if (config.fakeGitHub) {
   log.warn("FAKE_GITHUB=1: dispatching to an in-process fake GitHub API", { apiUrl: fake.url });
 }
 
-const app = await createApp({ config, log });
+let app: App;
+try {
+  app = await createApp({ config, log });
+} catch (err) {
+  if (!config.databaseUrl) throw err;
+  // Never the URL, which holds the password.
+  const { message } = err as Error;
+  console.error(log.redact(`Could not open the Postgres database that DATABASE_URL names: ${err instanceof DatabaseUnavailable ? err.reason : message}`));
+  process.exit(1);
+}
 if (fake) await seedDemo(app, fake, Date.now());
-const server = Bun.serve({ hostname: config.host, port: config.port, fetch: app.fetch, maxRequestBodySize: 1 << 20 });
-log.info("Listening", { version: config.version, url: `http://${config.host}:${server.port}`, database: config.dbPath });
+// Bun drops a connection that hears nothing for 10 seconds, which is sooner than a database that went away is given up on.
+const server = Bun.serve({ hostname: config.host, port: config.port, fetch: app.fetch, maxRequestBodySize: 1 << 20, idleTimeout: 30 });
+log.info("Listening", { version: config.version, url: `http://${config.host}:${server.port}`, database: config.databaseUrl ? "Postgres" : config.dbPath });
 
 void app.tick();
 const timer = setInterval(() => void app.tick(), config.tickSeconds * 1000);

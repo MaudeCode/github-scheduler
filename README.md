@@ -2,7 +2,7 @@
 
 A single-container service that runs your GitHub Actions from one place: it triggers workflows on cron schedules through `workflow_dispatch`, follows their runs, cuts releases, and deploys to staging and production. It owns timing and dispatch history; GitHub Actions still runs the workflows. One process serves the API, the web UI, and the scheduler loop, with SQLite on a persistent volume.
 
-Run exactly one instance per database. Multi-node HA is out of scope.
+It keeps everything in one SQLite file, or in [Postgres](#postgres). Run exactly one instance per database either way. Multi-node HA is out of scope.
 
 ## Run locally
 
@@ -87,7 +87,8 @@ Every secret can be given directly or as `<NAME>_FILE` pointing at a file.
 | `TAG_SIGNING_KEY` / `_FILE` | unset | OpenSSH ed25519 private key, without a passphrase, that signs the release tags the scheduler cuts. Unset, tags are unsigned. See [Signed release tags](#signed-release-tags). |
 | `TAG_SIGNER_NAME` / `TAG_SIGNER_EMAIL` | — | The tagger written into signed tags. Required with `TAG_SIGNING_KEY`. |
 | `GITHUB_API_URL` | `https://api.github.com` | API base, for GitHub Enterprise Server. |
-| `DATA_DIR` | `./data` (`/data` in the image) | Directory holding `scheduler.sqlite`. |
+| `DATA_DIR` | `./data` (`/data` in the image) | Directory holding `scheduler.sqlite`. Not used with `DATABASE_URL`. |
+| `DATABASE_URL` / `_FILE` | unset | A `postgres://` URL. Set, everything is kept in that [Postgres](#postgres) database and none of it in `DATA_DIR`. |
 | `PORT` / `HOST` | `8080` / `0.0.0.0` | Listen address. |
 | `COOKIE_SECURE` | `true` | Set `false` only when serving plain HTTP outside localhost. |
 | `TICK_SECONDS` | `15` | Scheduler loop interval. Occurrences fire within one tick of their time. |
@@ -165,7 +166,7 @@ The old `GITHUB_REPOSITORIES` allowlist is no longer supported. If it is still s
 
 ## Dispatch outcomes
 
-Every occurrence is identified by schedule, trigger kind, and UTC instant, enforced by a uniqueness constraint. Claiming an occurrence and recording the outbound attempt happen in one SQLite transaction before any HTTP request, so a restart or overlapping tick cannot create a second attempt for a claimed occurrence.
+Every occurrence is identified by schedule, trigger kind, and UTC instant, enforced by a uniqueness constraint. Claiming an occurrence and recording the outbound attempt happen in one database transaction before any HTTP request, so a restart or overlapping tick cannot create a second attempt for a claimed occurrence.
 
 | Dispatch state | Meaning | What happens next |
 |---|---|---|
@@ -183,7 +184,7 @@ A signed workflow run or job delivery queues an immediate GitHub status check fo
 
 Workflow status is separate from dispatch state. For accepted runs, the scheduler polls the run (at most 20 per tick, each at most once a minute, for 48 hours) and stores `status` and `conclusion`.
 
-Exactly-once delivery across SQLite and GitHub is not guaranteed. The service guarantees that it never silently sends a second request for an occurrence whose first request may have reached GitHub.
+Exactly-once delivery across the database and GitHub is not guaranteed. The service guarantees that it never silently sends a second request for an occurrence whose first request may have reached GitHub.
 
 ### Resolving unknown attempts
 
@@ -360,7 +361,7 @@ Concurrent requests for the same runs or jobs share a GitHub read while it is in
 
 ### Saved answers
 
-Pipeline saves its last answer from GitHub for each repository on the Releases page and for each repository's plain Runs list, in SQLite. `/releases` and `/runs` embed them, so a page opens on them at once, also after a restart or upgrade. The list across all repositories is put together from the lists of each.
+Pipeline saves its last answer from GitHub for each repository on the Releases page and for each repository's plain Runs list, in its database. `/releases` and `/runs` embed them, so a page opens on them at once, also after a restart or upgrade. The list across all repositories is put together from the lists of each.
 
 - **Kept current.** A [webhook](#webhook) delivery marks what [it can have changed](#what-a-delivery-refreshes) of its repository's saved answers as out of date, and a tag or workflow started through Pipeline marks them all. They are read again one second after the last delivery about that repository, or five seconds after the first when deliveries keep coming, one repository at a time. Then open pages are told, once. This happens with no page open, so the next page to open is current. The mark is stored, so a change that arrives just before a restart is acted on after it. A read that fails keeps the saved answer and its mark and is made again at the next tick, then at most once a minute, and not before a rate limit ends.
 - **When one answers a request.** `GET /api/releases` and `GET /api/runs` give the saved answer when nothing marked it and it is young enough. While something in it is queued or running, or was started through Pipeline in the last two minutes, that is under 10 seconds since its read started. Idle, it is under 10 minutes while the webhook is [working](#how-old-an-answer-can-be), and under 60 seconds otherwise. When none stands they read GitHub and save what it says; callers at the same moment share that read. Someone pulling to refresh, or pressing the retry button, sends `fresh=1`, which always reads GitHub.
@@ -516,7 +517,27 @@ The App still creates the tag, so tag rulesets still name the App. A setup with 
 
 Whatever open pages show enters the database's `changes` table in the transaction that writes it, so a change that is undone is never told of and one that is kept is told of once, after it is committed. What pages are told of without such a write, such as a webhook delivery or a run's progress, is logged too. The newest 10,000 entries are kept. A page that comes back after more than that reads everything.
 
+### Postgres
+
+`DATABASE_URL` keeps everything in a Postgres database instead of `DATA_DIR`, which then needs no volume. Postgres 16 and later are supported, built with ICU as the official images are. Give Pipeline a database of its own and a user who owns it; the tables are made at the first start:
+
+```sql
+CREATE USER pipeline PASSWORD '…';
+CREATE DATABASE pipeline OWNER pipeline;
+```
+
+```sh
+-e DATABASE_URL_FILE=/run/secrets/database-url   # postgres://pipeline:…@db.example.com:5432/pipeline?sslmode=require
+```
+
+- **What is in SQLite is not copied over.** Pipeline starts empty on a new Postgres database, and says at start that it is not using `DATA_DIR`.
+- **Connections:** each running copy opens at most 4, and so does the new one while an update rolls out.
+- **When Postgres can't be reached at start,** the process says why and exits. When it goes away later, `/readyz` and every request that needs it answer `503`, and Pipeline carries on by itself once it is back. A request waits at most 5 seconds for a connection and 15 for an answer. The outcome of a dispatch made meanwhile is recorded then.
+- **Updates and going back:** a release may be started while the one before it still runs, and the one before may be started again on a database a newer one has updated.
+
 ### Backup
+
+Back up Postgres as any other database, for example `pg_dump --format=custom "$DATABASE_URL" > pipeline.dump` while the service runs. To restore, stop the service, load the dump into an empty database with `pg_restore --no-owner --dbname "$DATABASE_URL" pipeline.dump`, and start it.
 
 SQLite runs in WAL mode in `DATA_DIR`. Back up with SQLite's online backup while the service runs:
 
@@ -532,7 +553,7 @@ Copying the files directly is only safe while the service is stopped, and must i
    If a repository restricts who may create `v*` tags with a ruleset, add the App as a bypass actor on that ruleset, or cutting a release there is refused.
 2. Install it with **Only select repositories** and pick the repositories you want to schedule, then download a private key.
 3. Ensure each target workflow has an `on: workflow_dispatch` trigger with the inputs your schedules send.
-4. Store the operator token and App private key as secrets mounted as files. Deploy one replica with a persistent volume at `/data`, behind TLS.
+4. Store the operator token and App private key as secrets mounted as files. Deploy one replica with a persistent volume at `/data`, or with [`DATABASE_URL`](#postgres), behind TLS.
 5. Create schedules, confirm a manual "Run now" reaches the workflow, and only then remove or disable the workflow's native `schedule:` trigger.
 
 ## iPhone Duo

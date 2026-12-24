@@ -1,14 +1,15 @@
 # Working in this repository
 
-Pipeline is one Bun process: API, web UI and scheduler loop over SQLite. No framework and no build step; the browser runs the files in `public/` as ES modules under a `default-src 'self'` CSP.
+Pipeline is one Bun process: API, web UI and scheduler loop over SQLite, or Postgres when `DATABASE_URL` is set. No framework and no build step; the browser runs the files in `public/` as ES modules under a `default-src 'self'` CSP.
 
 ## Validate every change
 
-Run all three before calling anything done. CI runs the same and blocks merge.
+Run all four before calling anything done. CI runs the same and blocks merge.
 
 ```sh
 bun run typecheck
 bun test
+scripts/with-postgres.sh bun test   # the same tests on a disposable Postgres 17 (Docker)
 bun run check:web          # every page, six viewports, Chromium and WebKit, against a slow fake GitHub
 ```
 
@@ -53,5 +54,7 @@ Done when `bun run check:web` passes with the new page in its output and you hav
 - GitHub is reached only through `GitHubClient` (`src/github.ts`), and its failures become responses through `fromGitHub()`.
 - What a webhook delivery makes out of date is decided by `madeStale` in `src/webhook.ts`, and nowhere else.
 - Validation of request bodies lives in `src/validation.ts`; presentation state in `src/projection.ts`; SQL in `src/store.ts`, with schema changes appended to `MIGRATIONS`.
+- **SQL is written once, for SQLite and Postgres.** Quote an alias with a capital in it (`AS "createdAt"`), name the table of a column read in `ON CONFLICT DO UPDATE`, and declare numbers `BIGINT`. What the two can't share goes in the `Database` object of `src/database.ts`, never in a branch in a query.
+- **A migration only adds.** The release before it goes on using the database while an update rolls out, so a migration does not remove, rename or retype what that release reads or writes, and a column it adds is nullable or has a default. What nothing uses any more is dropped a release later.
 - An MCP tool is a row in `TOOLS` (`src/mcp.ts`) naming its API route; it holds no logic.
 - A behaviour change comes with a test in `test/` that fails without it. `README.md` documents every route, permission, tool and setting, and changes in the same commit.

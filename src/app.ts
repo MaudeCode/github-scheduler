@@ -3,6 +3,7 @@ import { readdirSync } from "node:fs";
 import { extname, join } from "node:path";
 import { Auth, SESSION_COOKIE, mintTokenSecret, type Identity, type Principal } from "./auth";
 import type { Config } from "./config";
+import { DatabaseUnavailable, postgres, sqlite } from "./database";
 import { CI_WORKFLOW, GitHubClient, GitHubError, LOG_LIMIT_BYTES, PROMOTE_WORKFLOW, STAGING_WORKFLOW, type ReleaseState, type TagRef, type WorkflowRun } from "./github";
 import { Logger } from "./log";
 import { createMcp } from "./mcp";
@@ -202,7 +203,11 @@ function authorize(principal: Principal, actions: Action | Action[], schedule?: 
 export async function createApp({ config, now = Date.now, log = new Logger(undefined, now), fetch: cowtailFetch }: AppOptions) {
   log.addSecret(config.operatorToken);
   log.addSecret(config.github.privateKey);
-  const store = await Store.open(config.dbPath);
+  if (config.databaseUrl) {
+    log.addSecret(config.databaseUrl);
+    log.info("DATABASE_URL is set, so Postgres is used and any SQLite database in DATA_DIR is not");
+  }
+  const store = await Store.open(config.databaseUrl ? postgres(config.databaseUrl) : sqlite(config.dbPath));
   const source = JSON.stringify([config.github.apiUrl, config.github.appId, config.fakeGitHub]);
   if (config.cowtail) {
     log.addSecret(config.cowtail.token);
@@ -278,6 +283,7 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
     try {
       return await read();
     } catch (err) {
+      if (err instanceof DatabaseUnavailable) throw err;
       if (missing && err instanceof GitHubError && err.status === 404) throw new HttpError(404, { error: missing });
       log.warn(`Loading ${what} failed`, { error: err });
       const refused = err instanceof GitHubError && err.retryAt === undefined && [401, 403, 404].includes(err.status ?? 0);
@@ -366,7 +372,10 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
       throw new HttpError(503, { error: REPOSITORIES_UNAVAILABLE });
     }
     if (principal.kind === "token") repositories = repositories.filter((r) => inRepositories(principal.token, r));
-    const lists = await Promise.all(repositories.map((r) => answerAbout("runs", r, fresh).catch(() => null)));
+    const lists = await Promise.all(repositories.map((r) => answerAbout("runs", r, fresh).catch((err) => {
+      if (err instanceof DatabaseUnavailable) throw err;
+      return null;
+    })));
     const unavailable = repositories.filter((_, i) => lists[i] === null);
     if (repositories.length && unavailable.length === repositories.length) throw new HttpError(502, { error: "Could not load workflow runs from GitHub" });
     if (principal.kind === "operator" && !unavailable.length) await store.rememberAllRuns(source, repositories);
@@ -881,13 +890,17 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
 
   function tick(): Promise<void> {
     const ticking = (async () => {
-      await Promise.all([pass(), catchUp()]);
-      await rereadMarked();
-      await saveUsage();
+      try {
+        await Promise.all([pass(), catchUp()]);
+        await rereadMarked();
+        await saveUsage();
+      } catch (err) {
+        // The database is away, and the next tick finds whether it is back.
+        log.error("Tick failed", { error: err });
+      }
     })();
     ticks.add(ticking);
-    const done = () => void ticks.delete(ticking);
-    ticking.then(done, done);
+    void ticking.then(() => ticks.delete(ticking));
     return ticking;
   }
 
@@ -1921,12 +1934,16 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
       if (err instanceof HttpError && err.status === 503 && signedInPage) {
         res = await page("login", 503, "Pocket ID verification is temporarily unavailable. Try again or sign in with the operator token.");
       } else if (err instanceof HttpError) res = json(err.body, err.status);
-      else {
+      else if (err instanceof DatabaseUnavailable) {
+        log.error("Request failed", { method: req.method, path: new URL(req.url).pathname, error: err, reason: err.reason });
+        res = signedInPage ? await page("login", 503, `${err.message}. Try again in a moment.`) : json({ error: err.message }, 503);
+      } else {
         log.error("Request failed", { method: req.method, path: new URL(req.url).pathname, error: err });
         res = json({ error: "Internal error" }, 500);
       }
     }
-    if (req.method !== "GET") await publish();
+    // What was done stands, and the log keeps what pages are to be told until they can be.
+    if (req.method !== "GET") await publish().catch((err) => log.error("Telling open pages failed", { error: err }));
     return res;
   }
   const mcp = createMcp(respond, config.version, log, TOKEN_ROUTES);
@@ -1939,7 +1956,10 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
     // Anything a signed-in browser asks for keeps its session going: a page, or the requests an open page makes.
     // Not when this response already sets the session (signing in or out), which must stand.
     if (!STATIC.has(path.match(VERSIONED)?.[1] ?? path) && !res.headers.getSetCookie().some((c) => c.startsWith(`${SESSION_COOKIE}=`))) {
-      const renewed = await auth.renewSession(req);
+      const renewed = await auth.renewSession(req).catch((err) => {
+        if (!(err instanceof DatabaseUnavailable)) throw err;
+        return null; // The next request renews it.
+      });
       if (renewed) res.headers.append("Set-Cookie", renewed);
     }
     for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.headers.set(k, v);

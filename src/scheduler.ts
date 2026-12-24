@@ -1,4 +1,5 @@
 import { nextOccurrence, occurrences, parseCron } from "./cron";
+import { DatabaseUnavailable } from "./database";
 import { GitHubError, type GitHubClient, type WorkflowRun } from "./github";
 import type { Logger } from "./log";
 import type { AttemptOutcome, AttemptRow, ClaimedAttempt, DeploymentRow, ScheduleFields, Store } from "./store";
@@ -28,6 +29,9 @@ export type TriggerResult = { occurrenceId: number } | { retryAfterMs: number } 
  * then call `send`.
  */
 export class Scheduler {
+  /** What became of dispatches while the database was away, and when. The next tick that reaches it records them. */
+  private readonly unrecorded = new Map<number, { outcome: AttemptOutcome; at: number }>();
+
   constructor(
     private store: Store,
     private github: GitHubClient,
@@ -108,6 +112,11 @@ export class Scheduler {
   }
 
   async dispatchDue(): Promise<void> {
+    // ponytail: a claim whose commit went unanswered as the database went away was not sent, and shows as pending until a restart makes it unknown.
+    for (const [id, { outcome, at }] of this.unrecorded) {
+      await this.store.finishAttempt(id, outcome, at);
+      this.unrecorded.delete(id);
+    }
     const now = this.now();
     const claimed: ClaimedAttempt[] = [];
     for (const id of await this.store.enabledScheduleIds(now)) {
@@ -182,7 +191,14 @@ export class Scheduler {
     } catch (err) {
       outcome = { state: "unknown", error: `Dispatch failed unexpectedly: ${(err as Error).message}` };
     }
-    await this.store.finishAttempt(claim.attemptId, outcome, this.now());
+    const at = this.now();
+    try {
+      await this.store.finishAttempt(claim.attemptId, outcome, at);
+    } catch (err) {
+      if (!(err instanceof DatabaseUnavailable)) throw err;
+      this.unrecorded.set(claim.attemptId, { outcome, at });
+      this.log.error("Recording a dispatch attempt failed, and is tried again", { attemptId: claim.attemptId, error: err, reason: err.reason });
+    }
     this.log.info("Dispatch attempt finished", {
       attemptId: claim.attemptId,
       occurrenceId: claim.occurrenceId,
