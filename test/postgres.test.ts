@@ -84,7 +84,7 @@ describe.if(Boolean(POSTGRES))("on Postgres", () => {
     after.push(drop);
     const copies = await Promise.all([h.start({ DATABASE_URL: url }), h.start({ DATABASE_URL: url })]);
     after.push(() => Promise.all(copies.map((copy) => copy.close())));
-    expect([...(await copies[0]!.store.query("SELECT version FROM migrations", []))]).toEqual([{ version: 18 }]);
+    expect([...(await copies[0]!.store.query("SELECT version FROM migrations", []))]).toEqual([{ version: 18 }, { version: 19 }]);
     await copies[0]!.store.addReleaseRepository(REPOS[0], 1);
     expect(await copies[1]!.store.listReleaseRepositories()).toEqual([REPOS[0]]);
     expect(copies[0]!.store.database).toBe(copies[1]!.store.database);
@@ -128,7 +128,7 @@ describe.if(Boolean(POSTGRES))("on Postgres", () => {
     expect((await refused).status).toBe(503);
     jest.useRealTimers();
     await Promise.all(taken);
-    await Promise.all(Array.from({ length: 20 }, () => store.ping()));
+    await Promise.all(Array.from({ length: 20 }, () => store.leads()));
     expect([...(await store.query("SELECT COUNT(*) AS n FROM pg_stat_activity WHERE datname = current_database()", []))]).toEqual([{ n: 4 }]);
   });
 

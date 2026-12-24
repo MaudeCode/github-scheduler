@@ -8,7 +8,7 @@ import { CI_WORKFLOW, GitHubClient, GitHubError, LOG_LIMIT_BYTES, PROMOTE_WORKFL
 import { Logger } from "./log";
 import { createMcp } from "./mcp";
 import { CALLBACK_PATH, Oidc } from "./oidc";
-import { DEPLOY_JOBS, OUTCOMES, announced, deployedRunSha, environmentView, jobView, occurrenceViews, promotionRunTag, promotionView, rebuildRunTag, releaseAttempt, releaseRunTag, runView, scheduleView, scheduleViews, tokenView, webhookEventsView, webhookView, webhookWorks, type Environment, type Outcome, type WebhookCheck } from "./projection";
+import { DEPLOY_JOBS, OUTCOMES, announced, deployedRunSha, environmentView, jobView, occurrenceViews, promotionRunTag, promotionView, rebuildRunTag, releaseAttempt, releaseRunTag, runView, scheduleView, scheduleViews, tokenView, webhookEventsView, webhookView, webhookWorks, type Environment, type Outcome } from "./projection";
 import { TIME_ZONES, occurrences, parseCron, runsCloserThan } from "./cron";
 import { CowtailNotifier } from "./notify";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
@@ -106,6 +106,8 @@ const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 /** How long the counts of requests to GitHub are kept, in hours. */
 const USAGE_HOURS = 30 * 24;
+/** How long a copy that says nothing is taken to be alive. Longer when that is less than three of its ticks. */
+const COPY_LIFE_MS = 45_000;
 /** How often a repository with an automatic patch release is checked, and so how soon a failed one is tried again. */
 const PATCH_CHECK_MS = DAY;
 /** How many unreleased commits a release view lists; its count and its suggested version cover them all. */
@@ -636,7 +638,10 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
    * build lasts 90 days) is replaced in time. A repository with no release yet is left for its first to be cut by hand.
    */
   async function patchStale(): Promise<void> {
-    for (const { repository, days } of await store.claimPatchChecks(now() - PATCH_CHECK_MS, now())) {
+    for (;;) {
+      const next = (await store.leads()) && (await store.claimPatchCheck(now() - PATCH_CHECK_MS, now()));
+      if (!next) return;
+      const { repository, days } = next;
       try {
         const state = await github.releaseState(repository);
         const latest = latestRelease(state.tags);
@@ -645,6 +650,8 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
         if (made !== null && now() - made < days * DAY) continue;
         // ponytail: a tag-last release of another version still running is not waited for; its tag makes this patch's preflight refuse it, and the next check cuts after it.
         const tag = nextReleases(latest).patch;
+        // Lost meanwhile, it is left for the next day's check, as after a stop.
+        if (!(await store.leads())) return;
         const cut = await cutRelease(SCHEDULER, { repository, tag, sha: state.head.sha });
         if (!cut.ok) throw new HttpError(cut.status, (await cut.json()) as Record<string, unknown>);
         // Counts only once that tag is the latest release, so a patch that fails is tried again.
@@ -882,7 +889,18 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
   let lastTickAt: number | null = null;
   let logDownloads = 0;
 
-  await scheduler.recover();
+  /** Whether the background work was this copy's when it last renewed. */
+  let leading: boolean | undefined;
+
+  /** Say that this copy is alive, and find whether the background work is its own. */
+  async function renew(): Promise<boolean> {
+    const { leads, abandoned } = await store.renew(Math.max(COPY_LIFE_MS, 3 * config.tickSeconds * 1000), now());
+    if (abandoned) log.warn("Marked interrupted dispatch attempts unknown", { count: abandoned });
+    if (leads !== leading) log.info(leads ? "This copy does the background work" : "Another copy does the background work", { copy: store.copy });
+    return (leading = leads);
+  }
+
+  await renew();
 
   let dispatching: Promise<void> | undefined;
   let maintenance: Promise<void> | undefined;
@@ -891,8 +909,13 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
   function tick(): Promise<void> {
     const ticking = (async () => {
       try {
-        await Promise.all([pass(), catchUp()]);
-        await rereadMarked();
+        // A copy that can't renew does no background work, and still dispatches what is due.
+        const leads = await renew().catch((err) => {
+          log.error("Renewing this copy failed", { error: err });
+          return false;
+        });
+        await Promise.all([pass(leads), leads && catchUp()]);
+        if (leads) await rereadMarked();
         await saveUsage();
       } catch (err) {
         // The database is away, and the next tick finds whether it is back.
@@ -916,8 +939,8 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
     }
   }
 
-  /** One dispatch pass and one bounded maintenance pass may run side by side. */
-  async function pass(): Promise<void> {
+  /** One dispatch pass and one bounded maintenance pass may run side by side. Every copy dispatches; one does the maintenance. */
+  async function pass(leads: boolean): Promise<void> {
     if (dispatching) return;
     try {
       dispatching = scheduler.dispatchDue();
@@ -930,7 +953,7 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
       dispatching = undefined;
       await publish();
     }
-    if (maintenance) return;
+    if (maintenance || !leads) return;
     try {
       maintenance = scheduler.maintain().then(() => github.countAs("patch", patchStale));
       await maintenance;
@@ -1183,7 +1206,8 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
 
   // Deliveries are hints. One worker acts on them: it checks linked runs, keeping at most one follow-up per run, and
   // then reads the saved answers again, one repository at a time. A burst of runs larger than the queue falls back to
-  // the normal poll. Marks are stored, so a repository this process never gets to is found by a later tick.
+  // the normal poll. Marks are stored, so a repository this process never gets to is found by a later tick. A copy that
+  // does not do the background work leaves the marked answers to the one that does, and tells pages, which ask for them.
   const pendingRuns = new Map<number, string>();
   /** A repository whose saved answers are to be read again, and what pages are told of then: the changes, each once, and `seen` as in `Change`. */
   type Reread = { repository: string; changes: Map<string, Change>; seen?: string };
@@ -1286,10 +1310,11 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
    * have read some of them since; pages are told all the same. One that fails stays marked, for a later tick to read and tell of.
    */
   async function reread(key: string, { repository, changes, seen }: Reread): Promise<void> {
-    if (github.limited) return;
+    const leads = await store.leads();
+    if (leads && github.limited) return;
     // One the App has left can't be read, and its mark would have it tried for good.
-    if ((await github.canonicalRepository(repository).catch(() => repository)) === null) return store.unmark(repository);
-    const marked = (await store.markedAnswers(source)).filter((m) => m.repository.toLowerCase() === key);
+    if (leads && (await github.canonicalRepository(repository).catch(() => repository)) === null) return store.unmark(repository);
+    const marked = leads ? (await store.markedAnswers(source)).filter((m) => m.repository.toLowerCase() === key) : [];
     const results = await Promise.allSettled(marked.map((m) => answerAbout(m.kind, m.repository)));
     const failed = marked.filter((_, i) => results[i]!.status === "rejected").map((m): string => m.kind);
     if (failed.length) failing.set(key, failing.has(key) ? now() + MINUTE : now());
@@ -1301,15 +1326,14 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
     if (readable.length) await publish(readable.map((c) => ({ ...c, ...(seen && { seen }) })));
   }
 
-  const check: WebhookCheck = { caughtUp: false, everyEvent: null };
-  const webhook = async () => webhookView(await store.getWebhook(), check);
+  const webhook = async () => webhookView(await store.getWebhook());
   /** Whether deliveries can be relied on to tell of every change, so GitHub need not be asked as often. */
-  const webhooksWork = async () => webhookWorks(await store.getWebhook(), check);
+  const webhooksWork = async () => webhookWorks(await store.getWebhook());
 
   /** The events the App sends, as GitHub says now. */
   async function readEvents() {
     const view = webhookEventsView(await github.appEvents());
-    check.everyEvent = view.events.every((e) => e.late === null);
+    await store.recordEveryEvent(view.events.every((e) => e.late === null));
     return view;
   }
 
@@ -1317,11 +1341,11 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
 
   /**
    * GitHub sends a delivery once, so one that failed, as each does while Pipeline restarts, is found in GitHub's list
-   * of them: at start, and then every `DELIVERIES_EVERY_MS` while the webhook is on.
+   * of them: when a copy takes on the background work, and then every `DELIVERIES_EVERY_MS` while the webhook is on.
    */
   async function catchUp(): Promise<void> {
     const hook = await store.getWebhook();
-    const due = hook && (!check.caughtUp || !hook.catchUp || Math.abs(now() - hook.catchUp.at) >= DELIVERIES_EVERY_MS);
+    const due = hook && (!hook.caughtUp || !hook.catchUp || Math.abs(now() - hook.catchUp.at) >= DELIVERIES_EVERY_MS);
     if (!due || catching || github.limited) return;
     try {
       await (catching = github.countAs("webhook", () => findMissed(hook)));
@@ -1338,7 +1362,7 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
    * every repository, once: a list that still can't be read a look later says nothing new.
    */
   async function findMissed({ secret, catchUp: last }: WebhookRow): Promise<void> {
-    const found: CatchUp = { at: now(), error: null, failed: 0, everything: null, seen: last?.seen ?? null, reachedAt: last?.reachedAt ?? null };
+    const found: CatchUp = { at: now(), copy: store.copy, error: null, failed: 0, everything: null, seen: last?.seen ?? null, reachedAt: last?.reachedAt ?? null };
     let missed: string[] | null = null;
     try {
       const { deliveries, newest, reached } = await github.deliveriesSince(found.seen, found.reachedAt === null ? 1 : DELIVERY_PAGES);
@@ -1358,11 +1382,9 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
       log.warn("Catching up on webhook deliveries failed", { error: err });
       if (last?.error) missed = [];
     }
-    // Turned off or given a new secret meanwhile, it is a webhook this says nothing of.
-    if ((await store.getWebhook())?.secret !== secret) return;
+    // Turned off or given a new secret meanwhile, it is a webhook this says nothing of. After a pause another copy may have looked.
+    if ((await store.getWebhook())?.secret !== secret || !(await store.leads())) return;
     for (const repository of missed ?? (await store.knownRepositories(source))) await markEverything(repository);
-    // Before the look is recorded, so pages told of that record are told the webhook works.
-    check.caughtUp = true;
     await store.recordCatchUp(secret, found);
     if (found.failed) log.info("Found failed webhook deliveries", { failed: found.failed, repositories: missed });
   }
@@ -1704,10 +1726,9 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
 
     if (resource === "webhook" && rawId === "events" && parts.length === 2 && method === "GET") {
       operatorOnly(principal);
-      const worked = await webhooksWork();
       const events = await fromGitHub("the App's events", readEvents);
       // Someone back from the App's settings may have turned on the last one missing, or turned one off.
-      if ((await webhooksWork()) !== worked) await publish([{ resource: "webhook" }]);
+      await publish();
       return json(events);
     }
 
@@ -1781,12 +1802,11 @@ export async function createApp({ config, now = Date.now, log = new Logger(undef
 
     if (path === "/healthz") return json({ status: "ok" });
     if (path === "/readyz") {
-      let ready = false;
-      try {
-        ready = await store.ping();
-      } catch {}
+      // Null when the database does not answer.
+      const backgroundWork = await store.leads().catch(() => null);
+      const ready = backgroundWork !== null;
       return json(
-        { status: ready ? "ready" : "not_ready", version: config.version, lastTickAt: lastTickAt && new Date(lastTickAt).toISOString() },
+        { status: ready ? "ready" : "not_ready", version: config.version, lastTickAt: lastTickAt && new Date(lastTickAt).toISOString(), backgroundWork },
         ready ? 200 : 503,
       );
     }

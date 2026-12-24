@@ -102,17 +102,19 @@ export async function harness(opts: { start?: string; realTime?: boolean; reposi
     },
     /** Open a second app on the same database, as a restarted or overlapping process would. */
     start,
+    /** A new process in place of the app. On SQLite nothing tells it that the old one is gone, as after a crash; on Postgres the old one says so, or it would be waited for. */
     async restart(overrides?: Record<string, string>) {
+      if (postgres) await app.close().catch(() => {});
       app = await start(overrides);
       return app;
     },
     call,
     /** Run SQL on the app's database as it stands, while the app has nothing of its own running. */
     sql: async (text: string, ...values: unknown[]): Promise<any[]> => [...(await app.store.query(text, values))],
-    /** Differs once anything has been written to the database. */
+    /** Differs once anything has been written to the database, but for a copy saying that it is there. */
     async writes(): Promise<unknown> {
       if (!postgres) return (await app.store.query("SELECT total_changes() AS n", []))[0]!.n;
-      const tables = await app.store.query("SELECT tablename AS name FROM pg_tables WHERE schemaname = 'public'", []);
+      const tables = await app.store.query("SELECT tablename AS name FROM pg_tables WHERE schemaname = 'public' AND tablename <> 'copies'", []);
       // The transaction that wrote each row, which an update to the same values changes too.
       return app.store.query(tables.map(({ name }) => `SELECT '${name}' AS name, COUNT(*) AS n, MAX(xmin::text::bigint) AS last FROM ${name}`).join(" UNION ALL ") + " ORDER BY name", []).then((rows) => JSON.stringify([...rows]));
     },
@@ -144,7 +146,7 @@ export async function harness(opts: { start?: string; realTime?: boolean; reposi
 }
 
 /** A delivery as GitHub sends one: the JSON body, signed with `secret`. */
-export function deliver(h: Harness, secret: string, event: string, payload: unknown) {
+export function deliver(h: Pick<Harness, "app">, secret: string, event: string, payload: unknown) {
   const body = JSON.stringify(payload);
   const signature = `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
   return h.app.fetch(

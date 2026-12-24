@@ -103,7 +103,12 @@ test("production takes what staging runs or an earlier commit staging deployed, 
   ran("staging", newer);
   // GitHub's list can trail a dispatch: the second request, for another commit, is refused before the first one's run shows.
   h.fake.runListLagMs = 3000;
-  const [first, second] = await Promise.all([promote(newer), promote(older)]);
+  const hold = h.fake.holdNext(`/repos/${repository}/actions/workflows/promote-production.yml/dispatches`);
+  const promoting = promote(newer);
+  await hold.captured;
+  const refused = promote(older);
+  hold.release();
+  const [first, second] = await Promise.all([promoting, refused]);
   expect([first.status, first.body.deployment.sha]).toEqual([202, newer]);
   expect([second.status, second.body]).toEqual([409, { error: `A promotion of ${repository} is already queued or running`, run: first.body.deployment.run }]);
   h.clock.advance(5000);
