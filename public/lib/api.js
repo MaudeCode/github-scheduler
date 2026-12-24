@@ -133,6 +133,12 @@ export function recallAnswer(key) {
 export const keepAnswer = (key, answer) => keep(key, { build: build(), answer });
 
 /**
+ * The copy of an answer whose GitHub read started later; one without `checkedAt` is the oldest.
+ * @param {any} kept @param {any} embedded The one to take when neither is newer.
+ */
+export const newer = (kept, embedded) => (!embedded || (kept?.checkedAt ?? "") > (embedded.checkedAt ?? "") ? kept : embedded);
+
+/**
  * Paint a page from what it kept. If that no longer fits (the same build, but what it describes has changed
  * shape or gone), the kept answer is dropped and the page painted without it, rather than left broken.
  * @param {() => void} paint @param {() => void} forget

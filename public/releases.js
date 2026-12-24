@@ -7,7 +7,7 @@ import { confirmAction } from "./ui/confirm.js";
 import { listFilters } from "./ui/filters.js";
 import { splitPage } from "./ui/split.js";
 import { block, detailHead, factList, hero } from "./ui/detail.js";
-import { api, following, keepAnswer, paintKept, recallAnswer, refresh, start } from "./lib/api.js";
+import { api, following, keepAnswer, newer, paintKept, recallAnswer, refresh, start } from "./lib/api.js";
 import { plural, repositoryName, repositoryOwner, runHref, sameName } from "./lib/format.js";
 import { formDialog } from "./ui/dialog.js";
 import { $, badge, bone, button, el, externalLink, githubLink, relativeEl, show, showCount } from "./ui/elements.js";
@@ -597,8 +597,7 @@ function openAdder() {
 
 const first = start(following(readAll));
 repositories = first.repositories;
-// What the server last told anyone is newer than what this browser kept.
-views = { ...views, ...first.known };
+for (const [r, embedded] of Object.entries(first.known)) views[r] = newer(views[r], embedded);
 settle();
 paintKept(split.render, () => {
   views = {};

@@ -2,7 +2,7 @@
 // Workflow runs of one repository, and the chosen run's jobs, steps and logs, read from GitHub through /api.
 import { installedRepositories, repositoryChoices, repositoryLink } from "./ui/repositories.js";
 import { listFilters } from "./ui/filters.js";
-import { readGroup, following, selectedRead, keepAnswer, paintKept, recallAnswer, refresh, start } from "./lib/api.js";
+import { readGroup, following, selectedRead, keepAnswer, newer, paintKept, recallAnswer, refresh, start } from "./lib/api.js";
 import { plural, when } from "./lib/format.js";
 import { block, detailHead, factList } from "./ui/detail.js";
 import { $, badge, bone, button, durationEl, el, githubLink, relativeEl, show, toneDot } from "./ui/elements.js";
@@ -255,7 +255,7 @@ async function read(changes) {
     if (!list || !current()) return false; // Another repository was chosen while loading; that choice reloads.
     runs = list.runs;
     unavailable = list.unavailable ?? [];
-    keepAnswer(KEPT, { repository, runs });
+    keepAnswer(KEPT, { ...list, repository });
     listCurrent = true;
   }
   // A manual change already queued its own read. An automatic fallback does not.
@@ -275,10 +275,11 @@ function setRepository(value) {
   detailReads.cancel();
   repository = value;
   listCurrent = false;
-  unavailable = [];
-  // What the server last told anyone comes with the page; otherwise what this browser kept.
-  const kept = [first.known, recallAnswer(KEPT)].find((k) => k && (k.repository ?? "") === value);
+  // Both the page and this browser hold one list, perhaps of another repository.
+  const listed = (/** @type {any} */ k) => (k && (k.repository ?? "") === value ? k : null);
+  const kept = newer(listed(recallAnswer(KEPT)), listed(first.known));
   runs = kept?.runs ?? null;
+  unavailable = kept?.unavailable ?? [];
 }
 
 const first = start(following(read));

@@ -308,11 +308,12 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       throw new HttpError(503, { error: REPOSITORIES_UNAVAILABLE });
     }
     if (principal.kind === "token") repositories = repositories.filter((r) => inRepositories(principal.token, r));
+    const checkedAt = new Date(now()).toISOString();
     const lists = await Promise.all(repositories.map((r) => recentRuns(r).then((runs) => runs.map((run) => runView(run, r)), () => null)));
     const unavailable = repositories.filter((_, i) => lists[i] === null);
     if (repositories.length && unavailable.length === repositories.length) throw new HttpError(502, { error: "Could not load workflow runs from GitHub" });
     const runs = lists.flatMap((l) => l ?? []).sort((a, b) => (b.createdAt ?? "").localeCompare(a.createdAt ?? "") || b.id - a.id);
-    return { repository: null, runs: runs.slice(0, limit), unavailable };
+    return { repository: null, checkedAt, runs: runs.slice(0, limit), unavailable };
   }
 
   /**
@@ -432,6 +433,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   }
 
   async function readRelease(repository: string, entry: ReleaseInputs, progress: string | null) {
+    const checkedAt = new Date(now()).toISOString();
     const snapshot = await entry.snapshot;
     const { state, latest, stable } = snapshot;
     /** Whether this read is to ask GitHub for a kind of run again, or can use what the last one found. */
@@ -467,6 +469,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         run: builds[0] ? runView(builds[0], repository) : null,
       },
       repository,
+      checkedAt,
       mode: state.workflow ? ("dispatch" as const) : ("tag" as const),
       attempt,
       htmlUrl: state.htmlUrl,
@@ -494,8 +497,9 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       if (attempt?.run.active) active.set(attempt.run.id, "release");
       if (view.public) for (const p of view.public.runs) if (p && p.run.active) active.set(p.run.id, "public");
       for (const r of [...staging, ...production]) if (r.status !== "completed") active.set(r.id, "deployment");
-      store.remember(source, "release", repository, view);
     }
+    // A webhook may have made this read's inputs obsolete meanwhile. It is still newer than what was saved.
+    store.remember(source, "release", repository, view);
     return view;
   }
 
@@ -1198,8 +1202,9 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       const repository = await repositoryFor(principal, "runs", url);
       const filter = Object.fromEntries(["workflow", "branch", "event"].map((k) => [k, url.searchParams.get(k)?.trim() || undefined]));
       const limit = limitParam(url, RUNS_LIMIT, 100);
+      const checkedAt = new Date(now()).toISOString();
       const runs = await fromGitHub("workflow runs", () => github.listRuns(repository, { ...filter, limit }));
-      const answer = { repository, runs: runs.map((r) => runView(r, repository)) };
+      const answer = { repository, checkedAt, runs: runs.map((r) => runView(r, repository)) };
       // Only the plain list is what the page opens on.
       if (url.searchParams.size === 1) store.remember(source, "runs", repository, answer);
       return json(answer);
