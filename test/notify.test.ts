@@ -178,6 +178,41 @@ describe("Cowtail notifications", () => {
     expect(posts.map((p) => p.body.dedupeKey)).toEqual([run.id, second.run.id].map((id) => `github-scheduler:deployment_failed:${id}`));
   });
 
+  test("a promotion whose start got no answer from GitHub is found by its title, and its failure is posted", async () => {
+    const posts = withCowtail();
+    h.fake.setWorkflows(REPOS[0], [DEPLOY_STAGING, PROMOTE_PRODUCTION]);
+    const start = (route: string) => h.call("POST", `/api/releases/${route}`, { repository: REPOS[0] });
+    h.fake.completeRun((await start("staging")).body.deployment.run.id);
+    // An earlier promotion of the same commit has the same title.
+    const earlier = (await start("promote")).body.deployment.run.id;
+    h.fake.completeRun(earlier);
+    await h.tick();
+
+    h.fake.faults.dispatch.push({ kind: "create-then-status", status: 502 });
+    expect((await start("promote")).status).toBe(502);
+    const lost = h.fake.runs.at(-1)!;
+    expect(lost.id).not.toBe(earlier);
+    h.restart();
+    await h.tick();
+    h.fake.completeRun(lost.id, "failure");
+    h.clock.advance(2 * MINUTE);
+    await h.tick();
+    expect(posts.map((p) => p.body.dedupeKey)).toEqual([`github-scheduler:deployment_failed:${lost.id}`]);
+
+    // A start that never reached a run is given up.
+    h.fake.faults.dispatch.push({ kind: "status", status: 502 });
+    expect((await start("promote")).status).toBe(502);
+    for (let i = 0; i < 12; i++) {
+      h.clock.advance(2 * MINUTE);
+      await h.tick();
+    }
+    const before = h.fake.requests.length;
+    h.clock.advance(2 * MINUTE);
+    await h.tick();
+    expect(h.fake.requests.slice(before).filter((r) => r.includes("promote-production.yml"))).toEqual([]);
+    expect(posts).toHaveLength(1);
+  });
+
   test("a failing Cowtail is logged without its token, and the tick completes", async () => {
     const posts = withCowtail(() => Promise.reject(new Error(`connect failed for ${COWTAIL.COWTAIL_TOKEN}`)));
     h.fake.faults.dispatch.push({ kind: "status", status: 422 });

@@ -418,7 +418,7 @@ The **Deployment** section shows the commit each environment runs and how its ne
 - **Staging** takes any commit of the default branch. While that commit's run is queued or running, asking again returns it and starts nothing.
 - **Production** takes only a commit that staging has deployed, among its newest 100 runs; anything else is refused with `409`. One promotion goes at a time: while any is queued or running (waiting for an approval included), another is refused with `409`, which names that run. An earlier commit that staging deployed can be promoted through the API, to go back to it.
 
-A run Scheduler started, or found already going when asked, is followed for 48 hours, longer where a webhook delivery reports it, and its failure is sent to [Cowtail](#notifications). Runs that started otherwise are shown and post nothing. An API token needs `release` for both, and starting either puts the repository on the page.
+A run Scheduler started is followed for 48 hours, longer where a webhook delivery reports it, and its failure is sent to [Cowtail](#notifications). When GitHub's answer to the start is lost or names no run, Scheduler looks for it by its title, up to ten times. Runs that started otherwise are shown and post nothing. An API token needs `release` for both, and starting either puts the repository on the page.
 
 ### Automatic patch releases
 

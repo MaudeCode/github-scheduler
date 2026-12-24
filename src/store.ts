@@ -108,10 +108,13 @@ export type StoreOutcome = OutcomeSubject &
     | { type: "run_failed"; attemptId: number; conclusion: string | null; htmlUrl: string | null }
   );
 
-/** A deployment run Scheduler started and still follows. */
-export type DeploymentRow = { runId: number; repository: string; workflow: string };
-/** Such a run ended without success. `title` is the run's own, which names the commit. */
-export type DeploymentOutcome = DeploymentRow & { type: "deployment_failed"; title: string; conclusion: string | null; htmlUrl: string };
+/**
+ * A deployment Scheduler started and still follows. `title` is its run's, which names the commit. `runId` is null until
+ * the run is found when GitHub's answer to the start named none; it is newer than `afterRun`.
+ */
+export type DeploymentRow = { id: number; repository: string; workflow: string; title: string; runId: number | null; afterRun: number; createdAt: number };
+/** Such a run ended without success. */
+export type DeploymentOutcome = { type: "deployment_failed"; repository: string; workflow: string; title: string; runId: number; conclusion: string | null; htmlUrl: string };
 export type Outcome = StoreOutcome | DeploymentOutcome;
 
 /** Conclusions of a completed run that are not failures. */
@@ -237,8 +240,8 @@ const MIGRATIONS: (string | ((db: Database) => void))[] = [
    END;`,
   // Staging and production runs Scheduler started that have not finished, so a failure is reported after a restart too.
   `CREATE TABLE IF NOT EXISTS deployments (
-     run_id INTEGER PRIMARY KEY, repository TEXT NOT NULL COLLATE NOCASE, workflow TEXT NOT NULL,
-     created_at INTEGER NOT NULL, checked_at INTEGER
+     id INTEGER PRIMARY KEY, repository TEXT NOT NULL COLLATE NOCASE, workflow TEXT NOT NULL, title TEXT NOT NULL,
+     run_id INTEGER, after_run INTEGER NOT NULL, created_at INTEGER NOT NULL, checks INTEGER NOT NULL DEFAULT 0, checked_at INTEGER
    );`,
 ];
 
@@ -274,6 +277,8 @@ function token(raw: Raw): TokenRow {
     limits: JSON.parse(raw.limits as string),
   };
 }
+const DEPLOYMENT_COLUMNS = "id, repository, workflow, title, run_id AS runId, after_run AS afterRun, created_at AS createdAt";
+
 function attempt(raw: Raw): AttemptRow {
   return { ...(raw as AttemptRow), request: JSON.parse(raw.request as string) };
 }
@@ -842,30 +847,31 @@ export class Store {
     );
   }
 
-  /** Follow a deployment run until it finishes. Following one already followed changes nothing. */
-  followDeployment(d: DeploymentRow, now: number): void {
-    this.db.query("INSERT OR IGNORE INTO deployments (run_id, repository, workflow, created_at) VALUES (?, ?, ?, ?)").run(d.runId, d.repository, d.workflow, now);
+  /** Follow a deployment just started until its run finishes. */
+  followDeployment(d: Omit<DeploymentRow, "id" | "createdAt">, now: number): void {
+    this.db.query("INSERT INTO deployments (repository, workflow, title, run_id, after_run, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(d.repository, d.workflow, d.title, d.runId, d.afterRun, now);
   }
 
   openDeployment(repository: string, runId: number): DeploymentRow | null {
-    return this.db.query("SELECT run_id AS runId, repository, workflow FROM deployments WHERE run_id = ? AND repository = ?").get(runId, repository) as DeploymentRow | null;
+    return this.db.query(`SELECT ${DEPLOYMENT_COLUMNS} FROM deployments WHERE run_id = ? AND repository = ?`).get(runId, repository) as DeploymentRow | null;
   }
 
-  /** Deployment runs recent enough to poll, as `runsToPoll` picks a schedule's. */
-  deploymentsToPoll(now: number, minIntervalMs: number, maxAgeMs: number, limit: number): DeploymentRow[] {
+  /** Deployments recent enough to poll, as `runsToPoll` picks a schedule's runs. One whose run is not found is looked up `maxLookups` times. */
+  deploymentsToPoll(now: number, minIntervalMs: number, maxAgeMs: number, maxLookups: number, limit: number): DeploymentRow[] {
     return this.db
       .query(
-        `SELECT run_id AS runId, repository, workflow FROM deployments
-         WHERE created_at >= ? AND (checked_at IS NULL OR checked_at <= ?) ORDER BY checked_at IS NOT NULL, checked_at, run_id LIMIT ?`,
+        `SELECT ${DEPLOYMENT_COLUMNS} FROM deployments
+         WHERE created_at >= ? AND (checked_at IS NULL OR checked_at <= ?) AND (run_id IS NOT NULL OR checks < ?)
+         ORDER BY checked_at IS NOT NULL, checked_at, id LIMIT ?`,
       )
-      .all(now - maxAgeMs, now - minIntervalMs, limit) as DeploymentRow[];
+      .all(now - maxAgeMs, now - minIntervalMs, maxLookups, limit) as DeploymentRow[];
   }
 
-  /** What a check of a followed deployment found; null when it failed. A finished run is followed no longer, and told once if it did not succeed. */
-  recordDeploymentStatus(d: DeploymentRow, run: { status: string; conclusion: string | null; title: string | null; htmlUrl: string } | null, now: number): void {
-    if (run?.status !== "completed") return void this.db.query("UPDATE deployments SET checked_at = ? WHERE run_id = ?").run(now, d.runId);
-    if (!this.db.query("DELETE FROM deployments WHERE run_id = ?").run(d.runId).changes || QUIET_CONCLUSIONS.has(run.conclusion ?? "")) return;
-    this.tell({ ...d, type: "deployment_failed", title: run.title ?? d.workflow, conclusion: run.conclusion, htmlUrl: run.htmlUrl });
+  /** What a check of a followed deployment found; null when it found no run. A finished run is followed no longer, and told once if it did not succeed. */
+  recordDeploymentStatus(d: DeploymentRow, run: { id: number; status: string; conclusion: string | null; htmlUrl: string } | null, now: number): void {
+    if (run?.status !== "completed") return void this.db.query("UPDATE deployments SET run_id = COALESCE(run_id, ?), checks = checks + 1, checked_at = ? WHERE id = ?").run(run?.id ?? null, now, d.id);
+    if (!this.db.query("DELETE FROM deployments WHERE id = ?").run(d.id).changes || QUIET_CONCLUSIONS.has(run.conclusion ?? "")) return;
+    this.tell({ type: "deployment_failed", repository: d.repository, workflow: d.workflow, title: d.title, runId: run.id, conclusion: run.conclusion, htmlUrl: run.htmlUrl });
   }
 
   /** Match the immutable dispatch request, even if its schedule has since changed repositories. */

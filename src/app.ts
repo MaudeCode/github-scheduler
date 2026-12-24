@@ -681,9 +681,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       standing: (runs) => runs.find((r) => r.status !== "completed"),
       what: `the ${name} workflow`,
       again: "Asking again",
+      onStart: (run, before) => store.followDeployment({ repository, workflow, title: `${name} ${sha}`, runId: run?.id ?? null, afterRun: Math.max(0, ...before.map((r) => r.id)) }, now()),
     });
-    // A start whose answer was lost is found by asking again, and followed from then.
-    if (started.run) store.followDeployment({ runId: started.run.id, repository, workflow }, now());
     if (!started.created && environment === "production") throw new HttpError(409, { error: `A promotion of ${repository} is already queued or running`, run: started.run });
     const deployment = { repository, environment, sha, run: started.run };
     if (!started.created) return json({ deployment });
@@ -717,6 +716,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     /** For messages: what is being started, and what asking again is. */
     what: string;
     again: string;
+    /** Hears a start GitHub accepted or may have: its run when GitHub named one, and the tag's runs listed before it. */
+    onStart?: (run: ReleaseRun | null, before: WorkflowRun[]) => void;
   }): Promise<{ run: ReleaseRun | null; from: string; created: boolean }> {
     const { repository, workflow, tag, label = tag } = o;
     // One start at a time per repository: a dispatch has no uniqueness of its own, so two requests that both
@@ -756,6 +757,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       // dispatch before that run is listed would start the version twice.
       const run: ReleaseRun | null = outcome.runId ? { id: outcome.runId, htmlUrl: outcome.htmlUrl ?? null } : null;
       startedReleases.set(key, { at: now(), sha: o.sha, known: new Set(runs.map((r) => r.id)), run });
+      o.onStart?.(run, runs);
       if (outcome.state === "unknown") {
         log.warn(`Starting ${o.what} may have failed`, { repository, tag, error: outcome.error });
         throw new HttpError(502, { error: `Could not confirm ${label} started: ${outcome.error}. ${o.again} is safe: a run GitHub did start is found, not started twice.` });

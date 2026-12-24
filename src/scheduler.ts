@@ -240,7 +240,7 @@ export class Scheduler {
     for (const attempt of this.store.runsToPoll(now, POLL_INTERVAL_MS, POLL_MAX_AGE_MS, BATCH)) {
       if (!(await this.checkRun(attempt))) return;
     }
-    for (const deployment of this.store.deploymentsToPoll(now, POLL_INTERVAL_MS, POLL_MAX_AGE_MS, BATCH)) {
+    for (const deployment of this.store.deploymentsToPoll(now, POLL_INTERVAL_MS, POLL_MAX_AGE_MS, RECONCILE_MAX_CHECKS, BATCH)) {
       if (!(await this.checkDeployment(deployment))) return;
     }
   }
@@ -252,14 +252,20 @@ export class Scheduler {
   }
 
   checkDeployment(d: DeploymentRow): Promise<boolean> {
-    return this.check(d.repository, d.runId, { runId: d.runId }, (run) => this.store.recordDeploymentStatus(d, run, this.now()));
+    return this.check(d.repository, d.runId ?? (() => this.findDeployment(d)), { deploymentId: d.id }, (run) => this.store.recordDeploymentStatus(d, run, this.now()));
   }
 
-  /** Only GitHub's current run status can complete a workflow. Null records a failed check. False stops a batch on throttling. */
-  private async check(repository: string, runId: number, subject: Record<string, number>, record: (run: WorkflowRun | null) => void): Promise<boolean> {
+  /** The run of a deployment whose start GitHub did not name one for: the first dispatched since with its title, unless another start has it. */
+  private async findDeployment(d: DeploymentRow): Promise<WorkflowRun | null> {
+    const runs = await this.github.listDispatchRuns(d.repository, d.workflow, d.createdAt - RECONCILE_SKEW_MS);
+    return runs.filter((r) => r.title === d.title && r.id > d.afterRun && !this.store.openDeployment(d.repository, r.id)).sort((a, b) => a.id - b.id)[0] ?? null;
+  }
+
+  /** Only GitHub's current run status can complete a workflow. Null records a check that found none. False stops a batch on throttling. */
+  private async check(repository: string, target: number | (() => Promise<WorkflowRun | null>), subject: Record<string, number>, record: (run: WorkflowRun | null) => void): Promise<boolean> {
     let run;
     try {
-      run = await this.github.getRun(repository, runId);
+      run = typeof target === "number" ? await this.github.getRun(repository, target) : await target();
     } catch (err) {
       record(null);
       this.log.warn("Workflow status check failed", { ...subject, error: err });
