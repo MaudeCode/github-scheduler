@@ -30,7 +30,6 @@ async function session() {
 test("every GitHub request counts once, for what caused it", async () => {
   h = harness();
   const browser = await session();
-  const { secret } = (await h.call("POST", "/api/webhook")).body;
   h.fake.setRefs(REPOS[1], { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0"] });
   const made: Record<string, number> = {};
   const during = async (cause: string, work: () => Promise<unknown>) => {
@@ -50,6 +49,8 @@ test("every GitHub request counts once, for what caused it", async () => {
   await during("scheduler", () => h.tick());
   await during("page", () => h.call("GET", "/api/runs", undefined, browser));
   await during("webhook", async () => {
+    const { secret } = (await h.call("POST", "/api/webhook")).body;
+    await h.tick(); // the catch-up; nothing else is due yet
     await deliver(h, secret, "workflow_run", { repository: { full_name: REPOS[0] }, workflow_run: { id: h.fake.runs.at(-1)!.id } });
     await h.app.drain();
   });
@@ -99,7 +100,7 @@ test("a request counts by its answer, and one refused here during a rate limit d
   await expire();
   h.fake.stop();
   await h.call("GET", "/api/meta");
-  await h.tick();
+  await h.app.drain();
   // ok: the installations and their repositories after the 503, and the installations before it and before the 429.
   // failed: the 503, and the request that reached nobody, which GitHub never saw.
   expect(await totals("answer")).toEqual({ ok: ok + 4, unchanged: 3, limited: 1, failed: 2 });

@@ -601,7 +601,7 @@ function openAdder() {
   });
 }
 
-const first = start(following(readAll));
+const first = start(following(readAll, () => [...read.values()].some((r) => r.error)));
 repositories = first.repositories;
 for (const [r, embedded] of Object.entries(first.known)) views[r] = newer(views[r], embedded);
 settle();

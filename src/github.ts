@@ -38,7 +38,17 @@ const CONTENTS: Permissions = { contents: "read" };
 const CONTENTS_WRITE: Permissions = { contents: "write" };
 
 /** A repository the App is installed on, as GitHub spells it, and its installation. */
-type Installed = { fullName: string; installation: number };
+type Installed = { id: number; fullName: string; installation: number };
+
+/** One of the App's webhook deliveries, as GitHub's list of them has it. */
+export type ListedDelivery = {
+  /** Tells it from every other. Its GUID alone does not: a redelivery has the same one. */
+  key: string;
+  event: string;
+  repositoryId: number | null;
+  /** Whether it was answered with a 2xx. */
+  received: boolean;
+};
 
 export type Workflow = { id: number; name: string; file: string; dispatchable: boolean | null };
 export type WorkflowList = { workflows: Workflow[]; filtered: boolean };
@@ -398,14 +408,16 @@ export class GitHubClient {
     return value;
   }
 
-  /** Follows Link pagination, stopping after `maxPages`; `truncated` reports a stop with pages left. */
-  private async paginate<T>(path: string, auth: string | Token, pick: (body: unknown) => T[], what: string, maxPages = Infinity) {
+  /** Follows Link pagination, stopping after `maxPages` or a page with an item that is the `last` wanted; `truncated` reports a stop with pages left. */
+  private async paginate<T>(path: string, auth: string | Token, pick: (body: unknown) => T[], what: string, maxPages = Infinity, last: (item: T) => boolean = () => false) {
     const items: T[] = [];
     let url: string | null = path;
     for (let pages = 0; url && pages < maxPages; pages++) {
       const page = await this.readPage(url, auth, what);
-      items.push(...pick(page.body));
+      const picked = pick(page.body);
+      items.push(...picked);
       url = page.next;
+      if (picked.some(last)) break;
     }
     return { items, truncated: url !== null };
   }
@@ -418,6 +430,19 @@ export class GitHubClient {
     return { events: app.events, settingsUrl: new URL(`${owner}/settings/apps/${encodeURIComponent(app.slug)}/permissions`, app.html_url).href };
   }
 
+  /**
+   * The App's webhook deliveries since the one whose key is `seen`, newest first, and the key of the newest there is.
+   * `reached` says how far back that goes: to `seen`, to the end of what GitHub keeps, or only to the limit of `maxPages`.
+   */
+  // ponytail: GitHub can list a delivery that timed out below newer ones already seen, which this then never finds. Look a little past `seen` if that turns up.
+  async deliveriesSince(seen: string | null, maxPages: number): Promise<{ deliveries: ListedDelivery[]; newest: string | null; reached: "seen" | "end" | "limit" }> {
+    type Raw = { guid: string; delivered_at: string; status_code: number; event: string; repository_id: number | null };
+    const pick = (body: unknown) => (body as Raw[]).map((d) => ({ key: `${d.delivered_at} ${d.guid}`, event: d.event, repositoryId: d.repository_id, received: d.status_code >= 200 && d.status_code < 300 }));
+    const { items, truncated } = await this.paginate("/app/hook/deliveries?per_page=100", this.appJwt(), pick, "Listing webhook deliveries failed", maxPages, (d) => d.key === seen);
+    const at = items.findIndex((d) => d.key === seen);
+    return { deliveries: at < 0 ? items : items.slice(0, at), newest: items[0]?.key ?? null, reached: at >= 0 ? "seen" : truncated ? "limit" : "end" };
+  }
+
   /** Every repository of every installation, keyed by lower-case full name. */
   private async loadInstalled(): Promise<Map<string, Installed>> {
     const repositories = new Map<string, Installed>();
@@ -427,8 +452,8 @@ export class GitHubClient {
     for (const { id } of installations.filter((i) => !i.suspended_at)) {
       // Listing needs only metadata: this token cannot touch Actions.
       const token = await this.installationToken(id, METADATA);
-      const { items: repos } = await this.paginate("/installation/repositories?per_page=100", token, (b) => (b as { repositories: { full_name: string }[] }).repositories, what);
-      for (const r of repos) repositories.set(r.full_name.toLowerCase(), { fullName: r.full_name, installation: id });
+      const { items: repos } = await this.paginate("/installation/repositories?per_page=100", token, (b) => (b as { repositories: { id: number; full_name: string }[] }).repositories, what);
+      for (const r of repos) repositories.set(r.full_name.toLowerCase(), { id: r.id, fullName: r.full_name, installation: id });
     }
     return repositories;
   }
@@ -477,6 +502,11 @@ export class GitHubClient {
   /** Repositories the App is installed on, as GitHub spells them. */
   async installedRepositories(): Promise<string[]> {
     return [...(await this.installedMap()).values()].map((r) => r.fullName).sort((a, b) => a.localeCompare(b));
+  }
+
+  /** The installed repository GitHub knows by this ID, or null. */
+  async repositoryById(id: number): Promise<string | null> {
+    return [...(await this.installedMap()).values()].find((r) => r.id === id)?.fullName ?? null;
   }
 
   /** GitHub's spelling of an installed repository, or null when the App is not installed on it. */

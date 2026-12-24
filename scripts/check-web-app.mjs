@@ -2,6 +2,7 @@
 import { checkAnswerAge } from "../test/answer-age.mjs";
 import { checkLiveRetry } from "../test/live-retry.mjs";
 import { checkReturnReads } from "../test/return-reads.mjs";
+import { checkWebhooksWorking } from "../test/webhooks-working.mjs";
 import { checkDuo } from "./check-duo.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
@@ -22,12 +23,14 @@ h = harness({ realTime: true, demo: true, env: {
   OIDC_ISSUER_URL: idp.issuer, OIDC_CLIENT_ID: idp.clientId, OIDC_CLIENT_SECRET: idp.clientSecret,
   PUBLIC_URL: origin, OIDC_ALLOWED_GROUPS: "admins",
 } });
+h.fake.allEventsAt = Infinity; // however long this takes, the App goes on missing events
 const schedule = await h.createSchedule({ name: "Talaria Nightly" });
 const nightly = await h.call("POST", `/api/schedules/${schedule.id}/trigger`);
 const sizes = [[382, 580], [594, 368], [385, 571], [669, 867], [951, 585], [1440, 900]];
 try {
   for (const [engine, type] of Object.entries({ chromium, webkit })) {
-    const browser = await type.launch(engine === "chromium" && process.env.CHROME ? { executablePath: process.env.CHROME } : {});
+    const launch = () => type.launch(engine === "chromium" && process.env.CHROME ? { executablePath: process.env.CHROME } : {});
+    const browser = await launch();
     // The page's last navigations, so a step that gives up says where the page was and how it got there.
     const trail = [];
     const went = line => void (trail.push(line) > 12 && trail.shift());
@@ -413,6 +416,13 @@ try {
       page.off("request", record);
       assert.deepEqual(runReads, [runPath], "only the selected run is requested on the round trip");
       await checkDuo(context, origin, sizes, out, engine, h);
+      // In a browser of its own: WebKit's network process can die on Linux, and takes every cookie of its browser with it.
+      const another = await launch();
+      try {
+        await checkWebhooksWorking(another, sizes, (state, width) => `${out}/${engine}-${width}-webhook-${state}.png`);
+      } finally {
+        await another.close();
+      }
       for (const [width, height] of sizes) {
         await page.setViewportSize({ width, height });
         for (const path of paths) {

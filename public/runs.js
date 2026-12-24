@@ -298,7 +298,7 @@ function setRepository(value) {
   unavailable = kept?.unavailable ?? [];
 }
 
-const first = start(following(read));
+const first = start(following(read, () => unavailable.length > 0 || retryReason !== ""));
 // "All repositories" needs no list of them, so the page starts at once on what its link says.
 setRepository(filters.values.repository ?? "");
 settle();

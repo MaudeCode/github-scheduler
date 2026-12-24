@@ -30,6 +30,11 @@ export type FakeRun = {
   reads?: (Extract<Fault, { kind: "status" }> | null)[];
 };
 
+/** One delivery of the App's webhook, answered with `status`. */
+export type FakeDelivery = { guid: string; event: string; repository: string | null; status: number; at: number };
+/** How long GitHub's list of deliveries holds one. */
+const DELIVERIES_KEPT_MS = 3 * 24 * 60 * 60_000;
+
 /** `repositories` is absent for a token covering every repository of its installation. */
 type IssuedToken = { installation: number; repositories?: string[]; permissions: Record<string, string>; expiresAt: number };
 
@@ -100,6 +105,7 @@ export class FakeGitHub {
   private installationIds = new Map<string, number>();
   private suspended = new Set<number>();
   private installed: string[] = [];
+  private repositoryIds = new Map<string, number>();
   private workflows = new Map<string, (FakeWorkflow & { id: number; state: string })[]>();
   private refs = new Map<string, FakeRefs>();
   private nextWorkflowId = 7_000_001;
@@ -148,9 +154,13 @@ export class FakeGitHub {
   get blobRequests(): string[] {
     return this.requests.flatMap((r) => r.match(/\/git\/blobs\/([0-9a-f]+)$/)?.slice(1) ?? []);
   }
-  readonly faults: { app: Fault[]; dispatch: Fault[]; token: Fault[]; repositories: Fault[] } = { app: [], dispatch: [], token: [], repositories: [] };
+  readonly faults: { app: Fault[]; deliveries: Fault[]; dispatch: Fault[]; token: Fault[]; repositories: Fault[] } = { app: [], deliveries: [], dispatch: [], token: [], repositories: [] };
   /** The webhook events the App is subscribed to. */
   appEvents = ["workflow_run", "workflow_job", "push", "create", "delete"];
+  /** When someone turns the rest on in the App's settings. */
+  allEventsAt = Infinity;
+  /** What the App's webhook sent, oldest first. Nothing is sent by this: `addDelivery` only lists it. */
+  readonly deliveries: FakeDelivery[] = [];
   tokenTtlMs = 60 * 60_000;
 
   constructor(
@@ -181,6 +191,8 @@ export class FakeGitHub {
     fake.runListLagMs = 3000;
     // The App was set up before Scheduler acted on pushes and tags, so the Webhook page has events to ask for.
     fake.appEvents = ["workflow_run", "workflow_job"];
+    // Turned on in the App's settings five minutes in, which has webhooks working.
+    fake.allEventsAt = now() + 5 * 60_000;
     return fake;
   }
 
@@ -203,6 +215,8 @@ export class FakeGitHub {
    *   v0.4.0 has not been made public on TestFlight yet.
    * - `example-org/worker`: v2.3.1 shipped an hour ago, but GitHub refuses to list its tags, so its releases can't be
    *   read again and the page is left with the v2.3.0 `seedDemo` in `src/demo.ts` saved before that. Its runs are read as usual.
+   * The App's webhook sent a delivery every 20 minutes for the last two days, more than one page of them. The one about
+   * `example-org/web` five minutes ago failed.
    */
   private seedDemo(): void {
     const [api, web, mobile, site, docs, cli, worker] = DEMO_REPOSITORIES as [string, string, string, string, string, string, string];
@@ -281,6 +295,23 @@ export class FakeGitHub {
     done(worker, "release.yml", "push", "v2.3.0", "success", 6 * 24 * 60);
     done(worker, "release.yml", "push", "v2.3.1", "success", 60);
     this.refusedReads.add(tagList(worker));
+
+    for (let i = 144; i > 0; i--) this.addDelivery("workflow_run", DEMO_REPOSITORIES[i % 3]!, 204, ago(i * 20));
+    this.addDelivery("workflow_run", web, 502, ago(5));
+    this.addDelivery("workflow_job", web, 204, this.now() - 20_000);
+  }
+
+  /** List a delivery, answered with `status`: 204 as Scheduler does, or 502 as a proxy does while it restarts. */
+  addDelivery(event: string, repository: string | null, status = 204, at = this.now()): FakeDelivery {
+    const delivery = { guid: crypto.randomUUID(), event, repository, status, at };
+    this.deliveries.push(delivery);
+    return delivery;
+  }
+
+  /** The ID GitHub lists a repository under. One it no longer lists keeps its own. */
+  private repositoryId(repository: string): number {
+    if (!this.repositoryIds.has(repository)) this.repositoryIds.set(repository, 500_001 + this.repositoryIds.size);
+    return this.repositoryIds.get(repository)!;
   }
 
   setWorkflows(repository: string, workflows: FakeWorkflow[]): void {
@@ -621,7 +652,20 @@ export class FakeGitHub {
       const fault = this.faults.app.shift();
       if (fault?.kind === "status") return this.respond(fault);
       if (fault) return this.hang();
+      if (this.now() >= this.allEventsAt) this.appEvents = ["workflow_run", "workflow_job", "push", "create", "delete"];
       return Response.json({ slug: "example-scheduler", owner: { login: "example-org", type: "Organization" }, html_url: `${this.web}/apps/example-scheduler`, events: this.appEvents });
+    }
+
+    if (path === "/app/hook/deliveries" && req.method === "GET") {
+      if (!this.validJwt(req)) return Response.json({ message: "Bad credentials" }, { status: 401 });
+      const fault = this.faults.deliveries.shift();
+      if (fault?.kind === "status") return this.respond(fault);
+      if (fault) return this.hang();
+      const kept = this.deliveries.filter((d) => this.now() - d.at < DELIVERIES_KEPT_MS).toReversed();
+      return this.page(url, kept, (page) => page.map(({ guid, event, repository, status, at }) => ({
+        guid, event, delivered_at: new Date(at).toISOString(), redelivery: false, repository_id: repository && this.repositoryId(repository),
+        status: status < 300 ? "OK" : `Invalid HTTP Response: ${status}`, status_code: status,
+      })));
     }
 
     if (path === "/app/installations" && req.method === "GET") {
@@ -638,7 +682,7 @@ export class FakeGitHub {
       if (fault?.kind === "status") return this.respond(fault);
       if (fault) return this.hang();
       const all = this.reposOf(token.installation).filter((r) => !token.repositories || token.repositories.includes(r.split("/")[1]!));
-      return this.page(url, all, (page) => ({ total_count: all.length, repositories: page.map((full_name) => ({ full_name })) }));
+      return this.page(url, all, (page) => ({ total_count: all.length, repositories: page.map((full_name) => ({ id: this.repositoryId(full_name), full_name })) }));
     }
 
     if ((m = path.match(/^\/app\/installations\/(\d+)\/access_tokens$/)) && req.method === "POST") {

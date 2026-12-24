@@ -1,6 +1,6 @@
 import { formatLocal } from "./cron";
 import type { WorkflowJob, WorkflowRun } from "./github";
-import type { AttemptRow, AttemptState, OccurrenceRow, ScheduleRow, Store, TokenRow, WebhookRow } from "./store";
+import type { AttemptRow, AttemptState, CatchUp, OccurrenceRow, ScheduleRow, Store, TokenRow, WebhookRow } from "./store";
 import { FULL_SHA, compareVersions, parseVersion } from "./validation";
 
 /** Server-owned presentation state. The UI renders these fields and makes no status decisions. */
@@ -243,14 +243,49 @@ export function webhookEventsView(app: { events: string[]; settingsUrl: string }
   return { events, settingsUrl: app.settingsUrl };
 }
 
-/** The webhook as its page shows it: off, waiting for its first delivery, or receiving. */
-export function webhookView(w: WebhookRow | null) {
-  const badge = !w ? { label: "Off", tone: "neutral" as Tone } : w.deliveredAt === null ? { label: "No delivery yet", tone: "pending" as Tone } : { label: "Receiving", tone: "ok" as Tone };
+/** What this process knows of the webhook beyond what is stored: whether it has caught up since it started, and whether the App sends every event, null before GitHub was asked. */
+export type WebhookCheck = { caughtUp: boolean; everyEvent: boolean | null };
+
+const WEBHOOK_BADGES = {
+  off: { label: "Off", tone: "neutral" },
+  unheard: { label: "No delivery yet", tone: "pending" },
+  failed: { label: "Catch-up failed", tone: "warn" },
+  catchingUp: { label: "Catching up", tone: "pending" },
+  incomplete: { label: "Events missing", tone: "warn" },
+  working: { label: "Working", tone: "ok" },
+} satisfies Record<string, { label: string; tone: Tone }>;
+
+/** Whether deliveries can be relied on to tell of every change, and why not. */
+function webhookState(w: WebhookRow | null, { caughtUp, everyEvent }: WebhookCheck): keyof typeof WEBHOOK_BADGES {
+  if (!w) return "off";
+  if (w.deliveredAt === null) return "unheard";
+  if (w.catchUp?.error) return "failed";
+  if (!w.catchUp || !caughtUp) return "catchingUp";
+  return everyEvent ? "working" : "incomplete";
+}
+
+export const webhookWorks = (w: WebhookRow | null, check: WebhookCheck) => webhookState(w, check) === "working";
+
+/** What a catch-up found, in a sentence. */
+function catchUpFound({ error, failed, everything }: CatchUp): string {
+  if (error) return error;
+  if (everything === "first") return "First catch-up. Every repository was read again.";
+  if (everything === "gap") return "GitHub's list did not reach back far enough. Every repository was read again.";
+  if (!failed) return "Nothing missed";
+  const missed = `${failed} failed ${failed === 1 ? "delivery" : "deliveries"}.`;
+  return everything ? `${missed} Every repository was read again.` : `${missed} What ${failed === 1 ? "it was" : "they were"} about was read again.`;
+}
+
+/** The webhook as its page shows it: whether it is working, its last delivery, and its last catch-up. */
+export function webhookView(w: WebhookRow | null, check: WebhookCheck) {
+  const state = webhookState(w, check);
   return {
-    badge,
+    badge: WEBHOOK_BADGES[state],
+    working: state === "working",
     events: WEBHOOK_EVENTS.map((e) => e.name),
     secret: w?.secret ?? null,
     createdAt: iso(w?.createdAt ?? null),
     delivery: w?.deliveredAt ? { at: iso(w.deliveredAt), event: w.event, repository: w.repository } : null,
+    catchUp: w?.catchUp ? { at: iso(w.catchUp.at), found: catchUpFound(w.catchUp) } : null,
   };
 }
