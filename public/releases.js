@@ -337,7 +337,7 @@ function renderDetail() {
         const start = environment === "staging" ? button("Deploy staging", "rocket", () => deploy(environment, sha), "quiet") : button(`Promote ${sha.slice(0, 7)}`, null, () => deploy(environment, sha));
         start.disabled = !fresh();
         parts.push(start);
-      }
+      } else if (environment === "production" && deployment.promoteBlocked && !waiting) parts.push(el("span", deployment.promoteBlocked.reason, "muted"));
       fact(environment === "staging" ? "Staging" : "Production", parts);
       if (latestRun) list.append(runItem(latestRun).li);
     }
@@ -404,7 +404,7 @@ function render() {
 function moving(v) {
   if (!v) return false;
   const releasing = v.rebuild?.run?.active || v.runs.some((/** @type {any} */ r) => r.active) || v.attempt?.state === "running" || awaiting(v);
-  return Boolean(releasing || promotion(v)?.run.active || awaitingPromotion(v) || deploymentActive(v, "staging") || deploymentActive(v, "production"));
+  return Boolean(releasing || v.deployment?.promoteBlocked?.ci === "running" || promotion(v)?.run.active || awaitingPromotion(v) || deploymentActive(v, "staging") || deploymentActive(v, "production"));
 }
 
 /** Read one repository's release state and show it. @param {string} repository @param {boolean} [asked] As in `readAll`. */

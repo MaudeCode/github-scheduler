@@ -19,6 +19,8 @@ const PUBLIC_WORKFLOW = "testflight-public.yml";
 /** The files of the workflows that deploy a commit to staging and promote it to production, by the same contract. */
 export const STAGING_WORKFLOW = "deploy-staging.yml";
 export const PROMOTE_WORKFLOW = "promote-production.yml";
+/** The file of the workflow a commit must have passed before it is promoted, by the same contract. */
+export const CI_WORKFLOW = "ci.yml";
 /** Branch and tag lists stop after this many pages of 100. */
 const REF_PAGE_LIMIT = 10;
 /** A tag may be of another tag. Anyone who can push tags decides how deep that goes, and each level is a request. */
@@ -100,7 +102,7 @@ export type ReleaseState = {
 type WorkflowFile = { dispatch: boolean; takesTag: boolean; takesSha: boolean; release: boolean; rebuild: boolean; name: string | null };
 /** `message` is the first line; `body` is all of it. */
 export type UnreleasedCommit = { sha: string; message: string; body: string; author: string | null; committedAt: string | null; url: string | null };
-export type RunFilter = { workflow?: string; branch?: string; event?: string; /** Only runs created at or after this instant. */ since?: number; limit: number };
+export type RunFilter = { workflow?: string; branch?: string; event?: string; /** Only runs on this commit. */ sha?: string; /** Only runs created at or after this instant. */ since?: number; limit: number };
 /** The most of a job log that is returned: its end, where a failure is. */
 export const LOG_LIMIT_BYTES = 512 * 1024;
 
@@ -852,11 +854,12 @@ export class GitHubClient {
   }
 
   /** Recent runs of every workflow, or of one, newest first. Always read fresh: a run's state is what's being followed. */
-  async listRuns(repository: string, { workflow, branch, event, since, limit }: RunFilter): Promise<WorkflowRun[]> {
+  async listRuns(repository: string, { workflow, branch, event, sha, since, limit }: RunFilter): Promise<WorkflowRun[]> {
     const query = new URLSearchParams({ per_page: String(limit) });
     if (since !== undefined) query.set("created", `>=${new Date(since).toISOString()}`);
     if (branch) query.set("branch", branch);
     if (event) query.set("event", event);
+    if (sha) query.set("head_sha", sha);
     const path = workflow ? `/actions/workflows/${encodeURIComponent(workflow)}/runs` : "/actions/runs";
     const body = await this.get<{ workflow_runs: RawRun[] }>(repository, `${path}?${query}`, "Listing workflow runs failed");
     return body.workflow_runs.map(toRun);

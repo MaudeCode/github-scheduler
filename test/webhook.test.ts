@@ -81,6 +81,19 @@ test.each([
   for (const [what, relevant, run, fields] of cases) expect([what, (await reread(() => send("workflow_run", run, fields))).release]).toEqual([what, relevant ? 1 : 0]);
 });
 
+test("the end of the CI run that keeps staging's commit from production has the release read again", async () => {
+  const { send, reread } = await saved([DEPLOY_STAGING, PROMOTE_PRODUCTION]);
+  const { sha } = h.fake.head(repository);
+  h.fake.addRun({ repository, workflow: "deploy-staging.yml", event: "repository_dispatch", ref: "main", inputs: { sha }, status: "completed", conclusion: "success", createdAt: h.clock.now() });
+  await send("workflow_run", { workflow: "deploy-staging.yml" });
+  await h.app.drain();
+  h.fake.ranCi(repository, sha);
+  const ci = { event: "push", ref: "main", sha };
+  expect((await reread(() => send("workflow_run", ci))).release).toBe(1);
+  // It is promotable now, so CI has nothing more to say about it.
+  expect((await reread(() => send("workflow_run", ci))).release).toBe(0);
+});
+
 test("only a push to the default branch, or a version's tag pushed, created or deleted, has the release read again", async () => {
   const { secret, reread } = await saved([TAG_LAST_RELEASE]);
   type Ref = Parameters<typeof h.fake.refPayload>;

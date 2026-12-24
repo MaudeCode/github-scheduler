@@ -79,6 +79,8 @@ const deploys = (name: string, file: string, runName: string, automatic: string)
 });
 /** The hosted deployment workflows, by the same contract: staging deploys each commit CI passes on, production only when dispatched. */
 export const DEPLOY_STAGING = deploys("Deploy Staging", "deploy-staging.yml", "inputs.sha || github.event.workflow_run.head_sha", "  workflow_run: { workflows: [CI], types: [completed], branches: [main] }\n");
+/** The staging workflow of a site Vercel deploys from Git: Vercel announces each deployment, and the run records it. */
+export const RECORD_STAGING = deploys("Deploy Staging", "deploy-staging.yml", "inputs.sha || github.event.client_payload.git.sha", "  repository_dispatch: { types: [vercel.deployment.success] }\n");
 export const PROMOTE_PRODUCTION = deploys("Promote Production", "promote-production.yml", "inputs.sha", "");
 
 /**
@@ -213,6 +215,7 @@ export class FakeGitHub {
    * - `acme-labs/cli`: releases tag last, by dispatching its release workflow; v0.4.0 shipped, and the run for v0.5.0
    *   failed, so v0.5.0 is offered again. A commit has landed since, so two are unreleased and the failed one's is not the head.
    *   v0.4.0 has not been made public on TestFlight yet.
+   *   Vercel deploys its website to staging from Git: staging runs the head, whose CI failed, so it is not offered to production.
    * - `example-org/worker`: v2.3.1 shipped an hour ago, but GitHub refuses to list its tags, so its releases can't be
    *   read again and the page is left with the v2.3.0 `seedDemo` in `src/demo.ts` saved before that. Its runs are read as usual.
    * The App's webhook sent a delivery every 20 minutes for the last two days, more than one page of them. The one about
@@ -271,6 +274,7 @@ export class FakeGitHub {
     deployed(site, "deploy-staging.yml", pricing, "success", 3 * 60 + 50);
     deployed(site, "promote-production.yml", pricing, "success", 3 * 60 + 30);
     deployed(site, "deploy-staging.yml", hero, "success", 2 * 60 + 50);
+    this.ranCi(site, hero, "success", ago(2 * 60 + 55));
     // Open retry-demo, refresh and retry to see a temporary read failure without dispatching.
     const retry = done(site, "ci.yml", "push", "retry-demo", "failure", 24 * 60);
     retry.reads = [null, this.runUnavailable()];
@@ -278,7 +282,7 @@ export class FakeGitHub {
     // A branch name longer than a list row, as dependency bots make them.
     done(site, "ci.yml", "pull_request", "fast-update/ghcr.io-example-org-pipeline-1.x", "success", 25);
 
-    this.setWorkflows(cli, [DEMO_WORKFLOWS[0]!, REBUILD_RELEASE, DEMO_WORKFLOWS[2]!, TESTFLIGHT_PUBLIC]);
+    this.setWorkflows(cli, [DEMO_WORKFLOWS[0]!, REBUILD_RELEASE, DEMO_WORKFLOWS[2]!, TESTFLIGHT_PUBLIC, RECORD_STAGING, PROMOTE_PRODUCTION]);
     headAt(cli, 3 * 24 * 60);
     this.setRefs(cli, { defaultBranch: "main", branches: ["main"], tags: ["v0.4.0"] });
     const release = (tag: string, conclusion: string, minutes: number) =>
@@ -287,7 +291,13 @@ export class FakeGitHub {
     this.commit(cli, "feat: add the --json flag", ago(2 * 60));
     release("v0.5.0", "failure", 90);
     // The branch has moved since that attempt, so its commit is no longer the head.
-    this.commit(cli, "fix: print the version with --version", ago(45));
+    const broken = this.commit(cli, "fix: print the version with --version", ago(45));
+    this.ranCi(cli, broken, "failure", ago(42));
+    const announced = (sha: string, conclusion: string, minutes: number) =>
+      this.addRun({ repository: cli, workflow: "deploy-staging.yml", event: "repository_dispatch", ref: "main", inputs: { sha }, status: "completed", conclusion, createdAt: ago(minutes) });
+    announced(broken, "success", 43);
+    // Vercel announces the repository's other deployments too, and their runs skip every job.
+    announced(broken, "skipped", 41);
     done(cli, "ci.yml", "push", "main", "success", 100);
 
     headAt(worker, 60);
@@ -425,6 +435,11 @@ export class FakeGitHub {
     const added: FakeRun = { inputs: {}, ...run, id: this.nextRunId++ };
     this.runs.push(added);
     return added;
+  }
+
+  /** A finished CI run for a commit pushed to the default branch. */
+  ranCi(repository: string, sha: string, conclusion = "success", createdAt = this.now()): FakeRun {
+    return this.addRun({ repository, workflow: "ci.yml", event: "push", ref: "main", sha, status: "completed", conclusion, createdAt });
   }
 
   /** Put back a run this fake created in an earlier life, under its old ID, so what recorded that ID still finds it. */
@@ -840,9 +855,10 @@ export class FakeGitHub {
       const since = Date.parse((url.searchParams.get("created") ?? ">=1970-01-01T00:00:00Z").replace(/^>=/, ""));
       const branch = url.searchParams.get("branch");
       const event = url.searchParams.get("event");
+      const sha = url.searchParams.get("head_sha");
       const runs = this.runs
         .filter((r) => r.repository === repository && (!workflow || r.workflow === workflow) && r.createdAt >= since && this.now() >= (this.runListedAt.get(r.id) ?? 0))
-        .filter((r) => (!branch || r.ref === branch) && (!event || (r.event ?? "workflow_dispatch") === event))
+        .filter((r) => (!branch || r.ref === branch) && (!event || (r.event ?? "workflow_dispatch") === event) && (!sha || r.sha === sha))
         .sort((a, b) => b.createdAt - a.createdAt || b.id - a.id)
         .slice(0, Number(url.searchParams.get("per_page") ?? 30));
       return Response.json({ total_count: runs.length, workflow_runs: runs.map((r) => this.view(r)) });
