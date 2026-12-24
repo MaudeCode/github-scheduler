@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs IMAGE in fake-GitHub mode with a mounted data directory and checks readiness, the reported
 # version, an authenticated API call, a manual dispatch, the MCP endpoint, and that the database
-# lands on the mount. Run by with-postgres.sh, it uses that Postgres, and nothing lands there.
+# lands on the mount. Run by with-postgres.sh, it imports that database into that Postgres and goes on there.
 set -euo pipefail
 image="$1"
 version="$2"
@@ -21,20 +21,31 @@ cleanup() {
   exit "$status"
 }
 trap cleanup EXIT
-docker run -d --name "$name" -p 127.0.0.1:18080:8080 -v "$data:/data" \
-  -e FAKE_GITHUB=1 -e OPERATOR_TOKEN="$token" -e COOKIE_SECURE=false ${database[@]+"${database[@]}"} "$image" >/dev/null
-for _ in $(seq 30); do curl -fsS http://127.0.0.1:18080/readyz >/dev/null 2>&1 && break; sleep 1; done
+start() {
+  docker run -d --name "$name" -p 127.0.0.1:18080:8080 -v "$data:/data" \
+    -e FAKE_GITHUB=1 -e OPERATOR_TOKEN="$token" -e COOKIE_SECURE=false "$@" "$image" >/dev/null
+  for _ in $(seq 30); do curl -fsS http://127.0.0.1:18080/readyz >/dev/null 2>&1 && break; sleep 1; done
+}
+start
 ready="$(curl -fsS http://127.0.0.1:18080/readyz)"
 echo "$ready"
 [[ "$(jq -r .version <<<"$ready")" == "$version" ]] || { echo "Expected version $version" >&2; exit 1; }
 api=(curl -fsS -H "Authorization: Bearer $token" -H "Content-Type: application/json")
 "${api[@]}" -d '{"name":"Smoke","repository":"example-org/api","workflow":"nightly.yml","ref":"main","cron":"0 3 * * *","timezone":"UTC"}' \
   http://127.0.0.1:18080/api/schedules | jq -r .schedule.id > "$data/schedule-id"
+test -s "$data/scheduler.sqlite"
+if (( ${#database[@]} )); then
+  docker stop "$name" >/dev/null
+  docker rm "$name" >/dev/null
+  docker run --rm -v "$data:/data" "${database[@]}" "$image" bun src/import-sqlite.ts /data/scheduler.sqlite
+  rm "$data"/scheduler.sqlite*
+  start "${database[@]}"
+fi
 state="$("${api[@]}" -X POST "http://127.0.0.1:18080/api/schedules/$(cat "$data/schedule-id")/trigger" | jq -r .occurrence.latestAttempt.dispatch.state)"
 [[ "$state" == accepted ]] || { echo "Manual dispatch was $state" >&2; exit 1; }
 # The tool inventory is owned by test/mcp.test.ts; here the image only has to serve it.
 tools="$("${api[@]}" -H "Accept: application/json, text/event-stream" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
   http://127.0.0.1:18080/mcp | sed -n 's/^data: //p' | jq -r '.result.tools[].name')"
 grep -qx create_schedule <<<"$tools" || { echo "MCP listed: $tools" >&2; exit 1; }
-if (( ${#database[@]} )); then test ! -e "$data/scheduler.sqlite"; else test -s "$data/scheduler.sqlite"; fi
+if (( ${#database[@]} )); then test ! -e "$data/scheduler.sqlite"; fi
 echo "Smoke test passed for $image ($version)"

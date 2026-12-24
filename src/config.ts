@@ -103,7 +103,7 @@ function loadOidc(env: Env, errors: string[]): OidcConfig | null {
 type Env = Record<string, string | undefined>;
 
 /** DATABASE_URL, or null for SQLite. One that is set and empty is a mistake, not a choice of SQLite. */
-function loadDatabaseUrl(env: Env, errors: string[]): string | null {
+export function loadDatabaseUrl(env: Env, errors: string[]): string | null {
   const url = secret(env, "DATABASE_URL");
   if (url === undefined) return null;
   if (!["postgres:", "postgresql:"].includes(parseUrl(url)?.protocol ?? "")) errors.push("DATABASE_URL (or DATABASE_URL_FILE) must be a postgres:// URL");

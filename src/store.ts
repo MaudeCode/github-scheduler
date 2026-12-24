@@ -282,6 +282,24 @@ const MIGRATIONS: (string | ((sql: SQL) => Promise<void>))[] = [
    INSERT INTO change_counter VALUES (1, lower(hex(randomblob(12))), 0);`,
 ];
 
+/** The number of migrations a database this release has opened has had. */
+export const SCHEMA_VERSION = MIGRATIONS.length;
+
+/** Give a database every migration it has not had. */
+export async function migrate(on: Database, sql: SQL): Promise<void> {
+  let version = await on.version(sql);
+  if (!version && on.baseline) {
+    await sql.unsafe(on.baseline.schema);
+    await on.migrated(sql, (version = on.baseline.version));
+  }
+  // A database a later release has been at has had more than these, and keeps its number.
+  while (version < SCHEMA_VERSION) {
+    const migration = MIGRATIONS[version]!;
+    await (typeof migration === "string" ? sql.unsafe(migration) : migration(sql));
+    await on.migrated(sql, ++version);
+  }
+}
+
 /** One look through GitHub's list of deliveries for those that failed. */
 export type CatchUp = {
   at: number;
@@ -373,19 +391,7 @@ export class Store {
 
   static async open(on: Database): Promise<Store> {
     await on.open();
-    await on.transaction(async (sql) => {
-      let version = await on.version(sql);
-      if (!version && on.baseline) {
-        await sql.unsafe(on.baseline.schema);
-        await on.migrated(sql, (version = on.baseline.version));
-      }
-      // A database a later release has been at has had more than these, and keeps its number.
-      while (version < MIGRATIONS.length) {
-        const migration = MIGRATIONS[version]!;
-        await (typeof migration === "string" ? sql.unsafe(migration) : migration(sql));
-        await on.migrated(sql, ++version);
-      }
-    }, true);
+    await on.transaction((sql) => migrate(on, sql), true);
     const store = new Store(on);
     store.database = ((await store.get("SELECT database FROM change_counter")) as { database: string }).database;
     return store;
