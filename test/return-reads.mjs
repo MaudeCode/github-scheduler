@@ -194,5 +194,7 @@ export async function checkReturnReads(signedIn, origin, h, schedule) {
     await delivery("example-org/web", 1); // the demo's last delivery, which the Webhook page names
     await h.call("PUT", `/api/release-repositories?repository=${RELEASES}`, { patchAfterDays: null });
     await h.call("PUT", `/api/schedules/${schedule.id}`, schedule);
+    // The server reads what these deliveries marked a moment later, then tells every page. The next check opens its own after that.
+    for (const end = Date.now() + 10_000; h.app.store.markedAnswers(h.app.source).length && Date.now() < end; ) await Bun.sleep(50);
   }
 }
