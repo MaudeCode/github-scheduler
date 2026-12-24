@@ -2,12 +2,13 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, createPrivateKey, sign, type KeyObject } from "node:crypto";
 import type { Logger } from "./log";
 import { signedTag, type TagSigner } from "./signing";
-import type { AttemptOutcome, DispatchRequest } from "./store";
+import type { AttemptOutcome, DispatchRequest, UsageRow } from "./store";
 
 export const API_VERSION = "2026-03-10";
 const TOKEN_REFRESH_MARGIN_MS = 5 * 60_000;
 const DEFAULT_RETRY_MS = 60_000;
 const INSTALLED_TTL_MS = 60_000;
+const HOUR_MS = 60 * 60_000;
 /** Leave headroom below GitHub's shared secondary limit when a page fans out across installations. */
 const MAX_CONCURRENT_REQUESTS = 8;
 /** How long a repository's workflow and ref lists are reused before GitHub is asked again. */
@@ -105,6 +106,11 @@ export type GitHubOptions = {
   log: Logger;
 };
 
+/** What a request to GitHub was made for: an open page, an API or MCP caller, a webhook delivery, the scheduler loop, or an automatic patch check. */
+export type Cause = "page" | "api" | "webhook" | "scheduler" | "patch";
+/** How GitHub answered one. `unchanged` is a 304, which costs no rate limit; `failed` is any other refusal or error, or no answer. */
+export type Answer = "ok" | "unchanged" | "limited" | "failed";
+
 type Token = { value: string; expiresAt: number; installation: number };
 
 function base64url(data: string | Buffer): string {
@@ -136,6 +142,11 @@ export class GitHubClient {
   private requestWaiters: Array<() => void> = [];
   private dispatchWaiters: Array<() => void> = [];
   private dispatchContext = new AsyncLocalStorage<boolean>();
+  private cause = new AsyncLocalStorage<Cause>();
+  /** Requests made and not yet saved, by hour, cause and answer. Whoever saves them clears it. */
+  readonly usage = new Map<string, UsageRow>();
+  /** What each installation's newest answer said is left of its rate limit, and when (epoch ms) that starts over. */
+  readonly remaining = new Map<number, { remaining: number; resetAt: number }>();
   private priorityStreak = 0;
   private installed?: { repositories: Map<string, Installed>; loadedAt: number };
   private loading?: Promise<Map<string, Installed>>;
@@ -158,6 +169,22 @@ export class GitHubClient {
     return jwt;
   }
 
+  /** Count every request `work` starts, and those it leads to, as made for `cause`. A shared read stays with who started it. */
+  countAs<T>(cause: Cause, work: () => T): T {
+    return this.cause.run(cause, work);
+  }
+
+  private count(answer: Answer): void {
+    const now = this.opts.now();
+    const hour = now - (now % HOUR_MS);
+    // What nobody asked for is the scheduler loop's own work.
+    const cause = this.cause.getStore() ?? "scheduler";
+    const key = `${hour} ${cause} ${answer}`;
+    const row = this.usage.get(key);
+    if (row) row.n++;
+    else this.usage.set(key, { hour, cause, answer, n: 1 });
+  }
+
   /** `path` is relative to the API URL, or an absolute pagination URL on the same origin. */
   private async request(method: string, path: string, auth: string, body?: unknown, etag?: string): Promise<Response> {
     this.checkBlocked();
@@ -166,9 +193,11 @@ export class GitHubClient {
       const queue = this.dispatchContext.getStore() ? this.dispatchWaiters : this.requestWaiters;
       await new Promise<void>((resume) => queue.push(resume));
     }
+    let answer: Answer | undefined;
     try {
       // A request ahead of this one can have hit the limit while this one was queued.
       this.checkBlocked();
+      answer = "failed"; // until GitHub says otherwise
       const url = path.startsWith("http") ? path : `${this.opts.apiUrl}${path}`;
       const res = await fetch(url, {
         method,
@@ -184,10 +213,17 @@ export class GitHubClient {
         signal: AbortSignal.timeout(this.opts.timeoutMs),
         redirect: "manual",
       });
+      if (res.status < 400) answer = res.status === 304 ? "unchanged" : "ok";
+      const installation = [...this.tokens.values()].find((token) => token.value === auth)?.installation;
+      const remaining = Number(res.headers.get("x-ratelimit-remaining") ?? NaN);
+      // Through a Date, so a reset that is no time at all is dropped here, not met by whoever formats it.
+      const resetAt = new Date(Number(res.headers.get("x-ratelimit-reset") ?? NaN) * 1000).getTime();
+      if (installation !== undefined && Number.isFinite(remaining) && Number.isFinite(resetAt)) this.remaining.set(installation, { remaining, resetAt });
       if (res.status === 403 || res.status === 429) {
         const message = await errorMessage(res.clone());
         const retryAt = this.rateLimit(res, message);
         if (retryAt !== null) {
+          answer = "limited";
           this.opts.log.warn("GitHub rate limit received", {
             method, path: new URL(url).pathname, status: res.status,
             requestId: res.headers.get("x-github-request-id"), remaining: res.headers.get("x-ratelimit-remaining"),
@@ -199,11 +235,11 @@ export class GitHubClient {
       if (res.status === 401) {
         // Reinstalls and revocations can invalidate every scope together. A late 401 from an
         // already discarded token must not evict its replacement or another installation's tokens.
-        const installation = [...this.tokens.values()].find((token) => token.value === auth)?.installation;
         for (const [key, token] of this.tokens) if (token.installation === installation) this.tokens.delete(key);
       }
       return res;
     } finally {
+      if (answer) this.count(answer);
       if (method === "POST" && path.startsWith("/repos/")) this.invalidateReads(path.split("/").slice(2, 4).join("/"));
       // Give a waiting read a turn after three priority handoffs, even under sustained dispatch load.
       const priority = this.dispatchWaiters.length > 0 && (!this.requestWaiters.length || this.priorityStreak < 3);

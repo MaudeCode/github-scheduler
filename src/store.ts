@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
+import type { Answer, Cause } from "./github";
 
 export type ScheduleFields = {
   name: string;
@@ -116,6 +117,9 @@ export type DeploymentRow = { id: number; repository: string; workflow: string; 
 /** Such a run ended without success. */
 export type DeploymentOutcome = { type: "deployment_failed"; repository: string; workflow: string; title: string; runId: number; conclusion: string | null; htmlUrl: string };
 export type Outcome = StoreOutcome | DeploymentOutcome;
+
+/** Requests made to GitHub in the hour starting at `hour`, for one cause and with one kind of answer. */
+export type UsageRow = { hour: number; cause: Cause; answer: Answer; n: number };
 
 /** Conclusions of a completed run that are not failures. */
 const QUIET_CONCLUSIONS = new Set(["success", "skipped", "neutral"]);
@@ -243,6 +247,10 @@ const MIGRATIONS: (string | ((db: Database) => void))[] = [
      id INTEGER PRIMARY KEY, repository TEXT NOT NULL COLLATE NOCASE, workflow TEXT NOT NULL, title TEXT NOT NULL,
      run_id INTEGER, after_run INTEGER NOT NULL, created_at INTEGER NOT NULL, checks INTEGER NOT NULL DEFAULT 0, checked_at INTEGER
    );`,
+  // Hourly totals of the requests made to GitHub. No page shows them, so their writes are never published.
+  `CREATE TABLE IF NOT EXISTS github_usage (
+     hour INTEGER NOT NULL, cause TEXT NOT NULL, answer TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (hour, cause, answer)
+   ) WITHOUT ROWID;`,
 ];
 
 export type WebhookRow = { secret: string; createdAt: number; deliveredAt: number | null; event: string | null; repository: string | null };
@@ -363,6 +371,22 @@ export class Store {
 
   ping(): boolean {
     return this.db.query("SELECT 1 AS ok").get() !== null;
+  }
+
+  // GitHub usage
+
+  /** Add counts to their hours' totals, and drop the hours before `keepSince`. */
+  addUsage(rows: Iterable<UsageRow>, keepSince: number): void {
+    this.locked(() => {
+      const add = this.db.query("INSERT INTO github_usage (hour, cause, answer, n) VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET n = n + excluded.n");
+      for (const { hour, cause, answer, n } of rows) add.run(hour, cause, answer, n);
+      this.db.query("DELETE FROM github_usage WHERE hour < ?").run(keepSince);
+    });
+  }
+
+  /** The totals of the hours that start after `after`, oldest first. */
+  usageSince(after: number): UsageRow[] {
+    return this.db.query("SELECT hour, cause, answer, n FROM github_usage WHERE hour > ? ORDER BY hour, cause, answer").all(after) as UsageRow[];
   }
 
   // Sessions

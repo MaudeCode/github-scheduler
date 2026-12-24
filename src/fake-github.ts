@@ -512,7 +512,26 @@ export class FakeGitHub {
     return Response.json(fault.body ?? { message: `Injected HTTP ${fault.status}` }, { status: fault.status, headers: fault.headers });
   }
 
+  /** Each installation's hourly quota, which its tokens share: what is used of it, and when it starts over. */
+  private quotas = new Map<number, { used: number; resetAt: number }>();
+
+  /** Names what is left of the caller's quota on an answer, as GitHub does. A 304 uses none of it. It never runs out: tests inject a rate limit as a fault. */
+  private metered(req: Request, response: Response): Response {
+    const installation = this.token(req)?.installation;
+    if (installation === undefined || response.headers.has("x-ratelimit-remaining")) return response;
+    let quota = this.quotas.get(installation);
+    if (!quota || quota.resetAt <= this.now()) this.quotas.set(installation, (quota = { used: 0, resetAt: this.now() + 60 * 60_000 }));
+    if (response.status !== 304) quota.used++;
+    response.headers.set("x-ratelimit-remaining", String(Math.max(5000 - quota.used, 1)));
+    response.headers.set("x-ratelimit-reset", String(Math.ceil(quota.resetAt / 1000)));
+    return response;
+  }
+
   private async serve(req: Request): Promise<Response> {
+    return this.metered(req, await this.answer(req));
+  }
+
+  private async answer(req: Request): Promise<Response> {
     if (this.activeRequests >= this.concurrencyLimit) {
       return this.respond({ kind: "status", status: 403, headers: { "retry-after": "1" }, body: { message: "You have exceeded a secondary rate limit." } });
     }
