@@ -150,6 +150,7 @@ describe("Cowtail notifications", () => {
     const start = async (route: string) => (await h.call("POST", `/api/releases/${route}`, { repository: REPOS[0] })).body.deployment;
     const deployed = await start("staging");
     h.fake.completeRun(deployed.run.id);
+    h.fake.ranCi(REPOS[0], deployed.sha);
     await h.tick();
     expect(posts).toHaveLength(0);
 
@@ -182,7 +183,9 @@ describe("Cowtail notifications", () => {
     const posts = withCowtail();
     h.fake.setWorkflows(REPOS[0], [DEPLOY_STAGING, PROMOTE_PRODUCTION]);
     const start = (route: string) => h.call("POST", `/api/releases/${route}`, { repository: REPOS[0] });
-    h.fake.completeRun((await start("staging")).body.deployment.run.id);
+    const deployed = (await start("staging")).body.deployment;
+    h.fake.completeRun(deployed.run.id);
+    h.fake.ranCi(REPOS[0], deployed.sha);
     // An earlier promotion of the same commit has the same title.
     const earlier = (await start("promote")).body.deployment.run.id;
     h.fake.completeRun(earlier);

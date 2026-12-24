@@ -1,3 +1,4 @@
+import { CI_WORKFLOW } from "./github";
 import type { Change } from "./store";
 import { parseVersion } from "./validation";
 
@@ -18,14 +19,15 @@ export type SavedRelease = {
   defaultBranch: string;
   head: { sha: string };
   public: { workflow: string } | null;
-  deployment: Record<"staging" | "production", { workflow: string | null }> | null;
+  /** One saved before views said what CI keeps from production lacks `promoteBlocked`. */
+  deployment: (Record<"staging" | "production", { workflow: string | null }> & { promoteBlocked?: object | null }) | null;
 };
 
 /** Whether a run can change a release view. One that does not say enough to tell can. */
 function changesRelease(run: NonNullable<Delivery>["workflow_run"], view: SavedRelease): boolean {
   const { path, event, head_branch: branch, head_sha: sha } = run ?? {};
   if (typeof path !== "string" || typeof event !== "string" || view.workflow === undefined) return true;
-  const files = [view.workflow, view.public?.workflow, view.deployment?.staging.workflow, view.deployment?.production.workflow];
+  const files = [view.workflow, view.public?.workflow, view.deployment?.staging.workflow, view.deployment?.production.workflow, view.deployment?.promoteBlocked && CI_WORKFLOW];
   // GitHub may add the ref the file is from, as in `.github/workflows/release.yml@refs/heads/main`.
   if (files.some((file) => file && `${path}@`.startsWith(`.github/workflows/${file}@`))) return true;
   if (event !== "push") return false;

@@ -103,6 +103,9 @@ export function deployedRunSha(r: WorkflowRun, environment: Environment): string
   return sha && FULL_SHA.test(sha) ? sha : null;
 }
 
+/** Whether a run was started by Vercel announcing a deployment, of whichever project and environment. */
+export const announced = (r: WorkflowRun) => r.event === "repository_dispatch";
+
 /** One environment: the commit it runs, its newest deployment run, and how that run went. `deployed` says whether a successful one deployed anything. */
 export function environmentView(workflow: string | null, deployedSha: string | null, latest: { run: WorkflowRun; sha: string; deployed: boolean } | null, repository: string) {
   let badge = { label: "No deployment yet", tone: "neutral" as Tone };

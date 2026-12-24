@@ -615,14 +615,15 @@ try {
             await atRest();
             await page.screenshot({ path: `${out}/${engine}-${width}-rebuild.png` });
             await page.locator("#ask .actions button", { hasText: "Cancel" }).click();
-            // Hosted repositories: staging ahead of production offers its commit, and production on staging's commit offers nothing.
-            for (const [repository, offered] of [["acme-labs/site", 1], ["example-org/web", 0]]) {
+            // Hosted repositories: staging ahead of production offers its commit, production on staging's commit offers nothing, and a commit CI failed on says so.
+            for (const [repository, offered, blocked] of [["acme-labs/site", 1, 0], ["example-org/web", 0, 0], ["acme-labs/cli", 0, 1]]) {
               await page.goto(origin + "/releases?repository=" + repository);
               const deployment = page.locator("#d-deployment");
               await deployment.getByRole("heading", { name: "Deployment" }).waitFor();
               await deployment.getByRole("button", { name: "Deploy staging", exact: true }).and(page.locator(":enabled")).waitFor();
               const { staging } = (await h.call("GET", "/api/releases?repository=" + repository)).body.deployment;
               assert.equal(await deployment.getByRole("button", { name: `Promote ${staging.deployedSha.slice(0, 7)}`, exact: true }).count(), offered, `${engine} ${width} ${repository}: what staging runs is offered to production only while it is ahead`);
+              assert.equal(await deployment.getByText(`${staging.deployedSha.slice(0, 7)} can't be promoted: its CI did not pass`).count(), blocked, `${engine} ${width} ${repository}: a commit that cannot be promoted says why`);
               assert(await page.evaluate(() => (({ scrollWidth, clientWidth }) => scrollWidth <= clientWidth)(document.querySelector(".detail-pane"))), `${engine} ${width} ${repository}: the deployment section overflows its pane`);
               await deployment.scrollIntoViewIfNeeded();
               await page.screenshot({ path: `${out}/${engine}-${width}-deployment-${repository.split("/")[1]}.png` });

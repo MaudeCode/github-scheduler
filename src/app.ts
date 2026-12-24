@@ -3,11 +3,11 @@ import { readdirSync } from "node:fs";
 import { extname, join } from "node:path";
 import { Auth, SESSION_COOKIE, mintTokenSecret, type Identity, type Principal } from "./auth";
 import type { Config } from "./config";
-import { GitHubClient, GitHubError, LOG_LIMIT_BYTES, PROMOTE_WORKFLOW, STAGING_WORKFLOW, type ReleaseState, type TagRef, type WorkflowRun } from "./github";
+import { CI_WORKFLOW, GitHubClient, GitHubError, LOG_LIMIT_BYTES, PROMOTE_WORKFLOW, STAGING_WORKFLOW, type ReleaseState, type TagRef, type WorkflowRun } from "./github";
 import { Logger } from "./log";
 import { createMcp } from "./mcp";
 import { CALLBACK_PATH, Oidc } from "./oidc";
-import { DEPLOY_JOBS, OUTCOMES, deployedRunSha, environmentView, jobView, occurrenceViews, promotionRunTag, promotionView, rebuildRunTag, releaseAttempt, releaseRunTag, runView, scheduleView, scheduleViews, tokenView, webhookEventsView, webhookView, webhookWorks, type Environment, type Outcome, type WebhookCheck } from "./projection";
+import { DEPLOY_JOBS, OUTCOMES, announced, deployedRunSha, environmentView, jobView, occurrenceViews, promotionRunTag, promotionView, rebuildRunTag, releaseAttempt, releaseRunTag, runView, scheduleView, scheduleViews, tokenView, webhookEventsView, webhookView, webhookWorks, type Environment, type Outcome, type WebhookCheck } from "./projection";
 import { TIME_ZONES, occurrences, parseCron, runsCloserThan } from "./cron";
 import { CowtailNotifier } from "./notify";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
@@ -409,11 +409,13 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   const releaseRuns = (repository: string, workflow: string) => fromGitHub("the release's runs", () => github.listRuns(repository, { workflow, event: "workflow_dispatch", limit: 100 }));
 
   /**
-   * An environment's runs on the default branch, newest first, started by CI's success or by dispatch. No other event
-   * counts: a fork's pull request from its own "main" also runs on "main", with a workflow file and title of its making.
+   * An environment's runs on the default branch, newest first, started by CI's success or by dispatch, and staging's
+   * also by Vercel announcing a deployment (`repository_dispatch`). GitHub runs that event from the default branch's own
+   * workflow file, and sending it needs write access. No other event counts: a fork's pull request from its own "main"
+   * also runs on "main", with a workflow file and title of its making.
    */
   // ponytail: the newest 100, so promoting a commit that staging deployed before those means deploying it there again.
-  const deploymentRuns = async (repository: string, workflow: string, branch: string) => (await fromGitHub("the deployment runs", () => github.listRuns(repository, { workflow, branch, limit: 100 }))).filter((r) => r.event === "workflow_run" || r.event === "workflow_dispatch");
+  const deploymentRuns = async (repository: string, workflow: string, branch: string, environment: Environment) => (await fromGitHub("the deployment runs", () => github.listRuns(repository, { workflow, branch, limit: 100 }))).filter((r) => r.event === "workflow_run" || r.event === "workflow_dispatch" || (environment === "staging" && announced(r)));
 
   /** A run counts only when its deploying job succeeded: one without credentials skips that job and still ends "success". */
   async function didDeploy(repository: string, run: WorkflowRun, environment: Environment): Promise<boolean> {
@@ -434,18 +436,46 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     return null;
   }
 
+  /**
+   * An environment's newest run that was a deployment, or is going to be one. A run skipped as a whole, as staging's is
+   * for a commit whose CI failed, never was. Vercel announces every deployment of every project of the repository, and
+   * only a finished run whose job was not skipped tells that it was about staging.
+   */
+  async function latestDeployment(repository: string, runs: WorkflowRun[], environment: Environment) {
+    for (const run of runs) {
+      const sha = deployedRunSha(run, environment);
+      if (!sha || run.conclusion === "skipped" || (announced(run) && run.status !== "completed")) continue;
+      const deployed = await didDeploy(repository, run, environment);
+      if (announced(run) && run.conclusion === "success" && !deployed) continue;
+      return { run, sha, deployed };
+    }
+    return null;
+  }
+
+  /** Why CI keeps a commit from production: it needs a successful run on the default branch, as the promotion workflow checks too. Null when it has one. */
+  async function ciBlock(repository: string, sha: string, branch: string) {
+    // A pull request from a fork's own "main" runs on "main" as well.
+    const runs = (await fromGitHub("the commit's CI", () => github.listRuns(repository, { workflow: CI_WORKFLOW, branch, sha, limit: 100 }).catch((err) => {
+      if (err instanceof GitHubError && err.status === 404) return []; // no such workflow
+      throw err;
+    }))).filter((r) => r.event !== "pull_request");
+    if (runs.some((r) => r.conclusion === "success")) return null;
+    const [ci, why] = runs.some((r) => r.status !== "completed") ? (["running", "its CI is still running"] as const) : runs.length ? (["failed", "its CI did not pass"] as const) : (["missing", "CI has not run on it"] as const);
+    return { ci, reason: `${sha.slice(0, 7)} can't be promoted: ${why}` };
+  }
+
   /** What runs where, for a repository with a staging or promotion workflow. */
-  async function deploymentView(repository: string, state: { stagingWorkflow: string | null; promoteWorkflow: string | null }, runs: Record<Environment, WorkflowRun[]>) {
+  async function deploymentView(repository: string, state: Pick<ReleaseState, "stagingWorkflow" | "promoteWorkflow" | "defaultBranch">, runs: Record<Environment, WorkflowRun[]>) {
     const side = async (environment: Environment, workflow: string | null) => {
-      // A run skipped as a whole, as staging's is for a commit whose CI failed, was never a deployment.
-      const run = runs[environment].find((r) => deployedRunSha(r, environment) && r.conclusion !== "skipped");
-      const [sha, ran] = await Promise.all([deployedCommit(repository, runs[environment], environment), run ? didDeploy(repository, run, environment) : false]);
-      return environmentView(workflow, sha, run ? { run, sha: deployedRunSha(run, environment)!, deployed: ran } : null, repository);
+      const [sha, latest] = await Promise.all([deployedCommit(repository, runs[environment], environment), latestDeployment(repository, runs[environment], environment)]);
+      return environmentView(workflow, sha, latest, repository);
     };
     const [staging, production] = await Promise.all([side("staging", state.stagingWorkflow), side("production", state.promoteWorkflow)]);
     const aheadOfProduction = staging.deployedSha !== null && staging.deployedSha !== production.deployedSha;
     const promoting = runs.production.some((r) => r.status !== "completed" && deployedRunSha(r, "production"));
-    return { staging, production, aheadOfProduction, canPromote: state.promoteWorkflow !== null && aheadOfProduction && !promoting };
+    const promotable = state.promoteWorkflow !== null && aheadOfProduction && !promoting;
+    const promoteBlocked = promotable ? await ciBlock(repository, staging.deployedSha!, state.defaultBranch) : null;
+    return { staging, production, aheadOfProduction, canPromote: promotable && !promoteBlocked, promoteBlocked };
   }
 
   async function compareRelease(repository: string, state: Omit<ReleaseState, "tags">, latest: string | null, base: string | null) {
@@ -475,8 +505,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         : latest ? fromGitHub("the release's runs", () => github.listRuns(repository, { branch: latest, event: "push", limit: 10 })) : [],
       Promise.resolve(tagged).then((t) => t && madeAt(repository, latest!, t.at)),
       state.publicWorkflow ? releaseRuns(repository, state.publicWorkflow) : [],
-      state.stagingWorkflow ? deploymentRuns(repository, state.stagingWorkflow, state.defaultBranch) : [],
-      state.promoteWorkflow ? deploymentRuns(repository, state.promoteWorkflow, state.defaultBranch) : [],
+      state.stagingWorkflow ? deploymentRuns(repository, state.stagingWorkflow, state.defaultBranch, "staging") : [],
+      state.promoteWorkflow ? deploymentRuns(repository, state.promoteWorkflow, state.defaultBranch, "production") : [],
     ]);
     const attempt = state.workflow ? releaseAttempt(runs, latest, repository, now()) : null;
     const builds = stable ? runs.filter((r) => rebuildRunTag(r) === stable) : null;
@@ -512,7 +542,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       // What staging and production run, when the repository has a workflow for either.
       deployment: state.stagingWorkflow || state.promoteWorkflow ? await deploymentView(repository, state, { staging, production }) : null,
     };
-    const active = [...runs, ...promotions, ...staging, ...production].some((r) => r.status !== "completed");
+    const active = [...runs, ...promotions, ...staging, ...production].some((r) => r.status !== "completed") || view.deployment?.promoteBlocked?.ci === "running";
     // A successful tag-last run can precede its tag in GitHub's list, and no delivery says when the tag appears.
     return { ...view, active, settling: attempt?.run.conclusion === "success" };
   }
@@ -684,7 +714,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     const workflow = environment === "staging" ? state.stagingWorkflow : state.promoteWorkflow;
     const name = DEPLOY_JOBS[environment];
     if (!workflow) throw new HttpError(422, { error: `${repository} has no ${name} workflow (.github/workflows/${environment === "staging" ? STAGING_WORKFLOW : PROMOTE_WORKFLOW} taking a sha)` });
-    const staged = environment === "production" && state.stagingWorkflow ? await deploymentRuns(repository, state.stagingWorkflow, state.defaultBranch) : [];
+    const staged = environment === "production" && state.stagingWorkflow ? await deploymentRuns(repository, state.stagingWorkflow, state.defaultBranch, "staging") : [];
     const sha = asked ?? (environment === "staging" ? state.head.sha : await deployedCommit(repository, staged, "staging"));
     if (!sha) throw new HttpError(409, { error: `Staging has not deployed any commit of ${repository}` });
     const short = sha.slice(0, 7);
@@ -695,6 +725,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     if (environment === "production") {
       const onStaging = await Promise.all(staged.filter((r) => deployedRunSha(r, "staging") === sha).map((r) => didDeploy(repository, r, "staging")));
       if (!onStaging.includes(true)) throw new HttpError(409, { error: `Staging has not deployed ${short}. Deploy it there first.` });
+      const blocked = await ciBlock(repository, sha, state.defaultBranch);
+      if (blocked) throw new HttpError(409, { error: blocked.reason });
     }
     const started = await dispatchOnce({
       repository,
@@ -705,7 +737,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       label: short,
       inputs: { sha },
       sha,
-      list: () => deploymentRuns(repository, workflow, state.defaultBranch),
+      // An announced run only records what Vercel deployed, or skips, so it never stands in for a start.
+      list: async () => (await deploymentRuns(repository, workflow, state.defaultBranch, environment)).filter((r) => !announced(r)),
       runTag: (r) => (environment === "staging" ? deployedRunSha(r, environment) : deployedRunSha(r, environment) && environment),
       standing: (runs) => runs.find((r) => r.status !== "completed"),
       what: `the ${name} workflow`,

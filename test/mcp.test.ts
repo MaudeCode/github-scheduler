@@ -187,6 +187,7 @@ describe("the current protocol", () => {
     expect(await deployment()).toMatchObject({ staging: { deployedSha: null }, canPromote: false });
     const { sha, run } = (await tool(client, "deploy_staging", { repository: REPOS[0] })).json().deployment;
     h.fake.completeRun(run.id);
+    h.fake.ranCi(REPOS[0], sha);
     expect(await deployment()).toMatchObject({ staging: { deployedSha: sha }, canPromote: true });
     expect((await tool(client, "promote_release", { repository: REPOS[0] })).json().deployment).toMatchObject({ environment: "production", sha });
     expect(await deployment()).toMatchObject({ production: { latestRun: { title: `Promote Production ${sha}`, active: true } }, canPromote: false });

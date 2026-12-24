@@ -195,6 +195,7 @@ test("an open page is told once per re-read, when the new copy is there to read"
 test("an answer read before a start on GitHub is not given after it", async () => {
   await listed();
   const head = h.fake.head(repository).sha;
+  h.fake.ranCi(repository, head);
   h.fake.addRun({ repository, workflow: "deploy-staging.yml", event: "workflow_run", ref: "main", inputs: { sha: head }, status: "completed", conclusion: "success", createdAt: h.clock.now() });
   const starts: [string, object, (view: any) => unknown][] = [
     ["/api/releases/public", { tag: "v1.0.0" }, (v) => v.public.runs[0]?.run.id],
