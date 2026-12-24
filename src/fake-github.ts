@@ -432,6 +432,7 @@ export class FakeGitHub {
     return {
       id: run.id,
       name: workflow?.name ?? run.workflow,
+      path: workflow?.path ?? `.github/workflows/${run.workflow}`,
       display_title: this.runName(run) ?? `${workflow?.name ?? run.workflow} on ${run.ref}`,
       url: `${this.url}/repos/${run.repository}/actions/runs/${run.id}`,
       html_url: `${this.web}/${run.repository}/actions/runs/${run.id}`,
@@ -444,6 +445,11 @@ export class FakeGitHub {
       created_at: new Date(run.createdAt).toISOString(),
       updated_at: new Date(run.createdAt + (run.status === "completed" ? 60_000 : 0)).toISOString(),
     };
+  }
+
+  /** What GitHub's webhook sends when a run, or its first job, changes. */
+  webhookPayload(event: "workflow_run" | "workflow_job", run: FakeRun) {
+    return { repository: { full_name: run.repository }, [event]: event === "workflow_run" ? this.view(run) : this.job(run) };
   }
 
   /** A run's one job, ID `run.id * 10 + 1`, with steps that follow the run: a failed run fails its middle step. */

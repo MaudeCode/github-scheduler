@@ -51,6 +51,7 @@ Done when `bun run check:web` passes with the new page in its output and you hav
 
 - Routes live in `api()` in `src/app.ts`. A route an API token may call is listed in `TOKEN_ROUTES`; a route for the operator alone calls `operatorOnly()`. A route about one repository starts with `repositoryFor(principal, permission, url)`.
 - GitHub is reached only through `GitHubClient` (`src/github.ts`), and its failures become responses through `fromGitHub()`.
+- What a webhook delivery makes out of date is decided by `madeStale` in `src/webhook.ts`, and nowhere else.
 - Validation of request bodies lives in `src/validation.ts`; presentation state in `src/projection.ts`; SQL in `src/store.ts`, with schema changes appended to `MIGRATIONS`.
 - An MCP tool is a row in `TOOLS` (`src/mcp.ts`) naming its API route; it holds no logic.
 - A behaviour change comes with a test in `test/` that fails without it. `README.md` documents every route, permission, tool and setting, and changes in the same commit.

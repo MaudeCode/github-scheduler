@@ -301,8 +301,9 @@ function attempt(raw: Raw): AttemptRow {
 /** `seen` is the event stream's revision after what happened: an answer whose request arrived no earlier shows it already. */
 export type Change = { resource: string; repository?: string; id?: number; seen?: string };
 
-/** The answers about a repository that are saved: its newest runs, and its release view. */
-export type SavedKind = "runs" | "release";
+/** The answers about a repository that are saved: its newest runs, and its release view. A `Change` names them the same. */
+export const SAVED_KINDS = ["runs", "release"] as const;
+export type SavedKind = (typeof SAVED_KINDS)[number];
 /** How long a saved answer is given out before GitHub is asked again: while something in it runs, and otherwise. */
 const ACTIVE_ANSWER_MS = 10_000;
 const IDLE_ANSWER_MS = 60_000;
@@ -488,14 +489,14 @@ export class Store {
   }
 
   /**
-   * Something happened in a repository: its saved answers need reading again, and so does its release view if it is on
-   * the Releases page and has none yet. The mark is later than any read that has started, so only one after it clears it.
+   * Something happened in a repository: these of its saved answers need reading again, and so does its release view if
+   * it is on the Releases page and has none yet. The mark is later than any read that has started, so only one after it clears it.
    */
-  markSaved(source: string, repository: string, now: number): void {
+  markSaved(source: string, kinds: SavedKind[], repository: string, now: number): void {
     this.locked(() => {
-      this.db.query(`INSERT INTO page_snapshots (kind, repository, source, answer)
+      if (kinds.includes("release")) this.db.query(`INSERT INTO page_snapshots (kind, repository, source, answer)
         SELECT 'release', repository, ?, ? FROM release_repositories WHERE repository = ? ON CONFLICT DO NOTHING`).run(source, UNREAD, repository);
-      this.db.query("UPDATE page_snapshots SET marked_at = MAX(?, checked_at, marked_at + 1) WHERE repository = ?").run(now, repository);
+      this.db.query("UPDATE page_snapshots SET marked_at = MAX(?, checked_at, marked_at + 1) WHERE repository = ? AND kind IN (SELECT value FROM json_each(?))").run(now, repository, JSON.stringify(kinds));
     });
   }
 
@@ -525,6 +526,12 @@ export class Store {
     this.db.query(`INSERT INTO page_snapshots (kind, repository, source, answer) VALUES ('runs', '', ?, ?)
       ON CONFLICT (kind, repository) DO UPDATE SET source = excluded.source, answer = excluded.answer
       WHERE source <> excluded.source OR answer <> excluded.answer`).run(source, JSON.stringify(repositories));
+  }
+
+  /** A repository's saved release view, however old; null without one. */
+  savedRelease(source: string, repository: string): unknown {
+    const row = this.db.query("SELECT answer FROM page_snapshots WHERE kind = 'release' AND repository = ? AND source = ?").get(repository, source) as { answer: string } | null;
+    return row && JSON.parse(row.answer);
   }
 
   /** The Releases page's repositories and the saved view of each that has one, however old. */

@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { DEPLOY_STAGING, PROMOTE_PRODUCTION, TAG_LAST_RELEASE, TESTFLIGHT_PUBLIC, type FakeRun, type FakeWorkflow } from "../src/fake-github";
 import { deliver as sendDelivery, OPERATOR_TOKEN, REPOS, harness, type Harness } from "./harness";
 
 let h: Harness;
@@ -11,20 +12,117 @@ afterEach(async () => {
 
 const deliver = (secret: string, event: string, payload: unknown) => sendDelivery(h, secret, event, payload);
 
-test("scoped webhook changes identify the affected run, not its job", async () => {
+const repository = REPOS[0];
+/** How often GitHub was asked for a repository's release view, which starts with its default branch's head, and for its run list. */
+const reads = () => ({
+  release: h.fake.requests.filter((r) => r === `GET /repos/${repository}/commits/main`).length,
+  runs: h.fake.requests.filter((r) => r === `GET /repos/${repository}/actions/runs`).length,
+});
+
+/** v1.0.0 on the Releases page, its view and the run list read and saved. Returns what a delivery about a run has read again. */
+async function saved(workflows: FakeWorkflow[]) {
   h = harness();
+  h.fake.setRefs(repository, { defaultBranch: "main", branches: ["main"], tags: ["v1.0.0"] });
+  h.fake.setWorkflows(repository, workflows);
+  await h.call("POST", "/api/release-repositories", { repository });
   const { secret } = (await h.call("POST", "/api/webhook")).body;
-  const stream = await h.app.fetch(new Request("http://scheduler.test/api/events?scoped=1", { headers: { authorization: `Bearer ${OPERATOR_TOKEN}` } }));
-  reader = stream.body!.getReader();
+  for (const path of ["/api/releases", "/api/runs"]) await h.call("GET", `${path}?repository=${repository}`);
+  const send = (event: "workflow_run" | "workflow_job", run: Partial<FakeRun>, fields: object = {}) => {
+    const payload: any = h.fake.webhookPayload(event, { id: 42, repository, workflow: "ci.yml", event: "pull_request", ref: "topic", inputs: {}, status: "in_progress", conclusion: null, createdAt: h.clock.now(), ...run });
+    Object.assign(payload[event], fields);
+    return deliver(secret, event, payload);
+  };
+  return { send, async reread(work: () => Promise<unknown>) {
+    const before = reads();
+    await work();
+    await h.app.drain();
+    const after = reads();
+    return { release: after.release - before.release, runs: after.runs - before.runs };
+  } };
+}
+
+test("deliveries about CI do not read the release again, and those about its jobs read nothing", async () => {
+  const { send, reread } = await saved([TAG_LAST_RELEASE]);
+  const thirty = (event: "workflow_run" | "workflow_job") => reread(async () => {
+    for (let id = 1; id <= 30; id++) expect((await send(event, { id })).status).toBe(204);
+  });
+  expect(await thirty("workflow_job")).toEqual({ release: 0, runs: 0 });
+  expect(await thirty("workflow_run")).toEqual({ release: 0, runs: 1 });
+});
+
+test.each([
+  ["by tag", []],
+  ["tag last", [TAG_LAST_RELEASE]],
+  ["by tag with deployments", [DEPLOY_STAGING, PROMOTE_PRODUCTION, TESTFLIGHT_PUBLIC]],
+  ["tag last with deployments", [TAG_LAST_RELEASE, DEPLOY_STAGING, PROMOTE_PRODUCTION, TESTFLIGHT_PUBLIC]],
+])("a repository releasing %s has its release read again for each run that can change it, and no other", async (_, workflows) => {
+  const { send, reread } = await saved(workflows);
+  const tagLast = workflows.includes(TAG_LAST_RELEASE);
+  const deploys = workflows.includes(DEPLOY_STAGING);
+  const dispatched = (workflow: string) => ({ workflow, event: "workflow_dispatch", ref: "main" });
+  const push = { event: "push", ref: "main", sha: h.fake.head(repository).sha };
+  const cases: [string, boolean, Partial<FakeRun>, object?][] = [
+    ["release workflow", tagLast, dispatched("release.yml")],
+    ["make-public workflow", deploys, dispatched("testflight-public.yml")],
+    ["staging workflow", deploys, dispatched("deploy-staging.yml")],
+    ["promotion workflow", deploys, dispatched("promote-production.yml")],
+    ["path with a ref", deploys, {}, { path: ".github/workflows/deploy-staging.yml@refs/heads/main" }],
+    ["file whose name only starts the same", false, {}, { path: ".github/workflows/deploy-staging.yml.yml" }],
+    ["CI of a version's tag", !tagLast, { event: "push", ref: "v1.1.0" }],
+    ["CI of another tag or branch", false, { event: "push", ref: "topic" }],
+    ["CI of the saved head", false, push],
+    ["CI of a new head", true, { ...push, sha: "f".repeat(40) }],
+    ["pull request from a branch called main", false, { ref: "main" }],
+    ["no path", true, {}, { path: undefined }],
+    ["no event", true, {}, { event: undefined }],
+    ["push of no branch", true, { event: "push" }, { head_branch: undefined }],
+    ["push of no commit", true, push, { head_sha: undefined }],
+  ];
+  for (const [what, relevant, run, fields] of cases) expect([what, (await reread(() => send("workflow_run", run, fields))).release]).toEqual([what, relevant ? 1 : 0]);
+});
+
+test("any delivery has a listed repository's release read when none is saved yet", async () => {
+  const { send, reread } = await saved([TAG_LAST_RELEASE]);
+  await h.call("DELETE", `/api/release-repositories?repository=${repository}`);
+  await h.call("POST", "/api/release-repositories", { repository });
+  expect(await reread(() => send("workflow_job", {}))).toEqual({ release: 1, runs: 0 });
+  expect(await reread(() => send("workflow_job", {}))).toEqual({ release: 0, runs: 0 });
+});
+
+/** Follow the changes an operator's page is told of. */
+async function listen() {
+  reader = (await h.app.fetch(new Request("http://scheduler.test/api/events?scoped=1", { headers: { authorization: `Bearer ${OPERATOR_TOKEN}` } }))).body!.getReader();
   await reader.read();
-  await deliver(secret, "workflow_job", { repository: { full_name: REPOS[0] }, workflow_job: { id: 101, run_id: 42 } });
+}
+const heard = async () => JSON.parse(new TextDecoder().decode((await reader!.read()).value).split("data: ")[1]!).changes.map(({ seen: _, ...change }: { seen?: string }) => change);
+
+test("open pages are told of a release read again after a restart, though no delivery follows", async () => {
+  const { send } = await saved([TAG_LAST_RELEASE]);
+  await send("workflow_run", { workflow: "release.yml" });
+  h.app.close();
+  h.restart();
+  await listen();
+  await h.tick();
   await h.app.drain();
-  await reader.read(); // the delivery itself; the runs follow once they can be read
-  const frame = new TextDecoder().decode((await reader.read()).value);
-  expect(JSON.parse(frame.split("data: ")[1]!).changes).toMatchObject([{ resource: "runs", repository: REPOS[0], id: 42 }]);
+  expect((await heard()).toSorted((a: { resource: string }, b: { resource: string }) => a.resource.localeCompare(b.resource))).toEqual([{ resource: "release", repository }, { resource: "runs", repository }]);
+});
+
+test("open pages are told of the run a job is in, of the run list for a run, and of the release for its own", async () => {
+  const { send } = await saved([TAG_LAST_RELEASE]);
+  await listen();
+  const told = async (event: "workflow_run" | "workflow_job", run: Partial<FakeRun>) => {
+    await send(event, run);
+    await h.app.drain();
+    await heard(); // the delivery itself; the rest follows once it can be read
+    return heard();
+  };
+  expect(await told("workflow_job", {})).toEqual([{ resource: "run", repository, id: 42 }]);
+  expect(await told("workflow_run", {})).toEqual([{ resource: "runs", repository, id: 42 }]);
+  expect(await told("workflow_run", { workflow: "release.yml" })).toEqual([{ resource: "runs", repository, id: 42 }, { resource: "release", repository }]);
 });
 
 const job = { action: "in_progress", repository: { full_name: REPOS[0] }, workflow_job: { id: 1, status: "in_progress" } };
+const started = { action: "in_progress", repository: job.repository, workflow_run: { id: 1, status: "in_progress" } };
 
 test("a signed delivery is recorded, refreshes the all-repositories run list at once, and tells open pages", async () => {
   h = harness();
@@ -38,10 +136,10 @@ test("a signed delivery is recorded, refreshes the all-repositories run list at 
   h.fake.addRun({ repository: REPOS[0], workflow: "ci.yml", event: "push", ref: "main", status: "in_progress", conclusion: null, createdAt: h.clock.now() });
   expect((await h.call("GET", "/api/runs")).body.runs).toHaveLength(0);
 
-  expect((await deliver(secret, "workflow_job", job)).status).toBe(204);
+  expect((await deliver(secret, "workflow_run", started)).status).toBe(204);
   expect((await h.call("GET", "/api/runs")).body.runs).toHaveLength(1);
   expect(new TextDecoder().decode((await reader.read()).value)).toStartWith("event: change\n");
-  expect((await h.call("GET", "/api/webhook")).body).toMatchObject({ badge: { label: "Receiving" }, delivery: { at: new Date(h.clock.now()).toISOString(), event: "workflow_job", repository: REPOS[0] } });
+  expect((await h.call("GET", "/api/webhook")).body).toMatchObject({ badge: { label: "Receiving" }, delivery: { at: new Date(h.clock.now()).toISOString(), event: "workflow_run", repository: REPOS[0] } });
 });
 
 test("a webhook supersedes any run list captured before its delivery", async () => {
@@ -52,7 +150,7 @@ test("a webhook supersedes any run list captured before its delivery", async () 
   try {
     await hold.captured;
     h.fake.addRun({ repository: REPOS[0], workflow: "ci.yml", event: "push", ref: "main", status: "in_progress", conclusion: null, createdAt: h.clock.now() });
-    expect((await deliver(secret, "workflow_job", job)).status).toBe(204);
+    expect((await deliver(secret, "workflow_run", started)).status).toBe(204);
     expect((await h.call("GET", "/api/runs")).body.runs).toHaveLength(1);
   } finally {
     hold.release();

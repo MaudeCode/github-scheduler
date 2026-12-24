@@ -186,7 +186,9 @@ test("an open page is told once per re-read, when the new copy is there to read"
     told.push(...frames.map((frame) => JSON.parse(frame.split("data: ")[1]!).changes));
   }
   const about = told.filter((changes) => changes.some((c) => c.resource === "runs"));
-  expect(about).toMatchObject([runs.map(({ id }) => ({ resource: "runs", repository, id }))]);
+  const [first, second] = runs.map(({ id }) => ({ resource: "runs", repository, id }));
+  // These deliveries name no workflow file, so they may be about the release too.
+  expect(about).toMatchObject([[first, { resource: "release", repository }, second]]);
   expect(await asked(async () => expect(ids(await get(RUNS))).toEqual(runs.map((r) => r.id).reverse()))).toEqual([]);
 });
 

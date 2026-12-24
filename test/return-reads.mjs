@@ -15,7 +15,7 @@ export async function checkReturnReads(signedIn, origin, h, schedule) {
   // Pages of one context share its clock, and this one's is stopped.
   const context = await /** @type {import("playwright-core").Browser} */ (signedIn.browser()).newContext({ storageState: await signedIn.storageState() });
   const delivery = (/** @type {string} */ repository, /** @type {number} */ run) =>
-    deliver(h, h.app.store.getWebhook()?.secret ?? "", "workflow_job", { repository: { full_name: repository }, workflow_job: { run_id: run } });
+    deliver(h, h.app.store.getWebhook()?.secret ?? "", "workflow_run", { repository: { full_name: repository }, workflow_run: { id: run } });
   const rename = (/** @type {number} */ n) => h.call("PUT", `/api/schedules/${schedule.id}`, { ...schedule, name: `Return ${n}` });
   const named = (/** @type {import("playwright-core").Page} */ tab, /** @type {number} */ n) => tab.locator("main").getByText(`Return ${n}`, { exact: true }).first();
   const added = /** @type {any[]} */ ([]);
@@ -46,6 +46,8 @@ export async function checkReturnReads(signedIn, origin, h, schedule) {
   /** Open a page, then hide it. The page's clock stands still, so none of its polls adds a read.
    * @param {(typeof views)[number]} view @param {(open: Opened) => Promise<void>} check */
   async function returning(view, check) {
+    // An earlier check's delivery is told of once its repository goes quiet, which would count as a change here.
+    await h.app.drain();
     const tab = await context.newPage();
     try {
       const now = Date.now();
