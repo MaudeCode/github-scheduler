@@ -52,6 +52,22 @@ describe("ambiguous dispatch outcomes", () => {
     expect((await h.history())[0].latestAttempt.run).toMatchObject({ id: 5150 });
   });
 
+  test("a rate limit on one installation leaves the runs of another followed", async () => {
+    const other = "other-org/tools";
+    h = await harness({ repositories: ["example-org/api", other] });
+    const limited = await h.createSchedule();
+    const followed = await h.createSchedule({ repository: other });
+    for (const { id } of [limited, followed]) await h.call("POST", `/api/schedules/${id}/trigger`);
+    for (const run of h.fake.runs) h.fake.completeRun(run.id);
+    h.clock.advance(2 * MINUTE);
+    h.fake.faults.dispatch.push({ kind: "status", status: 429, headers: { "retry-after": "3600" }, body: { message: "API rate limit exceeded" } });
+    await h.call("POST", `/api/schedules/${limited.id}/trigger`);
+    const before = h.fake.requests.length;
+    await h.tick();
+    expect((await h.history(followed.id))[0].latestAttempt.workflow.status).toBe("completed");
+    expect(h.fake.requests.slice(before).filter((r) => r.includes("example-org/api"))).toEqual([]);
+  });
+
   test("a sole run on another ref is not linked", async () => {
     h = await harness();
     await dispatchOnce({ kind: "hang" });

@@ -52,6 +52,7 @@ Done when `bun run check:web` passes with the new page in its output and you hav
 
 - Routes live in `api()` in `src/app.ts`. A route an API token may call is listed in `TOKEN_ROUTES`; a route for the operator alone calls `operatorOnly()`. A route about one repository starts with `repositoryFor(principal, permission, url)`.
 - GitHub is reached only through `GitHubClient` (`src/github.ts`), and its failures become responses through `fromGitHub()`.
+- **More than one copy may run on a Postgres database.** What one keeps in memory and another must know of goes in the change log as an entry with `by`, which `hear()` in `src/app.ts` acts on and pages never see.
 - What a webhook delivery makes out of date is decided by `madeStale` in `src/webhook.ts`, and nowhere else.
 - Validation of request bodies lives in `src/validation.ts`; presentation state in `src/projection.ts`; SQL in `src/store.ts`, with schema changes appended to `MIGRATIONS`.
 - **SQL is written once, for SQLite and Postgres.** Quote an alias with a capital in it (`AS "createdAt"`), name the table of a column read in `ON CONFLICT DO UPDATE`, and declare numbers `BIGINT`. What the two can't share goes in the `Database` object of `src/database.ts`, never in a branch in a query.

@@ -41,6 +41,11 @@ const CONTENTS_WRITE: Permissions = { contents: "write" };
 
 /** A repository the App is installed on, as GitHub spells it, and its installation. */
 type Installed = { id: number; fullName: string; installation: number };
+/** Those repositories by lower-case full name. `unlisted` is the rate limit that kept an installation's from being listed, so only those known before are here. */
+type InstalledList = { repositories: Map<string, Installed>; loadedAt: number; unlisted?: GitHubError };
+
+/** Stands for an installation where requests are made as the App itself, which GitHub limits apart. */
+const APP = 0;
 
 /** One of the App's webhook deliveries, as GitHub's list of them has it. */
 export type ListedDelivery = {
@@ -125,6 +130,8 @@ export type GitHubOptions = {
   tagSigner: TagSigner | null;
   /** Hears of each write to a repository once GitHub answered it or failed to: a tag, a dispatch. */
   onWrite(repository: string): Promise<void>;
+  /** Hears that GitHub refuses an installation's requests, or with 0 those of the App itself, until `endsAt`. */
+  onLimit(installation: number, endsAt: number): Promise<void>;
   timeoutMs: number;
   now: () => number;
   log: Logger;
@@ -175,12 +182,12 @@ export class GitHubClient {
   /** What each installation's newest answer said is left of its rate limit, and when (epoch ms) that starts over. */
   readonly remaining = new Map<number, { remaining: number; resetAt: number }>();
   private priorityStreak = 0;
-  private installed?: { repositories: Map<string, Installed>; loadedAt: number };
-  private loading?: Promise<Map<string, Installed>>;
+  private installed?: InstalledList;
+  private loading?: Promise<InstalledList>;
   /** Workflow and ref lists per repository, shared by concurrent callers. Failed loads are dropped. */
   private listings = new Map<string, { value: Promise<unknown>; loadedAt: number }>();
-  /** While GitHub reports a rate limit, calls are refused locally until this instant. */
-  private blockedUntil = 0;
+  /** While GitHub reports a rate limit for an installation, its calls are refused locally until this instant. */
+  private blockedUntil = new Map<number, number>();
 
   constructor(private opts: GitHubOptions) {
     this.key = createPrivateKey(opts.privateKey);
@@ -226,7 +233,8 @@ export class GitHubClient {
 
   /** `path` is relative to the API URL, or an absolute pagination URL on the same origin. */
   private async request(method: string, path: string, auth: string | Token, body?: unknown, etag?: string): Promise<Response> {
-    this.checkBlocked();
+    const limitedAs = typeof auth === "string" ? APP : auth.installation;
+    this.checkBlocked(limitedAs);
     if (this.activeRequests < MAX_CONCURRENT_REQUESTS) this.activeRequests++;
     else {
       const queue = this.dispatchContext.getStore() ? this.dispatchWaiters : this.requestWaiters;
@@ -235,7 +243,7 @@ export class GitHubClient {
     let answer: Answer | undefined;
     try {
       // A request ahead of this one can have hit the limit while this one was queued.
-      this.checkBlocked();
+      this.checkBlocked(limitedAs);
       answer = "failed"; // until GitHub says otherwise
       const url = path.startsWith("http") ? path : `${this.opts.apiUrl}${path}`;
       const res = await fetch(url, {
@@ -263,6 +271,8 @@ export class GitHubClient {
         const retryAt = this.rateLimit(res, message);
         if (retryAt !== null) {
           answer = "limited";
+          this.block(limitedAs, retryAt);
+          await this.opts.onLimit(limitedAs, retryAt);
           this.opts.log.warn("GitHub rate limit received", {
             method, path: new URL(url).pathname, status: res.status,
             requestId: res.headers.get("x-github-request-id"), remaining: res.headers.get("x-ratelimit-remaining"),
@@ -294,7 +304,12 @@ export class GitHubClient {
     }
   }
 
-  /** Rate-limit instant for a response, or null when it is not a rate limit. Also blocks further calls. */
+  /** Refuse an installation's requests until `endsAt`, as another copy may have learned it must. The latest such time stands. */
+  block(installation: number, endsAt: number): void {
+    this.blockedUntil.set(installation, Math.max(this.blockedUntil.get(installation) ?? 0, endsAt));
+  }
+
+  /** Rate-limit instant for a response, or null when it is not a rate limit. */
   private rateLimit(res: Response, message: string): number | null {
     const remaining = res.headers.get("x-ratelimit-remaining");
     const retryAfter = res.headers.get("retry-after");
@@ -304,9 +319,7 @@ export class GitHubClient {
     const now = this.opts.now();
     // Retry-After may also be a date, and a header can be malformed: an unreadable one falls back to the default wait.
     const stated = retryAfter ? now + Number(retryAfter) * 1000 : reset && remaining === "0" ? Number(reset) * 1000 : NaN;
-    const retryAt = Number.isFinite(new Date(stated).getTime()) ? stated : now + DEFAULT_RETRY_MS;
-    this.blockedUntil = Math.max(this.blockedUntil, retryAt);
-    return retryAt;
+    return Number.isFinite(new Date(stated).getTime()) ? Math.ceil(stated) : now + DEFAULT_RETRY_MS;
   }
 
   private async fail(res: Response, what: string): Promise<GitHubError> {
@@ -314,22 +327,24 @@ export class GitHubClient {
     return new GitHubError(`${what}: HTTP ${res.status} ${message}`.trim(), res.status);
   }
 
-  /** Whether a rate limit has every request refused here for now. */
-  get limited(): boolean {
-    return this.opts.now() < this.blockedUntil;
+  private isBlocked = (installation: number) => this.opts.now() < (this.blockedUntil.get(installation) ?? 0);
+
+  /** Whether a rate limit has requests about this repository, or without one any at all, refused here for now. */
+  limited(repository?: string): boolean {
+    if (repository === undefined) return [...this.blockedUntil.keys()].some(this.isBlocked);
+    const installation = this.installed?.repositories.get(repository.toLowerCase())?.installation;
+    return this.isBlocked(APP) || (installation !== undefined && this.isBlocked(installation));
   }
 
-  private checkBlocked(): void {
-    if (this.limited) {
-      throw new GitHubError(
-        `GitHub rate limit in effect until ${new Date(this.blockedUntil).toISOString()}`,
-        null,
-        this.blockedUntil,
-      );
-    }
+  private checkBlocked(installation: number): void {
+    if (!this.isBlocked(installation)) return;
+    const endsAt = this.blockedUntil.get(installation)!;
+    throw new GitHubError(`GitHub rate limit in effect until ${new Date(endsAt).toISOString()}`, null, endsAt);
   }
 
   private async accessToken(installation: number, body: unknown): Promise<{ token: string; expires_at: string }> {
+    // The App asks for it, but it would only serve requests that are refused.
+    this.checkBlocked(installation);
     const res = await this.request("POST", `/app/installations/${installation}/access_tokens`, this.appJwt(), body);
     if (!res.ok) {
       const error = await this.fail(res, "Installation token request failed");
@@ -387,9 +402,9 @@ export class GitHubClient {
     while (this.kept.size > KEPT_ANSWERS || this.keptBytes > KEPT_BYTES) drop(this.kept.keys().next().value!);
   }
 
-  /** Detach the reads in flight, whose answers can predate a change, so the next caller asks GitHub again. */
-  invalidateReads(repository: string): void {
-    const prefix = repository.toLowerCase() + "\n";
+  /** Detach the reads in flight about a repository, or all of them, whose answers can predate a change, so the next caller asks GitHub again. */
+  invalidateReads(repository?: string): void {
+    const prefix = repository === undefined ? "" : repository.toLowerCase() + "\n";
     for (const key of this.pendingReads.keys()) if (key.startsWith(prefix)) this.pendingReads.delete(key);
   }
 
@@ -457,19 +472,30 @@ export class GitHubClient {
     return { deliveries: at < 0 ? items : items.slice(0, at), newest: items[0]?.key ?? null, reached: at >= 0 ? "seen" : truncated ? "limit" : "end" };
   }
 
-  /** Every repository of every installation, keyed by lower-case full name. */
-  private async loadInstalled(): Promise<Map<string, Installed>> {
+  /** Every repository of every installation. */
+  private async loadInstalled(): Promise<InstalledList> {
     const repositories = new Map<string, Installed>();
+    let unlisted: GitHubError | undefined;
     const what = "Listing installed repositories failed";
     const { items: installations } = await this.paginate("/app/installations?per_page=100", this.appJwt(), (b) => b as { id: number; suspended_at?: string | null }[], what);
     // A suspended installation refuses tokens; its repositories are not schedulable until it is unsuspended.
     for (const { id } of installations.filter((i) => !i.suspended_at)) {
-      // Listing needs only metadata: this token cannot touch Actions.
-      const token = await this.installationToken(id, METADATA);
-      const { items: repos } = await this.paginate("/installation/repositories?per_page=100", token, (b) => (b as { repositories: { id: number; full_name: string }[] }).repositories, what);
-      for (const r of repos) repositories.set(r.full_name.toLowerCase(), { id: r.id, fullName: r.full_name, installation: id });
+      try {
+        // Listing needs only metadata: this token cannot touch Actions.
+        const token = await this.installationToken(id, METADATA);
+        const { items: repos } = await this.paginate("/installation/repositories?per_page=100", token, (b) => (b as { repositories: { id: number; full_name: string }[] }).repositories, what);
+        for (const r of repos) repositories.set(r.full_name.toLowerCase(), { id: r.id, fullName: r.full_name, installation: id });
+      } catch (err) {
+        // One installation's rate limit does not keep the others from being listed.
+        if (!(err instanceof GitHubError) || err.retryAt === undefined) throw err;
+        this.opts.log.warn(`${what}; using what was last known of one`, { installation: id, error: err });
+        unlisted = err;
+        for (const [name, r] of this.installed?.repositories ?? []) if (r.installation === id) repositories.set(name, r);
+      }
     }
-    return repositories;
+    const now = this.opts.now();
+    // A list that lacks some is read again once the limit is over.
+    return { repositories, loadedAt: unlisted ? Math.min(now, unlisted.retryAt! - INSTALLED_TTL_MS) : now, unlisted };
   }
 
   /** The list of installed repositories changed: the next caller reads it again, and a read in flight, which can predate that, is not kept. */
@@ -479,12 +505,12 @@ export class GitHubClient {
   }
 
   /** Read the list, shared by callers at the same moment, and keep it unless it was invalidated meanwhile. */
-  private refreshInstalled(): Promise<Map<string, Installed>> {
+  private refreshInstalled(): Promise<InstalledList> {
     if (this.loading) return this.loading;
     const loading = this.loadInstalled()
-      .then((repositories) => {
-        if (this.loading === loading) this.installed = { repositories, loadedAt: this.opts.now() };
-        return repositories;
+      .then((list) => {
+        if (this.loading === loading) this.installed = list;
+        return list;
       })
       .finally(() => {
         if (this.loading === loading) this.loading = undefined;
@@ -496,31 +522,38 @@ export class GitHubClient {
    * Installed repositories, cached for an hour or until GitHub reports a change. A failed refresh keeps the last good
    * list; with no list ever loaded, the error propagates.
    */
-  private async installedMap(refresh = false): Promise<Map<string, Installed>> {
-    if (this.installed && !refresh && this.opts.now() - this.installed.loadedAt < INSTALLED_TTL_MS) return this.installed.repositories;
+  private async installedList(refresh = false): Promise<InstalledList> {
+    if (this.installed && !refresh && this.opts.now() - this.installed.loadedAt < INSTALLED_TTL_MS) return this.installed;
     try {
       return await this.refreshInstalled();
     } catch (err) {
       if (!this.installed) throw err;
       this.opts.log.warn("Refreshing installed repositories failed; using the last list", { error: err });
-      return this.installed.repositories;
+      return this.installed;
     }
   }
 
-  /** The installed repository by name (case-insensitive), refreshing once on a miss. Null when not installed. */
+  /** The installed repository by name (case-insensitive), refreshing once on a miss. Null when not installed, and the rate limit when that is why it can't be told. */
   private async resolve(repository: string): Promise<Installed | null> {
-    const key = repository.toLowerCase();
-    return (await this.installedMap()).get(key) ?? (await this.installedMap(true)).get(key) ?? null;
+    for (const refresh of [false, true]) {
+      const { repositories, unlisted } = await this.installedList(refresh);
+      const found = repositories.get(repository.toLowerCase());
+      if (found) return found;
+      if (unlisted && this.opts.now() < unlisted.retryAt!) throw unlisted;
+    }
+    return null;
   }
 
   /** Repositories the App is installed on, as GitHub spells them. */
   async installedRepositories(): Promise<string[]> {
-    return [...(await this.installedMap()).values()].map((r) => r.fullName).sort((a, b) => a.localeCompare(b));
+    const { repositories, unlisted } = await this.installedList();
+    if (unlisted && !repositories.size) throw unlisted;
+    return [...repositories.values()].map((r) => r.fullName).sort((a, b) => a.localeCompare(b));
   }
 
   /** The installed repository GitHub knows by this ID, or null. */
   async repositoryById(id: number): Promise<string | null> {
-    return [...(await this.installedMap()).values()].find((r) => r.id === id)?.fullName ?? null;
+    return [...(await this.installedList()).repositories.values()].find((r) => r.id === id)?.fullName ?? null;
   }
 
   /** GitHub's spelling of an installed repository, or null when the App is not installed on it. */
@@ -546,7 +579,7 @@ export class GitHubClient {
       path = `${repoPath(target)}/actions/workflows/${encodeURIComponent(req.workflow)}/dispatches`;
       token = await this.repositoryToken(target, DISPATCH);
       // A refresh above may have hit a rate limit while falling back to the cached list.
-      this.checkBlocked();
+      this.checkBlocked(target.installation);
     } catch (err) {
       // Nothing was sent to the dispatch endpoint.
       if (err instanceof GitHubError && err.retryAt !== undefined) {

@@ -214,8 +214,8 @@ export class Scheduler {
     const now = this.now();
     for (const attempt of await this.store.unlinkedAttempts(now, RECONCILE_INTERVAL_MS, RECONCILE_MAX_CHECKS, BATCH)) {
       if (!(await this.store.leads())) return;
-      // A rate limit says nothing about this attempt or the next: stop, and spend none of their checks.
-      if ((await this.reconcile(attempt)) === "rate_limited") return;
+      // A rate limit says nothing about this attempt or its installation's others, and spends none of their checks.
+      if (!this.github.limited(attempt.request.repository)) await this.reconcile(attempt);
     }
   }
 
@@ -224,7 +224,7 @@ export class Scheduler {
    * unlinked workflow_dispatch run fits the attempt's time window; otherwise the attempt stays
    * as it is for the operator. Never dispatches.
    */
-  async reconcile(attempt: AttemptRow): Promise<boolean | "rate_limited"> {
+  async reconcile(attempt: AttemptRow): Promise<void> {
     const now = this.now();
     let runs;
     try {
@@ -232,9 +232,8 @@ export class Scheduler {
     } catch (err) {
       this.log.warn("Reconciliation lookup failed", { attemptId: attempt.id, error: err });
       // Only a lookup GitHub answered counts against the attempt's limited checks.
-      if (err instanceof GitHubError && err.retryAt !== undefined) return "rate_limited";
-      await this.store.recordReconcile(attempt.id, now);
-      return false;
+      if (!(err instanceof GitHubError) || err.retryAt === undefined) await this.store.recordReconcile(attempt.id, now);
+      return;
     }
     const linked = await this.store.linkedRunIds();
     const ref = attempt.request.ref.replace(/^refs\/(heads|tags)\//, "");
@@ -248,7 +247,6 @@ export class Scheduler {
     const run = candidates.length === 1 ? candidates[0]! : undefined;
     const linkedRun = await this.store.recordReconcile(attempt.id, now, run && { id: run.id, url: run.url, htmlUrl: run.htmlUrl });
     this.log.info("Reconciled dispatch attempt", { attemptId: attempt.id, candidates: candidates.length, runId: linkedRun ? run!.id : null });
-    return linkedRun;
   }
 
   private async pollRuns(): Promise<void> {
@@ -281,20 +279,22 @@ export class Scheduler {
   }
 
   /**
-   * Only GitHub's current run status can complete a workflow. Null records a check that found none. False stops a batch,
-   * on throttling or when polling is no longer this copy's: what it then read is older than what the next one records.
+   * Only GitHub's current run status can complete a workflow. Null records a check that found none. Nothing is asked, or
+   * recorded, of a repository under a rate limit. False when polling is no longer this copy's: what it then read is
+   * older than what the next one records.
    */
   private async check(repository: string, target: number | (() => Promise<WorkflowRun | null>), polled: boolean, subject: Record<string, number>, record: (run: WorkflowRun | null) => Promise<void>): Promise<boolean> {
     const stands = async () => !polled || (await this.store.leads());
     const keep = (run: WorkflowRun | null) => this.store.locked(async () => (await stands()) && (await record(run), true));
     if (!(await stands())) return false;
+    if (this.github.limited(repository)) return true;
     let run;
     try {
       run = typeof target === "number" ? await this.github.getRun(repository, target) : await target();
     } catch (err) {
       const kept = await keep(null);
       this.log.warn("Workflow status check failed", { ...subject, error: err });
-      return kept && !(err instanceof GitHubError && err.retryAt !== undefined);
+      return kept;
     }
     return keep(run);
   }
