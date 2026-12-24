@@ -1660,6 +1660,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   async function fetch(req: Request): Promise<Response> {
     const started = performance.now();
     const path = new URL(req.url).pathname;
+    const arrivedAt = revision;
     const res = await respond(req);
     // Anything a signed-in browser asks for keeps its session going: a page, or the requests an open page makes.
     // Not when this response already sets the session (signing in or out), which must stand.
@@ -1669,6 +1670,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     }
     for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.headers.set(k, v);
     res.headers.set("Content-Security-Policy", CONTENT_SECURITY_POLICY);
+    // The answer is at least this new, so a page can tell whether it has seen what the event stream announces.
+    if (req.method === "GET" && path.startsWith("/api/") && res.status !== 401) res.headers.set("X-Scheduler-Revision", arrivedAt);
     if (path !== "/healthz" && path !== "/readyz") {
       log.info("request", { method: req.method, path, status: res.status, ms: Math.round(performance.now() - started) });
     }

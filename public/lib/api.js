@@ -13,11 +13,14 @@ import { notify } from "../ui/notify.js";
 export async function api(method, path, body, obsolete) {
   const lifetime = departure.signal;
   const signal = method === "GET" && obsolete ? AbortSignal.any([lifetime, obsolete]) : lifetime;
+  const read = method === "GET" ? reading : null;
   try {
-    const result = await request(method, path, body, signal);
+    const result = await request(method, path, body, signal, read);
     return signal.aborted ? cancelled() : result;
   } catch (err) {
     if (signal.aborted) return cancelled();
+    // Pages show some failures in place, so the load that asked may still succeed.
+    if (/** @type {any} */ (err).retryable !== false) read?.revisions.push("");
     throw err;
   }
 
@@ -27,9 +30,11 @@ export async function api(method, path, body, obsolete) {
   }
 }
 
-/** @param {string} method @param {string} path @param {unknown} body @param {AbortSignal} signal */
-async function request(method, path, body, signal) {
+/** @param {string} method @param {string} path @param {unknown} body @param {AbortSignal} signal @param {FullRead | null} read */
+async function request(method, path, body, signal, read) {
+  const answered = () => read?.revisions.push(res.headers.get("X-Scheduler-Revision") ?? "");
   const unavailable = (/** @type {string} */ why) => Object.assign(new Error(`GitHub Scheduler is unavailable (${why}), probably restarting. Try again in a moment.`), { retryable: method === "GET" });
+  /** @type {Response} */
   let res;
   try {
     res = await fetch(path, {
@@ -51,11 +56,18 @@ async function request(method, path, body, signal) {
     const data = await res.json().catch(() => null);
     if (!data && res.status >= 502) throw unavailable(`HTTP ${res.status}`);
     const retryable = method === "GET" && data?.retryable !== false && (res.status >= 500 || res.status === 408 || res.status === 429);
+    // A refusal that would only be repeated, such as a run that is gone, is an answer.
+    if (!retryable) answered();
     throw Object.assign(new Error(data?.error ?? `HTTP ${res.status}`), { data, retryable });
   }
+  answered();
   if (res.status === 204) return {};
   // A job log is the one plain-text answer.
-  return res.headers.get("content-type")?.startsWith("text/plain") ? res.text() : res.json();
+  if (res.headers.get("content-type")?.startsWith("text/plain")) return res.text();
+  const result = await res.json();
+  // GitHub did not answer for some repositories, so the list may be missing what changed.
+  if (result.unavailable?.length) read?.revisions.push("");
+  return result;
 }
 
 /** Reads for one selection share a lifetime, independently of writes and other panes. */
@@ -156,6 +168,20 @@ export function paintKept(paint, forget) {
 let revision = "";
 let pageName = "";
 
+/**
+ * The newest full read, and it again while it is in flight. Its revisions are those its requests arrived at, "" for one that failed and may yet succeed.
+ * @typedef {{ revisions: string[] }} FullRead
+ */
+let full = /** @type {FullRead | null} */ (null);
+let reading = /** @type {FullRead | null} */ (null);
+
+/** Whether everything a full read got is at least as new as `wanted`. A server process counts its own revisions, so those of two cannot be compared.
+ * @param {FullRead | null} read @param {string} wanted */
+function asNewAs(read, wanted) {
+  const [server, count] = wanted.split(":");
+  return Boolean(read?.revisions.length) && read?.revisions.every((r) => r.startsWith(`${server}:`) && Number(r.split(":")[1]) >= Number(count));
+}
+
 /** @param {Change} change */
 function relevant({ resource, repository }) {
   if (resource === "attempts" || resource === "schedules") return pageName === "schedules" || pageName === "history";
@@ -226,19 +252,23 @@ function listen() {
     const sync = JSON.parse(/** @type {MessageEvent} */ (event).data);
     updateReview(sync);
     const current = sync.revision;
-    synced = true;
-    if (current !== revision || refreshError) connection("Catching up…");
-    else if (!refreshing) connection("");
-    // A matching revision may have reached the stream while its HTTP read failed.
-    if (revision !== current) void refresh();
-    else {
-      const retry = () => {
-        if (events === stream && refreshError && !refreshing) void refresh();
-      };
-      if (refreshing) void refreshing.then(retry);
-      else retry();
-    }
+    const known = revision === current;
+    const read = full;
     revision = current;
+    synced = true;
+    const missed = () => !known && !asNewAs(read, current);
+    if (refreshError || missed()) connection("Catching up…");
+    else if (!refreshing) connection("");
+    // The read on return began before the stream connected, and may turn out to be as new. So may what it left loading in the pane.
+    void Promise.resolve(refreshing).then(async () => {
+      // A matching revision may have reached the stream while its HTTP read failed. A read that fails after this one is not retried here.
+      const failed = refreshError;
+      if (!failed && !known) await paneRead?.();
+      // A full read that began since then covers this.
+      if (events !== stream || full !== read || !(failed || missed())) return;
+      connection("Catching up…");
+      void refresh();
+    });
   });
   stream.addEventListener("change", (event) => {
     if (events !== stream) return;
@@ -285,6 +315,7 @@ addEventListener("pagehide", () => {
   departure.abort();
   // Fetches cut off on departure deliberately never resolve. A restored page needs a new refresh slot.
   refreshing = null;
+  reading = full = null;
   resuming = null;
   refreshAgain = false;
   queued.clear();
@@ -296,6 +327,8 @@ addEventListener("pageshow", () => {
 
 /** @type {(changes?: Change[]) => Promise<void>} */
 let loadPage;
+/** @type {(() => Promise<unknown> | undefined) | undefined} */
+let paneRead;
 
 let refreshing = /** @type {Promise<void> | null} */ (null);
 
@@ -314,6 +347,7 @@ export async function refresh(changes) {
     return;
   }
   const generation = departure;
+  if (!changes) reading = full = { revisions: [] };
   const pending = loadPage(changes).then(
     () => {
       if (generation.signal.aborted) return;
@@ -331,7 +365,7 @@ export async function refresh(changes) {
   refreshing = pending;
   await pending;
   if (pending !== refreshing) return;
-  refreshing = null;
+  refreshing = reading = null;
   if (refreshAgain || queued.size) {
     const next = refreshAgain ? undefined : [...queued.values()];
     refreshAgain = false;
@@ -364,6 +398,7 @@ export function start(load, review, detailRead) {
   onReview = review;
   review?.(Number(document.querySelector('.side nav a[href="/history"] .nav-count')?.textContent ?? 0));
   loadPage = load;
+  paneRead = detailRead;
   startRail(async () => {
     // Join an existing read and its queued full refresh before ending the native indicator.
     const previous = detailRead?.();
