@@ -1,7 +1,7 @@
 // @ts-check
 // Pick lists: the rows of a list pane, and their placeholders.
 import { runHref } from "../lib/format.js";
-import { agoEl, bone, durationEl, el, show, svgIcon, toneDot } from "./elements.js";
+import { agoEl, bone, durationEl, el, markEl, show, toneDot } from "./elements.js";
 
 const mounted = new WeakMap();
 
@@ -54,7 +54,7 @@ export function skeletonItems(n) {
  * @param {{ label: string, tone: string }} row.status the dot's tone, and what it means for screen readers and the tooltip
  * @param {string} row.name
  * @param {string} row.sub
- * @param {Node | string} [row.lead] the value at the end of the first line, such as a short time or a version
+ * @param {Node | string | (Node | string)[]} [row.lead] the value at the end of the first line, such as a short time or a version, with a warning about it before it
  * @param {string} [row.trail] the value at the end of the second line
  * @param {boolean} [row.off] the lead is not a live value (paused, no release)
  * @param {{ icon: string, label: string }} [row.mark] a setting in effect, as an accent icon after the name, such as an automatic patch release
@@ -66,18 +66,11 @@ export function pickItem({ status, name, sub, lead, trail = "", off = false, mar
   if (href) a.href = href;
   a.title = title ?? status.label;
   const nameEl = el("span", name, "name");
-  if (mark) {
-    const icon = el("span", undefined, "mark");
-    icon.title = mark.label;
-    const svg = svgIcon(mark.icon);
-    svg.classList.add("i");
-    icon.append(svg, el("span", mark.label, "sr-only"));
-    nameEl.append(icon);
-  }
+  if (mark) nameEl.append(markEl(mark.icon, mark.label));
   a.append(...toneDot(status), nameEl, el("span", sub, "sub"));
   if (lead !== undefined) {
     const strong = el("strong", undefined, off ? "lead off" : "lead");
-    strong.append(lead);
+    strong.append(...[lead].flat());
     a.append(strong);
   }
   if (trail) a.append(el("span", trail, "trail"));

@@ -23,7 +23,7 @@ if (config.fakeGitHub) {
 }
 
 const app = createApp({ config, log });
-if (fake) seedDemo(app.store, fake, Date.now());
+if (fake) seedDemo(app, fake, Date.now());
 const server = Bun.serve({ hostname: config.host, port: config.port, fetch: app.fetch, maxRequestBodySize: 1 << 20 });
 log.info("Listening", { version: config.version, url: `http://${config.host}:${server.port}`, database: config.dbPath });
 

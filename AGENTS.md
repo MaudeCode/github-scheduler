@@ -18,7 +18,7 @@ To look at the app, use the fake GitHub engine. It needs no credentials and reac
 bun run dev                # http://localhost:8080, token demo-operator-token, restarts on edits
 ```
 
-`bun run dev` serves the **demo world** (`FakeGitHub.demo()` in `src/fake-github.ts`): five repositories that between them hold every state the UI draws, with each GitHub answer delayed 250 ms so loading shows as it does in production. Set `FAKE_GITHUB_LATENCY_MS` to change the delay. Tests reach the same engine through `harness()` in `test/harness.ts` (`harness({ demo: true })` for the demo world). When a change needs GitHub to behave a new way, teach `FakeGitHub` that behaviour and its `seedDemo()` that state; a fixture built inside one test or script is a state the next change will not see.
+`bun run dev` serves the **demo world** (`FakeGitHub.demo()` in `src/fake-github.ts`): seven repositories that between them hold every state the UI draws, with each GitHub answer delayed 250 ms so loading shows as it does in production. Set `FAKE_GITHUB_LATENCY_MS` to change the delay. Tests reach the same engine through `harness()` in `test/harness.ts` (`harness({ demo: true })` for the demo world). When a change needs GitHub to behave a new way, teach `FakeGitHub` that behaviour and its `seedDemo()` that state; a fixture built inside one test or script is a state the next change will not see.
 
 **Slow is the default.** A page that looks right against an instant GitHub has not been looked at. Judge loading, empty and error states at the 250 ms delay.
 

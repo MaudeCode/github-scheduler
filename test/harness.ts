@@ -54,7 +54,7 @@ export function harness(opts: { start?: string; realTime?: boolean; repositories
     return app;
   };
   let app = start();
-  if (opts.demo) seedDemo(app.store, fake, now());
+  if (opts.demo) seedDemo(app, fake, now());
 
   async function call(method: string, path: string, body?: unknown, headers: Record<string, string> = {}) {
     const res = await app.fetch(

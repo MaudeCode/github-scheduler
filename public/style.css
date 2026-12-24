@@ -193,6 +193,9 @@ main { position: relative; min-width: 0; min-height: 0; overflow-y: auto; oversc
 .page-head { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: var(--space-1); min-height: var(--head); margin-bottom: var(--space-2); background: var(--bg); border-bottom: 1px solid var(--line); }
 .page-head h2 { margin-right: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .page-head > span:empty { display: none; }
+/* How old the answer on screen is. One line of a fixed height, and the only part of a bar that gives up room. */
+.checked { flex: 0 1 auto; align-self: center; min-width: 0; height: 18px; margin-right: var(--space-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-sm); line-height: 18px; color: var(--fg-muted); }
+.page-head h2:has(+ .checked) { flex: none; }
 /* Every icon in the bar is quiet but the primary one. */
 .page-head button.icon:not(.primary) { border-color: transparent; background: transparent; color: var(--fg-muted); }
 .page-head button.icon:not(.primary):hover { background: var(--bg-hover); color: var(--fg); }
@@ -204,7 +207,9 @@ main { position: relative; min-width: 0; min-height: 0; overflow-y: auto; oversc
 /* Notification: a popover at the bottom of the screen, over the page and any dialog, so nothing under it moves. */
 :is(#status, #live-status) { position: fixed; inset: auto 0 var(--space-5); margin: 0 auto; width: fit-content; max-width: min(560px, calc(100% - 2 * var(--space-4))); padding: var(--space-2) var(--space-3); border: 1px solid var(--line-strong); border-radius: var(--radius); background: var(--bg-raised); color: var(--fg); font-size: var(--text-sm); box-shadow: var(--shadow-pop); cursor: pointer; overflow-wrap: anywhere; }
 #live-status:popover-open { display: flex; align-items: center; gap: var(--space-1); z-index: 4; cursor: default; padding: 0 var(--space-1) 0 var(--space-3); }
-body:has(#status:popover-open) #live-status, dialog #live-status { inset-block: var(--space-2) auto; }
+/* Under the bar, whose line says how old the page is while it can't be refreshed. */
+body:has(#status:popover-open) #live-status { inset-block: calc(var(--head) + var(--space-2)) auto; }
+dialog #live-status, body:has(#status:popover-open) dialog #live-status { inset-block: var(--space-2) auto; }
 @media (max-width: 480px) { dialog #live-status { margin-right: 52px; } }
 #status:not(:popover-open) { display: none; }
 #status::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: var(--space-2); border-radius: 50%; background: var(--accent-text); vertical-align: 1px; }
@@ -248,7 +253,8 @@ main.split { display: grid; grid-template-columns: var(--list) minmax(0, 1fr); g
 .dot.live { width: 10px; height: 10px; margin: -1px; background: transparent; border: 2px solid color-mix(in srgb, var(--tone) 30%, transparent); border-top-color: var(--tone); animation: turn 900ms linear infinite; }
 @keyframes turn { to { rotate: 360deg; } }
 .pick-list .name { grid-column: 2; font-weight: 500; line-height: 20px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.pick-list .mark { margin-left: var(--space-2); color: var(--accent-text); }
+.pick-list .mark { margin-left: var(--space-2); color: var(--tone, var(--accent-text)); }
+.pick-list .lead .mark { margin: 0 var(--space-1) 0 0; }
 .pick-list .mark svg.i { width: 13px; height: 13px; vertical-align: -2px; }
 .pick-list .lead, .pick-list .ago { grid-column: 3; grid-row: 1; max-width: 16ch; overflow: hidden; text-overflow: ellipsis; font-size: var(--text-sm); color: var(--fg-muted); text-align: right; }
 .pick-list .lead { color: var(--fg); font-weight: 500; }
@@ -279,14 +285,15 @@ button.icon.active { color: var(--accent-text); background: var(--accent-soft); 
 .detail-pane.idle { display: flex; align-items: center; justify-content: center; color: var(--fg-faint); }
 /* The top of a detail pane: what is shown, and its actions, which stay on screen while the pane scrolls. */
 .detail-head { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: var(--space-3); min-height: var(--head); max-width: none !important; margin: 0 calc(-1 * var(--gutter)); padding: 0 var(--space-3) 0 var(--gutter); background: var(--bg); border-bottom: 1px solid var(--line); }
-.detail-title { order: 1; flex: 1; min-width: 0; padding: 6px 0; }
+.detail-title { order: 1; flex: 1; min-width: 35%; padding: 6px 0; }
 .detail-title h2, .detail-title .sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .detail-title .sub { margin-top: 0; }
 /* A badge leading the line sits on it, not above it. */
 .detail-title .sub:has(.badge) { display: flex; align-items: center; gap: var(--space-2); }
 .detail-title .sub .badge { flex: none; }
-.detail-bar { order: 2; display: flex; align-items: center; flex: none; }
-.toolbar { display: flex; gap: 2px; flex: none; }
+.detail-bar { order: 2; display: flex; align-items: center; min-width: 0; }
+.toolbar { display: flex; gap: 2px; min-width: 0; }
+.toolbar > :not(.checked) { flex: none; }
 .toolbar button, .toolbar .button { border-color: transparent; background: transparent; color: var(--fg-muted); }
 .toolbar button:hover, .toolbar .button:hover { background: var(--bg-hover); color: var(--fg); }
 /* Every action in the bar is as quiet as the next; the one that destroys turns red under the pointer, and asks first. */

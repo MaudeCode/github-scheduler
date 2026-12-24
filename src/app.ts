@@ -1769,6 +1769,8 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     tick,
     drain,
     store,
+    /** What saved answers are kept under: the GitHub they came from. */
+    source,
     /** Ends open event streams, which would otherwise keep the server from stopping. */
     endStreams: () => [...streams].forEach((s) => s.end()),
     close() {
