@@ -253,6 +253,11 @@ const MIGRATIONS: (string | ((db: Database) => void))[] = [
    ) WITHOUT ROWID;`,
   // When each snapshot's GitHub read started. Those saved before this are the oldest, so any read replaces them.
   `ALTER TABLE page_snapshots ADD COLUMN checked_at INTEGER NOT NULL DEFAULT 0;`,
+  // When something last happened that an answer may not show yet, and whether anything in it was still running. The
+  // list of all runs is put together from each repository's; its row only names them.
+  `ALTER TABLE page_snapshots ADD COLUMN marked_at INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE page_snapshots ADD COLUMN active INTEGER NOT NULL DEFAULT 0;
+   DELETE FROM page_snapshots WHERE kind = 'runs' AND repository = '';`,
 ];
 
 export type WebhookRow = { secret: string; createdAt: number; deliveredAt: number | null; event: string | null; repository: string | null };
@@ -293,9 +298,16 @@ function attempt(raw: Raw): AttemptRow {
   return { ...(raw as AttemptRow), request: JSON.parse(raw.request as string) };
 }
 
-/** Which run lists of a release view a followed run belongs to. */
-export type Progress = "release" | "public" | "deployment";
-export type Change = { resource: string; repository?: string; id?: number; progress?: Progress };
+/** `seen` is the event stream's revision after what happened: an answer whose request arrived no earlier shows it already. */
+export type Change = { resource: string; repository?: string; id?: number; seen?: string };
+
+/** The answers about a repository that are saved: its newest runs, and its release view. */
+export type SavedKind = "runs" | "release";
+/** How long a saved answer is given out before GitHub is asked again: while something in it runs, and otherwise. */
+const ACTIVE_ANSWER_MS = 10_000;
+const IDLE_ANSWER_MS = 60_000;
+/** The answer of a row that so far only carries a mark. */
+const UNREAD = "null";
 
 /** SQLite persistence. Every state transition that guards against duplicate dispatch is a single guarded write. */
 
@@ -452,28 +464,74 @@ export class Store {
   }
 
   /**
-   * Save an answer over one whose GitHub read (`checkedAt`) started earlier. Reads can finish out of order.
-   * Only the signed-in page reads these. Never use a snapshot to answer an API request.
+   * The time to give a GitHub read that starts now: after whatever is saved, so that its answer replaces that, and
+   * after the mark it answers. Usually it is just `now`.
    */
-  // ponytail: trusts the wall clock; if it is set back, saved answers stay until it passes them again.
-  remember(source: string, kind: "runs" | "release", repository: string, answer: { checkedAt: string }): void {
-    this.db.query(`INSERT INTO page_snapshots (kind, repository, source, answer, checked_at)
-      SELECT ?, ?, ?, ?, ? WHERE ? = 'runs' OR EXISTS (SELECT 1 FROM release_repositories WHERE repository = ?)
-      ON CONFLICT (kind, repository) DO UPDATE SET source = excluded.source, answer = excluded.answer, checked_at = excluded.checked_at
-      WHERE checked_at < excluded.checked_at`)
-      .run(kind, repository, source, JSON.stringify(answer), Date.parse(answer.checkedAt), kind, repository);
+  readStart(kind: SavedKind, repository: string, now: number): number {
+    const row = this.db.query("SELECT MAX(checked_at, marked_at + 1) AS after FROM page_snapshots WHERE kind = ? AND repository = ?").get(kind, repository) as { after: number } | null;
+    return Math.max(now, row?.after ?? 0);
   }
 
-  knownRuns(source: string, repository: string) {
-    const row = this.db.query("SELECT answer FROM page_snapshots WHERE kind = 'runs' AND repository = ? AND source = ?")
-      .get(repository, source) as { answer: string } | null;
-    return row ? JSON.parse(row.answer) : null;
+  /**
+   * Save an answer unless one whose GitHub read (`checkedAt`) started later is there: reads can finish out of order.
+   * `active` says something in it is still running. `outdated` saves it marked, for a read overtaken by a change.
+   * A release view is saved only for a repository on the Releases page.
+   */
+  remember(source: string, kind: SavedKind, repository: string, answer: { checkedAt: string }, { active, outdated }: { active: boolean; outdated: boolean }): void {
+    const checkedAt = Date.parse(answer.checkedAt);
+    this.db.query(`INSERT INTO page_snapshots (kind, repository, source, answer, checked_at, active, marked_at)
+      SELECT ?, ?, ?, ?, ?, ?, ? WHERE ? = 'runs' OR EXISTS (SELECT 1 FROM release_repositories WHERE repository = ?)
+      ON CONFLICT (kind, repository) DO UPDATE SET source = excluded.source, answer = excluded.answer, checked_at = excluded.checked_at,
+        active = excluded.active, marked_at = MAX(marked_at, excluded.marked_at)
+      WHERE checked_at <= excluded.checked_at`)
+      .run(kind, repository, source, JSON.stringify(answer), checkedAt, active ? 1 : 0, outdated ? checkedAt : 0, kind, repository);
   }
 
-  releasePage(source: string) {
+  /**
+   * Something happened in a repository: its saved answers need reading again, and so does its release view if it is on
+   * the Releases page and has none yet. The mark is later than any read that has started, so only one after it clears it.
+   */
+  markSaved(source: string, repository: string, now: number): void {
+    this.locked(() => {
+      this.db.query(`INSERT INTO page_snapshots (kind, repository, source, answer)
+        SELECT 'release', repository, ?, ? FROM release_repositories WHERE repository = ? ON CONFLICT DO NOTHING`).run(source, UNREAD, repository);
+      this.db.query("UPDATE page_snapshots SET marked_at = MAX(?, checked_at, marked_at + 1) WHERE repository = ?").run(now, repository);
+    });
+  }
+
+  /** The saved answers marked since their read started. */
+  markedAnswers(source: string): { kind: SavedKind; repository: string }[] {
+    return this.db.query("SELECT kind, repository FROM page_snapshots WHERE source = ? AND marked_at > 0 AND marked_at >= checked_at").all(source) as { kind: SavedKind; repository: string }[];
+  }
+
+  /** A saved answer that may stand for reading GitHub: nothing marked it since, and it is young enough. */
+  currentAnswer(source: string, kind: SavedKind, repository: string, now: number): unknown {
+    const row = this.db.query("SELECT answer, checked_at AS checkedAt, active FROM page_snapshots WHERE kind = ? AND repository = ? AND source = ? AND checked_at > marked_at")
+      .get(kind, repository, source) as { answer: string; checkedAt: number; active: number } | null;
+    // Dated further ahead than its lifetime, it was read before the clock was set back, and its age is unknown.
+    return row && Math.abs(now - row.checkedAt) < (row.active ? ACTIVE_ANSWER_MS : IDLE_ANSWER_MS) ? JSON.parse(row.answer) : null;
+  }
+
+  /** The saved run lists, however old: one repository's, or those of every repository `rememberAllRuns` named. */
+  savedRuns(source: string, repository: string): unknown[] {
+    const rows = this.db.query(`SELECT answer FROM page_snapshots WHERE kind = 'runs' AND source = ?1 AND repository <> '' AND (repository = ?2 OR (?2 = '' AND repository IN (
+        SELECT value FROM page_snapshots a, json_each(a.answer) WHERE a.kind = 'runs' AND a.repository = '' AND a.source = ?1)))`)
+      .all(source, repository) as { answer: string }[];
+    return rows.map((row) => JSON.parse(row.answer));
+  }
+
+  /** Every one of these repositories has a saved run list, and together they are the list of all runs. */
+  rememberAllRuns(source: string, repositories: string[]): void {
+    this.db.query(`INSERT INTO page_snapshots (kind, repository, source, answer) VALUES ('runs', '', ?, ?)
+      ON CONFLICT (kind, repository) DO UPDATE SET source = excluded.source, answer = excluded.answer
+      WHERE source <> excluded.source OR answer <> excluded.answer`).run(source, JSON.stringify(repositories));
+  }
+
+  /** The Releases page's repositories and the saved view of each that has one, however old. */
+  releasePage(source: string): { repositories: string[]; known: Record<string, unknown> } {
     const rows = this.db.query(`SELECT r.repository, s.answer FROM release_repositories r
-      LEFT JOIN page_snapshots s ON s.kind = 'release' AND s.repository = r.repository AND s.source = ?
-      ORDER BY r.repository`).all(source) as { repository: string; answer: string | null }[];
+      LEFT JOIN page_snapshots s ON s.kind = 'release' AND s.repository = r.repository AND s.source = ? AND s.answer <> ?
+      ORDER BY r.repository`).all(source, UNREAD) as { repository: string; answer: string | null }[];
     return {
       repositories: rows.map((r) => r.repository),
       known: Object.fromEntries(rows.flatMap((r) => r.answer ? [[r.repository, JSON.parse(r.answer)]] : [])),

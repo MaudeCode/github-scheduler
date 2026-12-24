@@ -104,7 +104,8 @@ export type GitHubOptions = {
   privateKey: string;
   /** Signs release tags; null leaves them unsigned. */
   tagSigner: TagSigner | null;
-  onInvalidate(repository: string): void;
+  /** Hears of each write to a repository once GitHub answered it or failed to: a tag, a dispatch. */
+  onWrite(repository: string): void;
   timeoutMs: number;
   now: () => number;
   log: Logger;
@@ -247,7 +248,12 @@ export class GitHubClient {
       return res;
     } finally {
       if (answer) this.count(answer);
-      if (method === "POST" && path.startsWith("/repos/")) this.invalidateReads(path.split("/").slice(2, 4).join("/"));
+      if (method === "POST" && path.startsWith("/repos/")) {
+        const repository = path.split("/").slice(2, 4).map(decodeURIComponent).join("/");
+        this.invalidateReads(repository);
+        // Reading again what a dispatch changed does not have the dispatch's priority.
+        this.dispatchContext.run(false, () => this.opts.onWrite(repository));
+      }
       // Give a waiting read a turn after three priority handoffs, even under sustained dispatch load.
       const priority = this.dispatchWaiters.length > 0 && (!this.requestWaiters.length || this.priorityStreak < 3);
       this.priorityStreak = priority && this.requestWaiters.length ? this.priorityStreak + 1 : 0;
@@ -277,8 +283,13 @@ export class GitHubClient {
     return new GitHubError(`${what}: HTTP ${res.status} ${message}`.trim(), res.status);
   }
 
+  /** Whether a rate limit has every request refused here for now. */
+  get limited(): boolean {
+    return this.opts.now() < this.blockedUntil;
+  }
+
   private checkBlocked(): void {
-    if (this.opts.now() < this.blockedUntil) {
+    if (this.limited) {
       throw new GitHubError(
         `GitHub rate limit in effect until ${new Date(this.blockedUntil).toISOString()}`,
         null,
@@ -347,7 +358,6 @@ export class GitHubClient {
   invalidateReads(repository: string): void {
     const prefix = repository.toLowerCase() + "\n";
     for (const key of this.pendingReads.keys()) if (key.startsWith(prefix)) this.pendingReads.delete(key);
-    this.opts.onInvalidate(repository);
   }
 
   private async received(res: Response, what: string): Promise<KeptAnswer> {

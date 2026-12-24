@@ -116,6 +116,16 @@ export async function checkReturnReads(signedIn, origin, h, schedule) {
       });
     }
 
+    // A delivery about another repository than the chosen one, in time for the read on return. The server tells of it only afterwards.
+    await returning(/** @type {(typeof views)[number]} */ (views.at(-1)), async ({ tab, show }) => {
+      const row = (/** @type {string} */ status) => tab.locator("#release-list a", { hasText: "mobile" }).filter({ hasText: status });
+      await row("Failure").waitFor();
+      added.push(h.fake.addRun({ repository: "example-org/mobile", workflow: "release.yml", event: "push", ref: "v0.8.0", status: "completed", conclusion: "success", createdAt: Date.now() }));
+      await delivery("example-org/mobile", 1);
+      await show();
+      await row("Success").waitFor();
+    });
+
     await returning(history, async ({ tab, reads, connected, show }) => {
       const connect = await holdStream(tab);
       const first = ++changes;
@@ -180,6 +190,7 @@ export async function checkReturnReads(signedIn, origin, h, schedule) {
     await context.close();
     for (const run of added) h.fake.runs.splice(h.fake.runs.indexOf(run), 1);
     await delivery(RUNS, 1);
+    await delivery("example-org/mobile", 1);
     await delivery("example-org/web", 1); // the demo's last delivery, which the Webhook page names
     await h.call("PUT", `/api/release-repositories?repository=${RELEASES}`, { patchAfterDays: null });
     await h.call("PUT", `/api/schedules/${schedule.id}`, schedule);

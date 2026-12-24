@@ -1,12 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
 import { DEPLOY_STAGING, PROMOTE_PRODUCTION, type FakeWorkflow } from "../src/fake-github";
-import { MINUTE, OPERATOR_TOKEN, REPOS, deliver, harness, type Harness } from "./harness";
+import { MINUTE, REPOS, harness, type Harness } from "./harness";
 
 let h: Harness;
 afterEach(() => h?.cleanup());
 
 const repository = REPOS[0];
-const view = async (progress = "") => (await h.call("GET", `/api/releases?repository=${repository}${progress && `&progress=${progress}`}`)).body.deployment;
+/** What runs where, as GitHub has it now. */
+const view = async () => (await h.call("GET", `/api/releases?repository=${repository}&fresh=1`)).body.deployment;
 const stage = (sha?: string, headers?: Record<string, string>) => h.call("POST", "/api/releases/staging", { repository, sha }, headers);
 const promote = (sha?: string, headers?: Record<string, string>) => h.call("POST", "/api/releases/promote", { repository, sha }, headers);
 const refusal = async (response: ReturnType<typeof stage>) => {
@@ -123,31 +124,4 @@ test("a deployment needs the release permission in the token's repositories, and
   expect((await h.call("GET", "/api/release-repositories")).body.repositories).toEqual([]);
   expect((await stage(undefined, releaser)).status).toBe(202);
   expect((await h.call("GET", "/api/release-repositories")).body.repositories).toEqual([repository]);
-});
-
-test("a delivery about a followed deployment asks for the deployment runs alone, until it finishes", async () => {
-  hosted();
-  const { secret } = (await h.call("POST", "/api/webhook")).body;
-  const { id } = (await stage()).body.deployment.run;
-  const cold = await view();
-  const stream = await h.app.fetch(new Request("http://scheduler.test/api/events?scoped=1", { headers: { authorization: `Bearer ${OPERATOR_TOKEN}` } }));
-  const reader = stream.body!.getReader();
-  try {
-    await reader.read();
-    const progress = async (status: string) => {
-      await deliver(h, secret, "workflow_run", { repository: { full_name: repository }, workflow_run: { id, status, event: "workflow_dispatch" } });
-      const frame = new TextDecoder().decode((await reader.read()).value);
-      return JSON.parse(frame.split("data: ")[1]!).changes.find((c: { resource: string }) => c.resource === "runs").progress;
-    };
-    expect(await progress("in_progress")).toBe("deployment");
-    const before = h.fake.requests.length;
-    expect(await view("deployment")).toEqual(cold);
-    // Beside the run itself, which a delivery about a followed deployment has read to see how it went.
-    const asked = h.fake.requests.slice(before).filter((r) => !r.endsWith(`/actions/runs/${id}`));
-    expect(asked.sort()).toEqual(["deploy-staging.yml", "promote-production.yml"].map((w) => `GET /repos/${repository}/actions/workflows/${w}/runs`));
-    h.fake.completeRun(id);
-    expect(await progress("completed")).toBeUndefined();
-  } finally {
-    await reader.cancel();
-  }
 });
