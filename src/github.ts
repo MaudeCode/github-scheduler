@@ -14,6 +14,9 @@ const MAX_CONCURRENT_REQUESTS = 8;
 const LISTING_TTL_MS = 60_000;
 /** The file of the workflow that makes a shipped TestFlight build public, by the contract in MaudeCode/.github. */
 const PUBLIC_WORKFLOW = "testflight-public.yml";
+/** The files of the workflows that deploy a commit to staging and promote it to production, by the same contract. */
+export const STAGING_WORKFLOW = "deploy-staging.yml";
+export const PROMOTE_WORKFLOW = "promote-production.yml";
 /** Branch and tag lists stop after this many pages of 100. */
 const REF_PAGE_LIMIT = 10;
 
@@ -63,13 +66,16 @@ export type ReleaseState = {
   workflow: string | null;
   /** The TestFlight Public workflow's file when the repository has one that takes `tag` by dispatch, else null. */
   publicWorkflow: string | null;
+  /** The staging deployment and production promotion workflows' files, each when it takes `sha` by dispatch, else null. */
+  stagingWorkflow: string | null;
+  promoteWorkflow: string | null;
   rebuild: boolean;
 };
 /**
  * What a workflow file declares: a workflow_dispatch trigger, one taking `tag` (`takesTag`, as TestFlight Public does)
- * and `sha` as well (a tag-last release), and its name.
+ * or `sha` (`takesSha`, as the deployments do) or both (a tag-last release), and its name.
  */
-type WorkflowFile = { dispatch: boolean; takesTag: boolean; release: boolean; rebuild: boolean; name: string | null };
+type WorkflowFile = { dispatch: boolean; takesTag: boolean; takesSha: boolean; release: boolean; rebuild: boolean; name: string | null };
 /** `message` is the first line; `body` is all of it. */
 export type UnreleasedCommit = { sha: string; message: string; body: string; author: string | null; committedAt: string | null; url: string | null };
 export type RunFilter = { workflow?: string; branch?: string; event?: string; /** Only runs created at or after this instant. */ since?: number; limit: number };
@@ -568,13 +574,13 @@ export class GitHubClient {
   }
 
   /**
-   * The workflow that makes a shipped TestFlight build public (RELEASES.md in MaudeCode/.github): testflight-public.yml,
-   * if it takes `tag` by workflow_dispatch. Only that file is read. Null without one.
+   * A workflow the contract (RELEASES.md in MaudeCode/.github) names by its file, `name`, if it takes `input` by
+   * workflow_dispatch. Only that file is read. Null without one.
    */
-  private publicWorkflow(target: Installed): Promise<string | null> {
-    return this.workflowListing("public-workflow", target.fullName, async () => {
-      const file = (await this.workflowDirectory(target)).find((f) => f.path === `.github/workflows/${PUBLIC_WORKFLOW}`);
-      return file && (await this.workflowFile(target, file.sha)).takesTag ? PUBLIC_WORKFLOW : null;
+  private contractWorkflow(target: Installed, name: string, input: "takesTag" | "takesSha"): Promise<string | null> {
+    return this.workflowListing(name, target.fullName, async () => {
+      const file = (await this.workflowDirectory(target)).find((f) => f.path === `.github/workflows/${name}`);
+      return file && (await this.workflowFile(target, file.sha))[input] ? name : null;
     });
   }
 
@@ -618,11 +624,13 @@ export class GitHubClient {
     const repo = await this.get<{ default_branch: string; html_url: string }>(target, "", "Reading repository failed");
     // Resolve the shared permission before starting any reads so a refusal cannot strand the commit request.
     const token = await this.repositoryToken(target, CONTENTS);
-    const [commit, refs, workflow, publicWorkflow] = await Promise.all([
+    const [commit, refs, workflow, publicWorkflow, stagingWorkflow, promoteWorkflow] = await Promise.all([
       this.get<{ sha: string; html_url?: string; commit: { message: string; committer?: { date?: string } } }>(target, `/commits/${encodeURIComponent(repo.default_branch)}`, "Reading the default branch failed", CONTENTS),
       this.paginate(`${repoPath(target)}/git/matching-refs/tags/v?per_page=100`, token, (b) => b as { ref: string }[], "Listing tags failed"),
       this.releaseWorkflow(target),
-      this.publicWorkflow(target),
+      this.contractWorkflow(target, PUBLIC_WORKFLOW, "takesTag"),
+      this.contractWorkflow(target, STAGING_WORKFLOW, "takesSha"),
+      this.contractWorkflow(target, PROMOTE_WORKFLOW, "takesSha"),
     ]);
     return {
       defaultBranch: repo.default_branch,
@@ -632,6 +640,8 @@ export class GitHubClient {
       workflow: workflow?.file ?? null,
       rebuild: workflow?.rebuild ?? false,
       publicWorkflow,
+      stagingWorkflow,
+      promoteWorkflow,
     };
   }
 
@@ -646,6 +656,17 @@ export class GitHubClient {
       count: body.ahead_by,
       commits: commits.map((c) => ({ sha: c.sha, message: c.commit.message.split("\n")[0]!, body: c.commit.message, author: c.commit.author?.name ?? null, committedAt: c.commit.author?.date ?? null, url: c.html_url ?? null })),
     };
+  }
+
+  /** Whether commit `sha` is `head` or an ancestor of it. */
+  async isAncestor(repository: string, sha: string, head: string): Promise<boolean> {
+    if (sha === head) return true;
+    try {
+      return (await this.get<{ behind_by: number }>(repository, `/compare/${sha}...${head}?per_page=1`, "Comparing commits failed", CONTENTS)).behind_by === 0;
+    } catch (err) {
+      if (err instanceof GitHubError && err.status === 404) return false;
+      throw err;
+    }
   }
 
   /** What a tag's ref points at: a commit, or an annotated tag object. Null when there is no such tag. */
@@ -769,17 +790,19 @@ function readWorkflow(yaml: string): WorkflowFile {
   try {
     doc = Bun.YAML.parse(yaml) as typeof doc;
   } catch {
-    return { dispatch: false, takesTag: false, release: false, rebuild: false, name: null };
+    return { dispatch: false, takesTag: false, takesSha: false, release: false, rebuild: false, name: null };
   }
   const on = doc?.on;
   const trigger = typeof on === "object" && on !== null && !Array.isArray(on) ? (on as Record<string, unknown>).workflow_dispatch : undefined;
   const inputs = (trigger as { inputs?: unknown } | null | undefined)?.inputs;
-  const takesTag = typeof inputs === "object" && inputs !== null && "tag" in inputs;
+  const takes = (input: string) => typeof inputs === "object" && inputs !== null && input in inputs;
+  const [takesTag, takesSha] = [takes("tag"), takes("sha")];
   return {
     dispatch: typeof on === "string" ? on === "workflow_dispatch" : Array.isArray(on) ? on.includes("workflow_dispatch") : typeof on === "object" && on !== null && "workflow_dispatch" in on,
     takesTag,
+    takesSha,
     rebuild: takesTag && (inputs as { rebuild?: { type?: string } }).rebuild?.type === "boolean",
-    release: takesTag && "sha" in (inputs as object),
+    release: takesTag && takesSha,
     name: typeof doc?.name === "string" ? doc.name : null,
   };
 }

@@ -450,8 +450,10 @@ try {
             const panel = await page.locator("#run-filters").boundingBox();
             assert(panel && panel.x >= 0 && panel.x + panel.width <= width, `${engine} ${width}: the filter panel is on screen`);
             assert.equal((await page.locator("#run-list").boundingBox()).y, listTop, `${engine} ${width}: opening the filters moves nothing`);
+            const listed = await page.locator("#run-list a").count();
             await page.locator("#run-q").fill("failure");
-            assert((await page.locator("#run-list a").count()) > 0 && (await page.locator("#run-list a", { hasText: "example-org/web" }).count()) === 0, `${engine} ${width}: the search box narrows the runs`);
+            const found = await page.locator("#run-list a").evaluateAll(rows => rows.map(a => a.title));
+            assert(found.length > 0 && found.length < listed && found.every(title => /failure/i.test(title)), `${engine} ${width}: the search box narrows the runs`);
             assert(await page.locator("#run-filter-button.active").count(), `${engine} ${width}: the button shows a filter is on`);
             await page.locator("#run-q").fill("");
             await page.locator("#run-repository").selectOption("example-org/api");
@@ -568,6 +570,19 @@ try {
             await atRest();
             await page.screenshot({ path: `${out}/${engine}-${width}-rebuild.png` });
             await page.locator("#ask .actions button", { hasText: "Cancel" }).click();
+            // Hosted repositories: staging ahead of production offers its commit, and production on staging's commit offers nothing.
+            for (const [repository, offered] of [["acme-labs/site", 1], ["example-org/web", 0]]) {
+              await page.goto(origin + "/releases?repository=" + repository);
+              const deployment = page.locator("#d-deployment");
+              await deployment.getByRole("heading", { name: "Deployment" }).waitFor();
+              await deployment.getByRole("button", { name: "Deploy staging", exact: true }).and(page.locator(":enabled")).waitFor();
+              const { staging } = (await h.call("GET", "/api/releases?repository=" + repository)).body.deployment;
+              assert.equal(await deployment.getByRole("button", { name: `Promote ${staging.deployedSha.slice(0, 7)}`, exact: true }).count(), offered, `${engine} ${width} ${repository}: what staging runs is offered to production only while it is ahead`);
+              assert(await page.evaluate(() => (({ scrollWidth, clientWidth }) => scrollWidth <= clientWidth)(document.querySelector(".detail-pane"))), `${engine} ${width} ${repository}: the deployment section overflows its pane`);
+              await deployment.scrollIntoViewIfNeeded();
+              await page.screenshot({ path: `${out}/${engine}-${width}-deployment-${repository.split("/")[1]}.png` });
+            }
+            assert.equal(await page.goto(origin + "/releases?repository=example-org/mobile").then(() => page.locator("#d-facts dd", { hasText: "v0.8.1 in" }).waitFor()).then(() => page.locator("#d-deployment").isVisible()), false, `${engine} ${width}: a repository without the workflows has no Deployment section`);
             // A repository with an automatic patch release: the hero says when it is due, and its dialog holds the days.
             await page.goto(origin + "/releases?repository=example-org/mobile");
             await page.locator("#d-facts dd", { hasText: "v0.8.1 in" }).waitFor();
@@ -839,6 +854,28 @@ try {
         assert.deepEqual(h.fake.dispatchRequests.at(-1)?.inputs, { tag: "v0.5.0", sha: earlier.sha }, `${engine}: the picked commit is the one released`);
         h.fake.completeRun(h.fake.runs.findLast((r) => r.repository === "acme-labs/cli").id, "failure");
         await page.locator("#d-runs h3", { hasText: "v0.5.0 failed" }).waitFor({ timeout: 25_000 });
+        // Staging, then production: each names its commit before it starts, waits for GitHub to list its run and follows it.
+        const hosted = "acme-labs/site";
+        const deployment = page.locator("#d-deployment");
+        for (const [name, workflow, conclusion] of [["Deploy staging", "deploy-staging.yml", "success"], ["Promote", "promote-production.yml", "failure"]]) {
+          await page.goto(origin + "/releases?repository=" + hosted);
+          const { staging } = (await h.call("GET", "/api/releases?repository=" + hosted)).body.deployment;
+          await deployment.getByRole("button", { name }).and(page.locator(":enabled")).click();
+          assert.deepEqual(await page.locator("#ask .facts dd").allTextContents(), [hosted, staging.deployedSha], `${engine}: the question names the repository and the commit in full`);
+          await atRest();
+          await page.screenshot({ path: `${out}/${engine}-1440-confirm-${workflow}.png` });
+          await page.locator("#ask-submit").click();
+          await deployment.getByText(`Waiting for GitHub to start ${staging.deployedSha.slice(0, 7)}…`).waitFor();
+          await page.screenshot({ path: `${out}/${engine}-1440-awaited-${workflow}.png` });
+          const { id } = h.fake.runs.findLast((r) => r.repository === hosted);
+          assert.deepEqual(h.fake.dispatchRequests.at(-1), { repository: hosted, workflow, ref: "main", inputs: { sha: staging.deployedSha } });
+          await deployment.locator(`.pick-list a[href$="run=${id}"]`).waitFor({ timeout: 25_000 });
+          assert.equal(await deployment.getByRole("button", { name }).count(), 0, `${engine}: ${name} is not offered while its run is going`);
+          await page.screenshot({ path: `${out}/${engine}-1440-running-${workflow}.png` });
+          // Production's fails, so it is offered again as staging is.
+          h.fake.completeRun(id, conclusion);
+          await deployment.getByRole("button", { name }).and(page.locator(":enabled")).waitFor({ timeout: 25_000 });
+        }
         console.log(`${engine}: a repository is added, a release is cut from the page and its run is followed, and a failed tag-last version is started again`);
       }
       {

@@ -3,16 +3,16 @@ import { readdirSync } from "node:fs";
 import { extname, join } from "node:path";
 import { Auth, SESSION_COOKIE, mintTokenSecret, type Identity, type Principal } from "./auth";
 import type { Config } from "./config";
-import { GitHubClient, GitHubError, LOG_LIMIT_BYTES, type WorkflowRun } from "./github";
+import { GitHubClient, GitHubError, LOG_LIMIT_BYTES, PROMOTE_WORKFLOW, STAGING_WORKFLOW, type WorkflowRun } from "./github";
 import { Logger } from "./log";
 import { createMcp } from "./mcp";
 import { CALLBACK_PATH, Oidc } from "./oidc";
-import { OUTCOMES, jobView, occurrenceViews, promotionRunTag, promotionView, rebuildRunTag, releaseAttempt, releaseRunTag, runView, scheduleView, scheduleViews, tokenView, webhookView, type Outcome } from "./projection";
+import { DEPLOY_JOBS, OUTCOMES, deployedRunSha, environmentView, jobView, occurrenceViews, promotionRunTag, promotionView, rebuildRunTag, releaseAttempt, releaseRunTag, runView, scheduleView, scheduleViews, tokenView, webhookView, type Environment, type Outcome } from "./projection";
 import { TIME_ZONES, occurrences, parseCron, runsCloserThan } from "./cron";
 import { CowtailNotifier } from "./notify";
 import { CATCH_UP_MS, Scheduler } from "./scheduler";
-import { Store, type Change, type Permissions, type ScheduleFields, type ScheduleRow, type TokenRow } from "./store";
-import { compareVersions, latestRelease, nextReleases, parseVersion, suggestRelease, validatePatchAfterDays, validatePromotion, validateRelease, validateSchedule, validateTiming, validateToken, workflowReference, type ReleaseFields, type Validation } from "./validation";
+import { Store, type Change, type Permissions, type Progress, type ScheduleFields, type ScheduleRow, type TokenRow } from "./store";
+import { compareVersions, latestRelease, nextReleases, parseVersion, suggestRelease, validateDeployment, validatePatchAfterDays, validatePromotion, validateRelease, validateSchedule, validateTiming, validateToken, workflowReference, type DeploymentFields, type ReleaseFields, type Validation } from "./validation";
 
 const PUBLIC_DIR = join(import.meta.dir, "..", "public");
 /**
@@ -99,6 +99,11 @@ const DAY = 24 * 60 * MINUTE;
 const PATCH_CHECK_MS = DAY;
 /** How many unreleased commits a release view lists; its count and its suggested version cover them all. */
 const UNRELEASED_SHOWN = 20;
+/** How many of an environment's newest successful runs are asked whether they deployed. One is, unless they skipped for want of credentials. */
+// ponytail: a commit deployed before that many skipped runs shows as not deployed; deploying it again shows it.
+const DEPLOYED_LOOKBACK = 10;
+/** The views of a release that a progress read can ask for alone; "1" asks for all of them. */
+const PROGRESS = new Set<string | null>(["1", "release", "public", "deployment"]);
 const SCHEDULER: Principal = { kind: "operator", via: "scheduler" };
 const count = (n: number, noun: string) => `${n} ${noun}${n === 1 ? "" : "s"}`;
 /** A schedule's fields, for comparing with a validated body. */
@@ -147,6 +152,8 @@ export const TOKEN_ROUTES = new Set([
   "POST releases",
   "POST releases/public",
   "POST releases/rebuild",
+  "POST releases/staging",
+  "POST releases/promote",
   "GET release-repositories",
   "POST release-repositories",
 ]);
@@ -265,7 +272,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   type ReleaseRun = { id: number; htmlUrl: string | null };
   /** The release start in progress per repository, so starts queue behind one another. */
   const releaseStarts = new Map<string, Promise<unknown>>();
-  /** A release or promotion started moments ago, by repository, workflow and tag: when, of which commit, the runs for that tag listed before it, and its run if GitHub named one. */
+  /** A release, promotion or deployment started moments ago, by repository, workflow and tag: when, of which commit, the runs for that tag listed before it, and its run if GitHub named one. */
   const startedReleases = new Map<string, { at: number; sha: string; known: Set<number>; run: ReleaseRun | null }>();
   /** How long a start stands for a run GitHub has not listed yet. */
   const RELEASE_START_MS = 30_000;
@@ -329,6 +336,49 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   // still running in view when the workflow also runs for pushes or pull requests.
   const releaseRuns = (repository: string, workflow: string) => fromGitHub("the release's runs", () => github.listRuns(repository, { workflow, event: "workflow_dispatch", limit: 100 }));
 
+  /**
+   * An environment's runs on the default branch, newest first, started by CI's success or by dispatch. No other event
+   * counts: a fork's pull request from its own "main" also runs on "main", with a workflow file and title of its making.
+   */
+  // ponytail: the newest 100, so promoting a commit that staging deployed before those means deploying it there again.
+  const deploymentRuns = async (repository: string, workflow: string, branch: string) => (await fromGitHub("the deployment runs", () => github.listRuns(repository, { workflow, branch, limit: 100 }))).filter((r) => r.event === "workflow_run" || r.event === "workflow_dispatch");
+
+  /** Whether a run deployed, by run and attempt. A finished attempt does not change, so its jobs are read once. */
+  const deployed = new Map<string, Promise<boolean>>();
+  /** A run counts only when its deploying job succeeded: one without credentials skips that job and still ends "success". */
+  function didDeploy(repository: string, run: WorkflowRun, environment: Environment): Promise<boolean> {
+    if (run.conclusion !== "success") return Promise.resolve(false);
+    const key = `${run.id}.${run.attempt}`;
+    const known = deployed.get(key);
+    if (known) return known;
+    const read = fromGitHub("the deployment's jobs", () => github.listJobs(repository, run.id)).then((jobs) => jobs.some((j) => j.name === DEPLOY_JOBS[environment] && j.conclusion === "success"));
+    if (deployed.size >= 1000) deployed.delete(deployed.keys().next().value!);
+    deployed.set(key, read);
+    read.catch(() => deployed.delete(key));
+    return read;
+  }
+
+  /** The commit an environment runs: that of the successful run that finished last, which a re-run of an older one can be. */
+  async function deployedCommit(repository: string, runs: WorkflowRun[], environment: Environment): Promise<string | null> {
+    const succeeded = runs.filter((r) => r.conclusion === "success" && deployedRunSha(r, environment)).sort((a, b) => b.updatedAt - a.updatedAt);
+    for (const run of succeeded.slice(0, DEPLOYED_LOOKBACK)) if (await didDeploy(repository, run, environment)) return deployedRunSha(run, environment);
+    return null;
+  }
+
+  /** What runs where, for a repository with a staging or promotion workflow. */
+  async function deploymentView(repository: string, state: { stagingWorkflow: string | null; promoteWorkflow: string | null }, runs: Record<Environment, WorkflowRun[]>) {
+    const side = async (environment: Environment, workflow: string | null) => {
+      // A run skipped as a whole, as staging's is for a commit whose CI failed, was never a deployment.
+      const run = runs[environment].find((r) => deployedRunSha(r, environment) && r.conclusion !== "skipped");
+      const [sha, ran] = await Promise.all([deployedCommit(repository, runs[environment], environment), run ? didDeploy(repository, run, environment) : false]);
+      return environmentView(workflow, sha, run ? { run, sha: deployedRunSha(run, environment)!, deployed: ran } : null, repository);
+    };
+    const [staging, production] = await Promise.all([side("staging", state.stagingWorkflow), side("production", state.promoteWorkflow)]);
+    const aheadOfProduction = staging.deployedSha !== null && staging.deployedSha !== production.deployedSha;
+    const promoting = runs.production.some((r) => r.status !== "completed" && deployedRunSha(r, "production"));
+    return { staging, production, aheadOfProduction, canPromote: state.promoteWorkflow !== null && aheadOfProduction && !promoting };
+  }
+
   // Keep the projected comparison with the exact release snapshot that produced it. Only follow-up
   // reads can opt into reuse. The ordinary API, release decisions and automatic patch checks stay fresh.
   async function releaseSnapshot(repository: string) {
@@ -354,12 +404,13 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     comparison?: ReturnType<typeof compareRelease>;
     runs?: WorkflowRun[];
     promotions?: WorkflowRun[];
-    active?: Map<number, "release" | "public">;
+    deployments?: Record<Environment, WorkflowRun[]>;
+    active?: Map<number, Progress>;
   };
   const releaseInputs = new Map<string, ReleaseInputs>();
 
   async function releaseView(repository: string, progress: string | null) {
-    const cached = (progress === "1" || progress === "release" || progress === "public") && releaseInputs.get(repository);
+    const cached = PROGRESS.has(progress) && releaseInputs.get(repository);
     if (cached && now() - cached.at < 60_000) {
       const view = await readRelease(repository, cached, progress);
       if (view) return view;
@@ -380,21 +431,24 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   async function readRelease(repository: string, entry: ReleaseInputs, progress: string | null) {
     const snapshot = await entry.snapshot;
     const { state, latest, stable } = snapshot;
-    const [comparison, runs, released, promotions] = await Promise.all([
+    /** Whether this read is to ask GitHub for a kind of run again, or can use what the last one found. */
+    const rereads = (kind: Progress) => !progress || progress === "1" || progress === kind;
+    const [comparison, runs, released, promotions, staging, production] = await Promise.all([
       entry.comparison ??= compareRelease(repository, snapshot),
-      progress === "public" && entry.runs ? entry.runs : state.workflow
+      !rereads("release") && entry.runs ? entry.runs : state.workflow
         ? releaseRuns(repository, state.workflow)
         : latest ? fromGitHub("the release's runs", () => github.listRuns(repository, { branch: latest, event: "push", limit: 10 })) : [],
       latest ? releasedAt(repository, latest) : null,
-      progress === "release" && entry.promotions ? entry.promotions : state.publicWorkflow ? releaseRuns(repository, state.publicWorkflow) : [],
+      !rereads("public") && entry.promotions ? entry.promotions : state.publicWorkflow ? releaseRuns(repository, state.publicWorkflow) : [],
+      !rereads("deployment") && entry.deployments ? entry.deployments.staging : state.stagingWorkflow ? deploymentRuns(repository, state.stagingWorkflow, state.defaultBranch) : [],
+      !rereads("deployment") && entry.deployments ? entry.deployments.production : state.promoteWorkflow ? deploymentRuns(repository, state.promoteWorkflow, state.defaultBranch) : [],
     ]);
     const attempt = state.workflow ? releaseAttempt(runs, latest, repository, now()) : null;
     // A successful tag-last run can precede its tag in GitHub's list. Check until the tag appears.
     if (progress && attempt?.run.conclusion === "success") return null;
-    if (state.publicWorkflow) {
-      entry.runs = runs;
-      entry.promotions = promotions;
-    }
+    entry.runs = runs;
+    entry.promotions = promotions;
+    entry.deployments = { staging, production };
     const builds = stable ? runs.filter((r) => rebuildRunTag(r) === stable) : null;
     const processed = builds?.find((r) => r.conclusion === "success");
     // Public review belongs to a specific build. An older promotion cannot cover a replacement.
@@ -427,21 +481,24 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
         workflow: state.publicWorkflow,
         runs: [publicTag && promotionView(currentPromotions, publicTag, repository)].filter((p) => p !== null),
       },
+      // What staging and production run, when the repository has a workflow for either.
+      deployment: state.stagingWorkflow || state.promoteWorkflow ? await deploymentView(repository, state, entry.deployments) : null,
     };
     if (releaseInputs.get(repository) === entry) {
-      const active = entry.active = new Map<number, "release" | "public">();
+      const active = entry.active = new Map<number, Progress>();
       for (const run of view.runs) if (run.active) active.set(run.id, "release");
       if (view.rebuild?.run?.active) active.set(view.rebuild.run.id, "release");
       if (attempt?.run.active) active.set(attempt.run.id, "release");
       if (view.public) for (const p of view.public.runs) if (p && p.run.active) active.set(p.run.id, "public");
+      for (const r of [...staging, ...production]) if (r.status !== "completed") active.set(r.id, "deployment");
       store.remember(source, "release", repository, view);
     }
     return view;
   }
 
   /**
-   * A release was just written: its run should show in the all-repositories list at once, and the repository on the
-   * Releases page whoever cut it, so what an agent releases is what the page shows.
+   * A release or deployment was just started: its run should show in the all-repositories list at once, and the
+   * repository on the Releases page whoever started it, so what an agent releases is what the page shows.
    */
   function afterRelease(repository: string): void {
     releaseInputs.delete(repository);
@@ -588,6 +645,53 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   }
 
   /**
+   * Deploy a commit of the default branch: to staging, its head unless another is named, or from staging to production,
+   * what staging runs unless another commit staging deployed is named. Asking again for a commit on its way to staging
+   * returns that run. Production takes one promotion at a time, whatever its commit, so asking during one is refused.
+   */
+  async function deploy(principal: Principal, environment: Environment, { repository, sha: asked }: DeploymentFields): Promise<Response> {
+    github.invalidateReads(repository);
+    const state = await fromGitHub("the repository's workflows", () => github.releaseState(repository));
+    const workflow = environment === "staging" ? state.stagingWorkflow : state.promoteWorkflow;
+    const name = DEPLOY_JOBS[environment];
+    if (!workflow) throw new HttpError(422, { error: `${repository} has no ${name} workflow (.github/workflows/${environment === "staging" ? STAGING_WORKFLOW : PROMOTE_WORKFLOW} taking a sha)` });
+    const staged = environment === "production" && state.stagingWorkflow ? await deploymentRuns(repository, state.stagingWorkflow, state.defaultBranch) : [];
+    const sha = asked ?? (environment === "staging" ? state.head.sha : await deployedCommit(repository, staged, "staging"));
+    if (!sha) throw new HttpError(409, { error: `Staging has not deployed any commit of ${repository}` });
+    const short = sha.slice(0, 7);
+    if (!(await fromGitHub("the commit", () => github.isAncestor(repository, sha, state.head.sha)))) {
+      const error = `${short} is not a commit on ${state.defaultBranch}`;
+      throw new HttpError(422, { error, fields: { sha: error } });
+    }
+    if (environment === "production") {
+      const onStaging = await Promise.all(staged.filter((r) => deployedRunSha(r, "staging") === sha).map((r) => didDeploy(repository, r, "staging")));
+      if (!onStaging.includes(true)) throw new HttpError(409, { error: `Staging has not deployed ${short}. Deploy it there first.` });
+    }
+    const started = await dispatchOnce({
+      repository,
+      workflow,
+      branch: state.defaultBranch,
+      // Any promotion stands in the way of another, so they all go by one name.
+      tag: environment === "staging" ? sha : environment,
+      label: short,
+      inputs: { sha },
+      sha,
+      list: () => deploymentRuns(repository, workflow, state.defaultBranch),
+      runTag: (r) => (environment === "staging" ? deployedRunSha(r, environment) : deployedRunSha(r, environment) && environment),
+      standing: (runs) => runs.find((r) => r.status !== "completed"),
+      what: `the ${name} workflow`,
+      again: "Asking again",
+      onStart: (run, before) => store.followDeployment({ repository, workflow, title: `${name} ${sha}`, runId: run?.id ?? null, afterRun: Math.max(0, ...before.map((r) => r.id)) }, now()),
+    });
+    if (!started.created && environment === "production") throw new HttpError(409, { error: `A promotion of ${repository} is already queued or running`, run: started.run });
+    const deployment = { repository, environment, sha, run: started.run };
+    if (!started.created) return json({ deployment });
+    afterRelease(repository);
+    log.info(`${name} workflow started`, { repository, sha, workflow, by: who(principal) });
+    return json({ deployment }, 202);
+  }
+
+  /**
    * Dispatch `workflow` for `tag` unless a run for it stands: returns that run and the commit it is for, or the run just
    * started. Starts queue per repository, and a start moments ago stands until GitHub lists its run, so a version is
    * never started twice by requests that each looked before the other dispatched.
@@ -596,10 +700,15 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     repository: string;
     workflow: string;
     branch: string;
+    /** What a run is for and asked about by: a version, or a deployment's commit. */
     tag: string;
+    /** How messages name it; `tag` when left out. */
+    label?: string;
     inputs: Record<string, string>;
     /** The commit this start is for. */
     sha: string;
+    /** The workflow's runs, newest first; its dispatches when left out. */
+    list?: () => Promise<WorkflowRun[]>;
     /** The version a run of the workflow is for, from its title. */
     runTag: (r: WorkflowRun) => string | null;
     /** Of the tag's runs, newest first, the one that makes starting again unneeded. */
@@ -607,8 +716,10 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
     /** For messages: what is being started, and what asking again is. */
     what: string;
     again: string;
+    /** Hears a start GitHub accepted or may have: its run when GitHub named one, and the tag's runs listed before it. */
+    onStart?: (run: ReleaseRun | null, before: WorkflowRun[]) => void;
   }): Promise<{ run: ReleaseRun | null; from: string; created: boolean }> {
-    const { repository, workflow, tag } = o;
+    const { repository, workflow, tag, label = tag } = o;
     // One start at a time per repository: a dispatch has no uniqueness of its own, so two requests that both
     // looked before either dispatched would each start a run.
     const turn = (releaseStarts.get(repository) ?? Promise.resolve()).then(start, start);
@@ -617,7 +728,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
 
     async function start() {
       github.invalidateReads(repository);
-      const runs = (await releaseRuns(repository, workflow)).filter((r) => o.runTag(r) === tag);
+      const runs = (await (o.list?.() ?? releaseRuns(repository, workflow))).filter((r) => o.runTag(r) === tag);
       const standing = o.standing(runs);
       const key = `${repository} ${workflow} ${tag} ${o.inputs.rebuild ?? ""}`;
       const started = startedReleases.get(key);
@@ -633,22 +744,23 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       const failed = `Starting ${o.what} failed`;
       if (outcome.state === "rejected") {
         log.warn(failed, { repository, tag, error: outcome.error });
-        throw new HttpError(409, { error: `GitHub refused ${tag}: ${outcome.error}` });
+        throw new HttpError(409, { error: `GitHub refused ${label}: ${outcome.error}` });
       }
       if (outcome.state === "not_sent" || outcome.state === "rate_limited") {
         // Nothing reached GitHub, or it turned the request away for now: there is no start to remember, and the
         // next request dispatches.
         log.warn(failed, { repository, tag, error: outcome.error });
         const retryAt = outcome.retryAt ? { retryAt: new Date(outcome.retryAt).toISOString() } : {};
-        throw new HttpError(outcome.state === "rate_limited" ? 503 : 502, { error: `Could not start ${tag}: ${outcome.error}. Retrying is safe.`, ...retryAt });
+        throw new HttpError(outcome.state === "rate_limited" ? 503 : 502, { error: `Could not start ${label}: ${outcome.error}. Retrying is safe.`, ...retryAt });
       }
       // Recorded for an unknown outcome too: a lost answer or a 5xx can follow a run GitHub did create, and a second
       // dispatch before that run is listed would start the version twice.
       const run: ReleaseRun | null = outcome.runId ? { id: outcome.runId, htmlUrl: outcome.htmlUrl ?? null } : null;
       startedReleases.set(key, { at: now(), sha: o.sha, known: new Set(runs.map((r) => r.id)), run });
+      o.onStart?.(run, runs);
       if (outcome.state === "unknown") {
         log.warn(`Starting ${o.what} may have failed`, { repository, tag, error: outcome.error });
-        throw new HttpError(502, { error: `Could not confirm ${tag} started: ${outcome.error}. ${o.again} is safe: a run GitHub did start is found, not started twice.` });
+        throw new HttpError(502, { error: `Could not confirm ${label} started: ${outcome.error}. ${o.again} is safe: a run GitHub did start is found, not started twice.` });
       }
       return { run, from: o.sha, created: true };
     }
@@ -922,7 +1034,7 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
   const pendingRuns = new Map<number, string>();
   let checking: Promise<void> | undefined;
   function queueRun(repository: string, runId: number): void {
-    if (pendingRuns.size >= 100 || pendingRuns.has(runId) || !store.openRun(repository, runId)) return;
+    if (pendingRuns.size >= 100 || pendingRuns.has(runId) || !(store.openRun(repository, runId) ?? store.openDeployment(repository, runId))) return;
     pendingRuns.set(runId, repository);
     checking ??= Promise.resolve().then(checkDeliveries);
   }
@@ -932,8 +1044,9 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       for (const [id, repository] of pendingRuns) {
         pendingRuns.delete(id);
         const attempt = store.openRun(repository, id);
-        if (!attempt) continue;
-        const proceed = await scheduler.checkRun(attempt);
+        const deployment = attempt ? null : store.openDeployment(repository, id);
+        if (!attempt && !deployment) continue;
+        const proceed = attempt ? await scheduler.checkRun(attempt) : await scheduler.checkDeployment(deployment!);
         publish();
         if (!proceed) break;
       }
@@ -1150,6 +1263,15 @@ export function createApp({ config, now = Date.now, log = new Logger(undefined, 
       // A tag that is no version, like one that names no release, is 422; a repository out of reach is 400 as for a cut.
       if (!v.ok) return json({ error: "Invalid release", fields: v.errors }, v.errors.repository ? 400 : 422);
       return makePublic(principal, v.value);
+    }
+
+    if (resource === "releases" && (rawId === "staging" || rawId === "promote") && parts.length === 2 && method === "POST") {
+      authorize(principal, "release");
+      const body = await readJson(req);
+      const repository = await bodyRepository(principal, body);
+      const v = validateDeployment(body, () => repository);
+      if (!v.ok) return json({ error: "Invalid deployment", fields: v.errors }, 400);
+      return deploy(principal, rawId === "staging" ? "staging" : "production", v.value);
     }
 
     if (resource === "schedules" && parts.length === 1) {

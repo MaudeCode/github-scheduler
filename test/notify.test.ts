@@ -2,7 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadConfig } from "../src/config";
-import { MINUTE, OPERATOR_TOKEN, harness, type Harness } from "./harness";
+import { DEPLOY_STAGING, PROMOTE_PRODUCTION } from "../src/fake-github";
+import { MINUTE, OPERATOR_TOKEN, REPOS, deliver, harness, type Harness } from "./harness";
 
 const COWTAIL = { COWTAIL_URL: "https://cowtail.example.com/", COWTAIL_TOKEN: "cts_source-token-0123456789", PUBLIC_URL: "https://scheduler.example.com" };
 
@@ -141,6 +142,75 @@ describe("Cowtail notifications", () => {
     await h.tick();
     expect((await h.history())[0].latestAttempt.run).toMatchObject({ id: run.id });
     expect(posts).toHaveLength(0);
+  });
+
+  test("a deployment Scheduler started that fails posts one failure naming its commit, found by polling after a restart or by its delivery", async () => {
+    const posts = withCowtail();
+    h.fake.setWorkflows(REPOS[0], [DEPLOY_STAGING, PROMOTE_PRODUCTION]);
+    const start = async (route: string) => (await h.call("POST", `/api/releases/${route}`, { repository: REPOS[0] })).body.deployment;
+    const deployed = await start("staging");
+    h.fake.completeRun(deployed.run.id);
+    await h.tick();
+    expect(posts).toHaveLength(0);
+
+    const { sha, run } = await start("promote");
+    h.restart();
+    h.fake.completeRun(run.id, "failure");
+    await h.tick();
+    h.clock.advance(2 * MINUTE);
+    await h.tick();
+    expect(posts.map((p) => p.body)).toEqual([
+      {
+        kind: "failure",
+        urgency: "today",
+        title: `api: Promote Production ${sha.slice(0, 7)} failure`,
+        links: [{ label: "Run on GitHub", url: expect.stringContaining(`/runs/${run.id}`) }, { label: "Releases", url: "https://scheduler.example.com/releases?repository=example-org%2Fapi" }],
+        dedupeKey: `github-scheduler:deployment_failed:${run.id}`,
+        context: { repository: "example-org/api", workflow: "promote-production.yml" },
+      },
+    ]);
+
+    const { secret } = (await h.call("POST", "/api/webhook")).body;
+    const second = await start("promote");
+    h.fake.completeRun(second.run.id, "failure");
+    await deliver(h, secret, "workflow_run", { repository: { full_name: REPOS[0] }, workflow_run: { id: second.run.id, status: "completed", event: "workflow_dispatch" } });
+    await h.app.drain();
+    expect(posts.map((p) => p.body.dedupeKey)).toEqual([run.id, second.run.id].map((id) => `github-scheduler:deployment_failed:${id}`));
+  });
+
+  test("a promotion whose start got no answer from GitHub is found by its title, and its failure is posted", async () => {
+    const posts = withCowtail();
+    h.fake.setWorkflows(REPOS[0], [DEPLOY_STAGING, PROMOTE_PRODUCTION]);
+    const start = (route: string) => h.call("POST", `/api/releases/${route}`, { repository: REPOS[0] });
+    h.fake.completeRun((await start("staging")).body.deployment.run.id);
+    // An earlier promotion of the same commit has the same title.
+    const earlier = (await start("promote")).body.deployment.run.id;
+    h.fake.completeRun(earlier);
+    await h.tick();
+
+    h.fake.faults.dispatch.push({ kind: "create-then-status", status: 502 });
+    expect((await start("promote")).status).toBe(502);
+    const lost = h.fake.runs.at(-1)!;
+    expect(lost.id).not.toBe(earlier);
+    h.restart();
+    await h.tick();
+    h.fake.completeRun(lost.id, "failure");
+    h.clock.advance(2 * MINUTE);
+    await h.tick();
+    expect(posts.map((p) => p.body.dedupeKey)).toEqual([`github-scheduler:deployment_failed:${lost.id}`]);
+
+    // A start that never reached a run is given up.
+    h.fake.faults.dispatch.push({ kind: "status", status: 502 });
+    expect((await start("promote")).status).toBe(502);
+    for (let i = 0; i < 12; i++) {
+      h.clock.advance(2 * MINUTE);
+      await h.tick();
+    }
+    const before = h.fake.requests.length;
+    h.clock.advance(2 * MINUTE);
+    await h.tick();
+    expect(h.fake.requests.slice(before).filter((r) => r.includes("promote-production.yml"))).toEqual([]);
+    expect(posts).toHaveLength(1);
   });
 
   test("a failing Cowtail is logged without its token, and the tick completes", async () => {

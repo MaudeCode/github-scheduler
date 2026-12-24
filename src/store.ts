@@ -108,6 +108,15 @@ export type StoreOutcome = OutcomeSubject &
     | { type: "run_failed"; attemptId: number; conclusion: string | null; htmlUrl: string | null }
   );
 
+/**
+ * A deployment Scheduler started and still follows. `title` is its run's, which names the commit. `runId` is null until
+ * the run is found when GitHub's answer to the start named none; it is newer than `afterRun`.
+ */
+export type DeploymentRow = { id: number; repository: string; workflow: string; title: string; runId: number | null; afterRun: number; createdAt: number };
+/** Such a run ended without success. */
+export type DeploymentOutcome = { type: "deployment_failed"; repository: string; workflow: string; title: string; runId: number; conclusion: string | null; htmlUrl: string };
+export type Outcome = StoreOutcome | DeploymentOutcome;
+
 /** Conclusions of a completed run that are not failures. */
 const QUIET_CONCLUSIONS = new Set(["success", "skipped", "neutral"]);
 
@@ -229,6 +238,11 @@ const MIGRATIONS: (string | ((db: Database) => void))[] = [
    CREATE TRIGGER IF NOT EXISTS forget_release AFTER DELETE ON release_repositories BEGIN
      DELETE FROM page_snapshots WHERE kind = 'release' AND repository = OLD.repository;
    END;`,
+  // Staging and production runs Scheduler started that have not finished, so a failure is reported after a restart too.
+  `CREATE TABLE IF NOT EXISTS deployments (
+     id INTEGER PRIMARY KEY, repository TEXT NOT NULL COLLATE NOCASE, workflow TEXT NOT NULL, title TEXT NOT NULL,
+     run_id INTEGER, after_run INTEGER NOT NULL, created_at INTEGER NOT NULL, checks INTEGER NOT NULL DEFAULT 0, checked_at INTEGER
+   );`,
 ];
 
 export type WebhookRow = { secret: string; createdAt: number; deliveredAt: number | null; event: string | null; repository: string | null };
@@ -263,20 +277,24 @@ function token(raw: Raw): TokenRow {
     limits: JSON.parse(raw.limits as string),
   };
 }
+const DEPLOYMENT_COLUMNS = "id, repository, workflow, title, run_id AS runId, after_run AS afterRun, created_at AS createdAt";
+
 function attempt(raw: Raw): AttemptRow {
   return { ...(raw as AttemptRow), request: JSON.parse(raw.request as string) };
 }
 
-export type Change = { resource: string; repository?: string; id?: number; progress?: "release" | "public" };
+/** Which run lists of a release view a followed run belongs to. */
+export type Progress = "release" | "public" | "deployment";
+export type Change = { resource: string; repository?: string; id?: number; progress?: Progress };
 
 /** SQLite persistence. Every state transition that guards against duplicate dispatch is a single guarded write. */
 
 export class Store {
   readonly db: Database;
   /** Hears each outcome once, after its write commits. A throwing listener never fails the write. */
-  onOutcome?: (outcome: StoreOutcome) => void;
+  onOutcome?: (outcome: Outcome) => void;
   /** Outcomes told inside a transaction, heard once the outermost one commits. */
-  private heldOutcomes: StoreOutcome[] = [];
+  private heldOutcomes: Outcome[] = [];
   private tokenUsed = false;
 
   constructor(path: string) {
@@ -660,7 +678,7 @@ export class Store {
     this.tell(build(subject, occurrenceId));
   }
 
-  private tell(outcome: StoreOutcome): void {
+  private tell(outcome: Outcome): void {
     if (this.db.inTransaction) {
       this.heldOutcomes.push(outcome);
       return;
@@ -827,6 +845,33 @@ export class Store {
         )
         .run(resolution.runId, resolution.runUrl, resolution.htmlUrl, now, attemptId).changes === 1
     );
+  }
+
+  /** Follow a deployment just started until its run finishes. */
+  followDeployment(d: Omit<DeploymentRow, "id" | "createdAt">, now: number): void {
+    this.db.query("INSERT INTO deployments (repository, workflow, title, run_id, after_run, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(d.repository, d.workflow, d.title, d.runId, d.afterRun, now);
+  }
+
+  openDeployment(repository: string, runId: number): DeploymentRow | null {
+    return this.db.query(`SELECT ${DEPLOYMENT_COLUMNS} FROM deployments WHERE run_id = ? AND repository = ?`).get(runId, repository) as DeploymentRow | null;
+  }
+
+  /** Deployments recent enough to poll, as `runsToPoll` picks a schedule's runs. One whose run is not found is looked up `maxLookups` times. */
+  deploymentsToPoll(now: number, minIntervalMs: number, maxAgeMs: number, maxLookups: number, limit: number): DeploymentRow[] {
+    return this.db
+      .query(
+        `SELECT ${DEPLOYMENT_COLUMNS} FROM deployments
+         WHERE created_at >= ? AND (checked_at IS NULL OR checked_at <= ?) AND (run_id IS NOT NULL OR checks < ?)
+         ORDER BY checked_at IS NOT NULL, checked_at, id LIMIT ?`,
+      )
+      .all(now - maxAgeMs, now - minIntervalMs, maxLookups, limit) as DeploymentRow[];
+  }
+
+  /** What a check of a followed deployment found; null when it found no run. A finished run is followed no longer, and told once if it did not succeed. */
+  recordDeploymentStatus(d: DeploymentRow, run: { id: number; status: string; conclusion: string | null; htmlUrl: string } | null, now: number): void {
+    if (run?.status !== "completed") return void this.db.query("UPDATE deployments SET run_id = COALESCE(run_id, ?), checks = checks + 1, checked_at = ? WHERE id = ?").run(run?.id ?? null, now, d.id);
+    if (!this.db.query("DELETE FROM deployments WHERE id = ?").run(d.id).changes || QUIET_CONCLUSIONS.has(run.conclusion ?? "")) return;
+    this.tell({ type: "deployment_failed", repository: d.repository, workflow: d.workflow, title: d.title, runId: run.id, conclusion: run.conclusion, htmlUrl: run.htmlUrl });
   }
 
   /** Match the immutable dispatch request, even if its schedule has since changed repositories. */

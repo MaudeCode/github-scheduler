@@ -146,7 +146,7 @@ export function paintKept(paint, forget) {
   }
 }
 
-/** @typedef {{ resource: string, repository?: string, id?: number, progress?: "release" | "public" }} Change */
+/** @typedef {{ resource: string, repository?: string, id?: number, progress?: "release" | "public" | "deployment" }} Change */
 let revision = "";
 let pageName = "";
 

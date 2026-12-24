@@ -304,8 +304,8 @@ button.icon.active { color: var(--accent-text); background: var(--accent-soft); 
 /* Properties: one to a line, its name in a quiet column and its value beside it. */
 .facts { display: grid; grid-template-columns: minmax(88px, max-content) minmax(0, 1fr); column-gap: var(--space-4); margin: 0; }
 .facts > div { display: contents; }
-.facts dt, .facts dd { display: flex; align-items: center; flex-wrap: wrap; gap: 0 var(--space-2); min-height: calc(var(--row) - 6px); margin: 0; padding: 3px 0; }
-.facts dt { align-self: start; color: var(--fg-muted); white-space: nowrap; }
+.facts dt, .facts dd { display: flex; align-self: baseline; align-items: center; flex-wrap: wrap; gap: var(--space-1) var(--space-2); min-height: calc(var(--row) - 6px); margin: 0; padding: 3px 0; }
+.facts dt { color: var(--fg-muted); white-space: nowrap; }
 .facts dd { min-width: 0; overflow-wrap: anywhere; }
 .facts .submit-build { max-width: 100%; white-space: normal; line-height: 1.3; }
 .facts dd .sub { margin: 0; }

@@ -1,7 +1,7 @@
 import { formatLocal } from "./cron";
 import type { WorkflowJob, WorkflowRun } from "./github";
 import type { AttemptRow, AttemptState, OccurrenceRow, ScheduleRow, Store, TokenRow, WebhookRow } from "./store";
-import { compareVersions, parseVersion } from "./validation";
+import { FULL_SHA, compareVersions, parseVersion } from "./validation";
 
 /** Server-owned presentation state. The UI renders these fields and makes no status decisions. */
 export type Tone = "ok" | "pending" | "warn" | "error" | "neutral";
@@ -66,9 +66,12 @@ export function runView(r: WorkflowRun, repository: string) {
   };
 }
 
+/** What follows `<name> ` in a run's title; null for a run titled otherwise. */
+const titledSubject = (r: WorkflowRun, name: string) => (r.title?.startsWith(`${name} `) ? r.title.slice(name.length + 1) : null);
+
 /** The version a run is for when its title is exactly `<name> <tag>`; null for any other run. */
 function titledVersion(r: WorkflowRun, name: string): string | null {
-  const tag = r.title?.startsWith(`${name} `) ? r.title.slice(name.length + 1) : null;
+  const tag = titledSubject(r, name);
   return tag && parseVersion(tag) ? tag : null;
 }
 
@@ -88,6 +91,28 @@ export function promotionView(runs: WorkflowRun[], tag: string, repository: stri
   if (!run) return null;
   const state = run.status === "completed" ? (run.conclusion === "success" ? "succeeded" : "failed") : run.status === "in_progress" ? "running" : "queued";
   return { tag, state: state as "queued" | "running" | "succeeded" | "failed", run: runView(run, repository) };
+}
+
+/** What a deployment's run title starts with, which is also the name of the job that deploys. */
+export const DEPLOY_JOBS = { staging: "Deploy Staging", production: "Promote Production" } as const;
+export type Environment = keyof typeof DEPLOY_JOBS;
+
+/** The commit a run deploys to `environment`, from its title `Deploy Staging <sha>` or `Promote Production <sha>`; null for any other run. */
+export function deployedRunSha(r: WorkflowRun, environment: Environment): string | null {
+  const sha = titledSubject(r, DEPLOY_JOBS[environment]);
+  return sha && FULL_SHA.test(sha) ? sha : null;
+}
+
+/** One environment: the commit it runs, its newest deployment run, and how that run went. `deployed` says whether a successful one deployed anything. */
+export function environmentView(workflow: string | null, deployedSha: string | null, latest: { run: WorkflowRun; sha: string; deployed: boolean } | null, repository: string) {
+  let badge = { label: "No deployment yet", tone: "neutral" as Tone };
+  if (latest?.run.conclusion === "success" && !latest.deployed) badge = { label: "Nothing deployed", tone: "neutral" };
+  else if (latest) {
+    badge = workflowBadge(latest.run.status, latest.run.conclusion);
+    // Shown beside the commit that runs there, so a run of another commit says whose it is.
+    if (latest.sha !== deployedSha) badge.label = `${latest.sha.slice(0, 7)} ${badge.label.toLowerCase()}`;
+  }
+  return { workflow, deployedSha, latestRun: latest && runView(latest.run, repository), badge };
 }
 
 /** How long a release run that succeeded is given for its tag to show in GitHub's tag list. */
